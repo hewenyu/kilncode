@@ -1,0 +1,9 @@
+/build*/
+/.cache/
+/compile_commands.json
+/.kilncode/
+.env
+.env.*
+!.env.example
+__pycache__/
+.DS_Store
