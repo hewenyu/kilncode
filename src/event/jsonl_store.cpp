@@ -22,6 +22,7 @@ Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& pa
         for (auto& row : events_) {
             if (row.at("seq") != ++n || row.at("corps_id") != corps_)
                 throw Error("inconsistent canonical event sequence");
+            account(row);
         }
         // Preserve an incomplete crash tail before repairing the append boundary.
         if (fs::file_size(path) > offset) {
@@ -74,6 +75,7 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
     auto bytes = dump(row) + "\n";
     write_all(fd_.get(), bytes);
     events_.push_back(std::move(row));
+    account(events_.back());
     if (publish) publish(events_.back());
 }
 

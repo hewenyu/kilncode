@@ -8,6 +8,8 @@ class Log {
     std::string corps_, actor_;
     Fd fd_;
     Json events_ = Json::array();
+    size_t setup_tokens_ = 0, estimated_tokens_ = 0, reported_tokens_ = 0;
+    void account(const Json& event);
 
   public:
     Emitter publish;

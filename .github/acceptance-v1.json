@@ -140,6 +140,12 @@
       "round": 3,
       "command": "python3 tests/collaboration.py build/kilncode -v Collaboration.test_console_keeps_draining_while_operator_controls_over_socket",
       "expectOutput": "test_console_keeps_draining_while_operator_controls_over_socket"
+    },
+    {
+      "id": "v1-context-meter",
+      "round": 4,
+      "command": "python3 tests/kernel.py build/kilncode -v Kernel.test_misreported_token_usage_does_not_disable_compaction",
+      "expectOutput": "test_misreported_token_usage_does_not_disable_compaction"
     }
   ],
   "blockers": [],

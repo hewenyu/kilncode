@@ -32,29 +32,45 @@ std::string abstract(const Json& row) {
 }
 }
 
-size_t Log::tokens() const {
-    size_t after = 0, schemas = 0;
-    bool found = false, history = true;
-    for (auto it = events_.rbegin(); it != events_.rend(); ++it) {
-        const auto& type = it->at("type");
-        if (type == "session_meta" && it->at("payload").value("kind", "") == "setup" && !found) {
-            schemas = estimate(dump(it->at("payload")));
-            found = true;
-        }
-        if (history) {
-            const auto& usage = it->at("token_usage");
-            auto input = usage.value("input", 0LL);
-            if (input > 0 && type == "assistant_output")
-                return after +
-                       static_cast<size_t>(input + std::max(0LL, usage.value("output", 0LL)));
-            if (type == "user_input" || type == "assistant_output" || type == "tool_call" ||
-                type == "tool_result" || type == "context_note" || type == "compaction")
-                after += estimate(dump(it->at("payload"))) + 4;
-            if (type == "compaction") history = false;
-        }
-        if (!history && found) break;
+void Log::account(const Json& event) {
+    const auto& type = event.at("type");
+    const auto& payload = event.at("payload");
+    if (type == "session_meta" && payload.value("kind", "") == "setup") {
+        const auto next = estimate(dump(payload));
+        if (reported_tokens_ && next > setup_tokens_) reported_tokens_ += next - setup_tokens_;
+        setup_tokens_ = next;
+        return;
     }
-    return after + schemas;
+    if (type == "compaction") {
+        estimated_tokens_ = estimate(dump(payload)) + 4;
+        reported_tokens_ = 0;
+        return;
+    }
+    if (type != "user_input" && type != "assistant_output" && type != "tool_call" &&
+        type != "tool_result" && type != "context_note")
+        return;
+    auto cost = estimate(dump(payload)) + 4;
+    if (type == "assistant_output") {
+        const auto& usage = event.at("token_usage");
+        const auto input = std::max(0LL, usage.value("input", 0LL));
+        const auto output = std::max(0LL, usage.value("output", 0LL));
+        // Some gateways return a placeholder input count or only uncached tokens.
+        // Use the local estimate when even a fourfold tokenizer difference cannot
+        // explain the gap. Never substitute estimates in the usage ledger.
+        const auto minimum = (setup_tokens_ + estimated_tokens_ + 3) / 4;
+        reported_tokens_ = input > 0 && static_cast<size_t>(input) >= minimum
+                               ? static_cast<size_t>(input) + static_cast<size_t>(output)
+                               : 0;
+        if (event.contains("provider_opaque")) cost += estimate(dump(event.at("provider_opaque")));
+    } else if (reported_tokens_ && type != "tool_call") {
+        // The provider's output count already includes its tool calls.
+        reported_tokens_ += cost;
+    }
+    estimated_tokens_ += cost;
+}
+
+size_t Log::tokens() const {
+    return reported_tokens_ ? reported_tokens_ : setup_tokens_ + estimated_tokens_;
 }
 
 bool Log::compact(bool manual, bool preparing_request) {
@@ -66,14 +82,7 @@ bool Log::compact(bool manual, bool preparing_request) {
     Json notes = Json::array();
     size_t setup = 0, protected_from = events_.size(), goal_index = events_.size();
     if (preparing_request) {
-        for (size_t i = events_.size(); i-- > 0;) {
-            const auto& event = events_[i];
-            const auto& p = event.at("payload");
-            if (event.at("type") == "session_meta" && p.value("kind", "") == "setup") {
-                setup = estimate(dump(p)) + 16;
-                break;
-            }
-        }
+        setup = setup_tokens_ + 16;
         bool unsent = true;
         for (size_t i = events_.size(); i-- > 0;) {
             const auto& event = events_[i];

@@ -248,6 +248,10 @@ class Kernel(CLI):
         self.assertEqual(self.events("a")[-2]["token_usage"]["input"], 163011)
         self.assertEqual(self.events("b")[-1]["type"], "assistant_output")
         self.assertEqual(self.events("b")[-1]["token_usage"]["input"], 100000)
+        self.assertEqual(self.rows("b")[0]["context"]["used"], 100003)
+        self.cli("resume", "b")
+        self.assertEqual(self.rows("b")[0]["context"]["used"], 100003)
+        self.assertEqual(len(self.api.requests), 2)
 
     def test_auto_compaction_preserves_current_task_verbatim(self):
         self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
@@ -261,6 +265,29 @@ class Kernel(CLI):
         self.assertTrue(any(e["type"] == "compaction" for e in self.events("history")))
         self.assertIn("context_limit", self.cli("x" * 38000, code=1).stderr)
         self.assertEqual(len(self.api.requests), 3)
+
+    def test_misreported_token_usage_does_not_disable_compaction(self):
+        self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
+        data = "payload " * 1200
+        (self.root / "log.txt").write_text(data)
+        # The fixture claims seven input tokens no matter how many large results it receives.
+        self.sequence(*(answer(call("read_file", {"path": "log.txt"}, f"read_{i}")) for i in range(16)),
+                      answer(text="reviewed"), answer(text="continued"))
+        self.cli("--name", "rolling", "retain this exact constraint")
+        self.cli("resume", "rolling", "verify again")
+        events = self.events("rolling")
+        self.assertGreaterEqual(sum(e["type"] == "compaction" for e in events), 4)
+        self.assertEqual(sum(e["type"] == "tool_result" and data in e["payload"]["content"]
+                             for e in events), 16)
+        for i, (_, _, body) in enumerate(self.api.requests, 1):
+            self.assertLess(len(json.dumps(body, ensure_ascii=False)), 8192 * 4)
+            if i <= 17:
+                self.assertIn("retain this exact constraint", str(body["input"]))
+            if i in (2, 9, 17, 18):
+                self.assertEqual(self.context("rolling", i), body)
+        # Actual billing data remains verbatim in the event log and stats.
+        stats = json.loads(self.cli("stats").stdout)
+        self.assertEqual(stats["profiles"]["pair / high"]["input"], len(self.api.requests) * 7)
 
 
 if __name__ == "__main__":
