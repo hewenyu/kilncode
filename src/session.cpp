@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <random>
 #include <set>
 #include <sstream>
@@ -10,7 +11,6 @@
 #include <sys/stat.h>
 
 namespace kiln {
-namespace {
 std::string new_id() {
     std::string date = timestamp();
     std::erase_if(date, [](char c) { return c == '-' || c == ':' || c == 'Z'; });
@@ -19,18 +19,14 @@ std::string new_id() {
     return id.str();
 }
 
+namespace {
 void lock(int fd) {
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) throw Error("session is in use by another process");
 }
 
 fs::path storage(const Config& config) {
     auto dir = config.home / "sessions";
-    fs::create_directories(config.home);
-    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) system_error("create session directory");
-    struct stat st{};
-    if (lstat(dir.c_str(), &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
-        (st.st_mode & 0077) != 0)
-        throw Error("session directory must be private (0700): " + dir.string());
+    private_dir(dir);
     return dir;
 }
 
@@ -58,7 +54,8 @@ std::vector<Recording> recordings(const Config& config) {
             continue;
         auto id = item.path().stem().string();
         if (header.value("id", "") != id) continue;
-        files.push_back({id, item.path(), item.last_write_time()});
+        files.push_back({id, item.path(), item.last_write_time(), header.value("role", "main"),
+                         header.value("agent", "")});
     }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
         return a.updated > b.updated || (a.updated == b.updated && a.id > b.id);
@@ -68,23 +65,40 @@ std::vector<Recording> recordings(const Config& config) {
 
 Recording find_session(const Config& config, const std::string& id) {
     for (const auto& rec : recordings(config)) {
-        if (id == "last" || rec.id == id) return rec;
+        if (rec.id == id || (id == "last" && rec.role == "main" &&
+                             (config.name.empty() || rec.agent == config.name)))
+            return rec;
     }
     throw Error("session not found in this workspace: " + id);
 }
 
-Events read_events(const Recording& recording) {
+Events read_events(const Recording& recording, bool strict) {
     std::ifstream input(recording.file);
     if (!input) throw Error("cannot read session " + recording.id);
     Events events;
     std::string line;
     while (std::getline(input, line)) {
-        if (input.eof()) throw Error("incomplete last line in " + recording.file.string());
-        events.push_back(parse_event(line, recording.file));
+        try {
+            if (input.eof()) throw Error("incomplete last line in " + recording.file.string());
+            events.push_back(parse_event(line, recording.file));
+        } catch (const Error& e) {
+            if (strict || events.empty()) throw;
+            std::cerr << "kilncode: " << printable(e.what()) << " (using complete records only)\n";
+            break;
+        }
     }
     if (input.bad() || events.empty() || events.front().value("schema", 0) != 1)
         throw Error("unreadable or unsupported session " + recording.id);
     return events;
+}
+
+void private_dir(const fs::path& dir) {
+    fs::create_directories(dir.parent_path());
+    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) system_error("create private directory");
+    struct stat st{};
+    if (lstat(dir.c_str(), &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+        (st.st_mode & 0077) != 0)
+        throw Error("directory must be private (0700): " + dir.string());
 }
 
 void Session::start(const std::string& instructions, const Json& tools) {
@@ -99,14 +113,36 @@ void Session::start(const std::string& instructions, const Json& tools) {
     events_.clear();
     append({{"type", "session"},
             {"schema", 1},
+            {"agent", config_.name},
+            {"team", config_.team},
+            {"parent", config_.parent},
+            {"role", config_.worker()    ? "worker"
+                     : config_.answering ? "reply"
+                                         : "main"},
             {"id", id},
             {"root", config_.root.string()},
             {"instructions", redact(instructions, config_.api_key)},
             {"tools", tools}});
 }
 
+void Session::reset() {
+    log_ = Fd();
+    events_.clear();
+}
+
+void Session::refresh(const std::string& instructions, const Json& tools) {
+    auto current = redact(instructions, config_.api_key);
+    for (auto it = events_.rbegin(); it != events_.rend(); ++it) {
+        if (it->at("type") != "setup" && it->at("type") != "session") continue;
+        if (it->at("tools") == tools && it->at("instructions") == current) return;
+        break;
+    }
+    append({{"type", "setup"}, {"instructions", current}, {"tools", tools}});
+}
+
 void Session::resume(const std::string& id) {
     auto recording = find_session(config_, id);
+    if (recording.role != "main") throw Error("worker and reply logs are view-only");
     Fd file(open(recording.file.c_str(), O_APPEND | O_WRONLY | O_NOFOLLOW | O_CLOEXEC));
     if (!file) system_error("open session");
     lock(file.get());

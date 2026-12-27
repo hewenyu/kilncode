@@ -4,12 +4,10 @@ import http.server
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 
 BIN = str(Path(sys.argv.pop(1)).resolve())
@@ -141,6 +139,9 @@ class CLI(unittest.TestCase):
         self.assertTrue(all(t["type"] == "function" for t in first["tools"]))
         last = self.api.requests[-1][2]
         self.assertEqual(last, json.loads(self.cli("context").stdout))
+        self.assertEqual(first, json.loads(self.cli("context", "last", "--step", "1").stdout))
+        self.cli("context", "--step", "0", code=2)
+        self.cli("context", "--step", "8", code=1)
         seen = outputs(last)
         self.assertIn("sample.txt", seen[0])
         self.assertIn("sample.txt:2:", seen[1])
@@ -251,6 +252,7 @@ class CLI(unittest.TestCase):
         self.assertEqual(stats["tools"][0]["error"], 1)
         record = json.loads(self.cli("scripts", "csv", "--json").stdout)
         self.assertEqual(record["code"], script)
+        self.assertEqual(record["step"], 1)
         self.assertEqual(record["prompt"], "sum")
         self.assertFalse((self.root / "overdue").exists())
 
@@ -275,6 +277,74 @@ class CLI(unittest.TestCase):
         self.sequence(answer(text="ok"))
         self.cli("--resume", "last", "continue")
         self.assertFalse((self.root / "unexpected").exists())
+
+    def test_resume_pairs_unfinished_calls_without_repeating_them(self):
+        self.cli("initial")
+        file = next((self.home / "sessions").glob("*.jsonl"))
+        rows = self.events()
+        last = rows[-1]
+        last["text"] = ""
+        last["calls"] = [{"name": "shell", "id": "pending", "arguments": {"command": "touch duplicated"}}]
+        file.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.cli("--yes", "--resume", "last", "continue")
+        self.assertIn("unknown", outputs(self.api.requests[-1][2])[0])
+        self.assertFalse((self.root / "duplicated").exists())
+
+    def test_setup_updates_are_append_only(self):
+        (self.root / "AGENTS.md").write_text("local rules A")
+        self.cli("first")
+        rows = self.events()
+        file = next((self.home / "sessions").glob("*.jsonl"))
+        rows[0]["tools"] = rows[0]["tools"][:3]
+        file.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertEqual(len(json.loads(self.cli("context").stdout)["tools"]), 3)
+        (self.root / "AGENTS.md").write_text("local rules B")
+        self.cli("--resume", "last", "second")
+        body = self.api.requests[-1][2]
+        self.assertIn("local rules B", body["instructions"])
+        self.assertEqual(len(body["tools"]), 6)
+        before = json.loads(self.cli("context", "--step", "1").stdout)
+        self.assertIn("local rules A", before["instructions"])
+        self.assertEqual(len(before["tools"]), 3)
+        self.assertEqual(self.events()[:len(rows)], rows)
+        self.assertEqual(self.events()[len(rows)]["type"], "setup")
+        self.assertEqual(body, json.loads(self.cli("context").stdout))
+
+    def test_bad_tail_does_not_hide_other_sessions(self):
+        self.cli("first")
+        file = next((self.home / "sessions").glob("*.jsonl"))
+        with file.open("a") as log:
+            log.write('{"type":"ass')
+        self.cli("second")
+        for cmd in ("sessions", "scripts", "stats"):
+            self.assertIn("complete records only", self.cli(cmd, "--json").stderr)
+        self.assertEqual(len(json.loads(self.cli("sessions", "--json").stdout)), 2)
+        original = file.read_bytes()
+        self.assertIn("incomplete", self.cli("--resume", file.stem, "continue", code=1).stderr)
+        self.assertEqual(original, file.read_bytes())
+
+    def test_budget_drops_whole_older_turns_but_preserves_history(self):
+        self.cli("one" * 33000)
+        self.cli("--resume", "last", "two" * 33000)
+        self.cli("--resume", "last", "three" * 20000)
+        body = self.api.requests[-1][2]
+        self.assertEqual([i["role"] for i in body["input"]], ["user", "assistant", "user"])
+        self.assertTrue(body["input"][0]["content"].startswith("two"))
+        self.assertEqual(len([e for e in self.events() if e["type"] == "user"]), 3)
+        self.assertEqual(body, json.loads(self.cli("context").stdout))
+
+    def test_malformed_and_failed_events(self):
+        cases = [
+            stream({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "limit"}}}),
+            stream({"type": "error", "error": {"message": "invalid request"}}),
+            answer(call("write_file", {"path": "forbidden", "content": "x"}),
+                   call("write_file", {"path": "forbidden", "content": "x"})),
+            b"data: {malformed}\n\n",
+        ]
+        for case in cases:
+            self.sequence(case)
+            self.cli("--yes", "handle", code=1)
+            self.assertFalse((self.root / "forbidden").exists())
 
     def test_invalid_calls_are_reported(self):
         malformed = call("shell", {}, "no")

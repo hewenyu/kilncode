@@ -1,6 +1,7 @@
 #include "protocol.hpp"
 #include "session.hpp"
 #include <algorithm>
+#include <charconv>
 #include <iostream>
 #include <map>
 #include <set>
@@ -24,7 +25,7 @@ std::string summary(std::string_view s, size_t limit = 96) {
 void sessions(const Config& config, bool json) {
     auto rows = Json::array();
     for (const auto& recording : recordings(config)) {
-        auto events = read_events(recording);
+        auto events = read_events(recording, false);
         std::string title;
         int turns = 0;
         for (const auto& event : events) {
@@ -33,9 +34,14 @@ void sessions(const Config& config, bool json) {
         }
         rows.push_back({{"id", recording.id},
                         {"updated", events.back().at("time")},
+                        {"agent", recording.agent},
+                        {"role", recording.role},
+                        {"parent", events.front().value("parent", "")},
                         {"turns", turns},
                         {"title", title}});
-        if (!json) std::cout << recording.id << "  " << turns << " 轮  " << title << "\n";
+        if (!json)
+            std::cout << recording.id << "  " << recording.role << " " << recording.agent << "  "
+                      << turns << " 轮  " << title << "\n";
     }
     if (json)
         std::cout << dump(rows, 2) << "\n";
@@ -91,7 +97,9 @@ void usage_report(const Config& config, bool json, bool scripts, const std::stri
     for (const auto& recording : all) {
         std::map<std::string, Json> pending;
         std::string prompt;
-        for (const auto& event : read_events(recording)) {
+        size_t step = 0;
+        for (const auto& event : read_events(recording, false)) {
+            if (event.at("type") == "request") ++step;
             if (event.at("type") == "user") prompt = event.at("text").get<std::string>();
             if (event.at("type") == "assistant") {
                 const auto& usage = event.at("usage");
@@ -129,6 +137,7 @@ void usage_report(const Config& config, bool json, bool scripts, const std::stri
                         prompt.find(filter) != prompt.npos || path.find(filter) != path.npos ||
                         recording.id == filter) {
                         Json row{{"session", recording.id},
+                                 {"step", step},
                                  {"call_id", id},
                                  {"prompt", prompt},
                                  {"time", event.at("time")},
@@ -139,8 +148,8 @@ void usage_report(const Config& config, bool json, bool scripts, const std::stri
                         if (json)
                             std::cout << dump(row) << "\n";
                         else
-                            std::cout << recording.id << "  " << status << "  " << printable(path)
-                                      << "\n"
+                            std::cout << recording.id << "  #" << step << "  " << status << "  "
+                                      << printable(path) << "\n"
                                       << printable(prompt) << "\n"
                                       << printable(code) << "\n\n";
                     }
@@ -188,6 +197,7 @@ void usage_report(const Config& config, bool json, bool scripts, const std::stri
 }
 
 void show(const Events& events, bool json) {
+    size_t step = 0;
     for (const auto& event : events) {
         if (json) {
             std::cout << dump(event) << "\n";
@@ -196,10 +206,13 @@ void show(const Events& events, bool json) {
         auto type = event.at("type").get<std::string>();
         if (type == "session") {
             std::cout << "会话 " << event.at("id").get<std::string>() << "\n";
+        } else if (type == "request") {
+            std::cout << "  #" << ++step << "  " << event.at("protocol").get<std::string>() << "  "
+                      << printable(event.at("model").get<std::string>()) << "\n";
         } else if (type == "user" || type == "assistant") {
             std::cout << (type == "user" ? "\n你" : "\nKilnCode") << " · "
                       << event.at("time").get<std::string>() << "\n"
-                      << printable(event.at("text").get<std::string>()) << "\n";
+                      << printable(trim(event.at("text").get<std::string>())) << "\n";
             if (type == "assistant") {
                 for (const auto& call : event.at("calls")) {
                     std::cout << "  → " << printable(call.at("name").get<std::string>()) << " "
@@ -216,17 +229,25 @@ void show(const Events& events, bool json) {
     }
 }
 
-void context(const Events& events) {
-    for (size_t i = events.size(); i-- > 1;) {
-        if (events[i].at("type") == "request") {
-            std::cout << dump(request_body(events, i), 2) << "\n";
-            return;
-        }
+void context(const Events& events, std::string_view step) {
+    size_t wanted = 0, count = 0, selected = 0;
+    if (!step.empty()) {
+        auto end = step.data() + step.size();
+        auto [pos, error] = std::from_chars(step.data(), end, wanted);
+        if (error != std::errc{} || pos != end || !wanted)
+            throw std::invalid_argument("step must be a positive integer");
     }
-    throw Error("no recorded model request");
+    for (size_t i = 1; i < events.size(); ++i) {
+        if (events[i].at("type") != "request") continue;
+        ++count;
+        if (!wanted || count == wanted) selected = i;
+    }
+    if (!selected) throw Error("no such model request; recorded steps: " + std::to_string(count));
+    std::cout << dump(request_body(events, selected), 2) << "\n";
 }
 
-void inspect(const Config& config, const std::string& command, const std::string& id, bool json) {
+void inspect(const Config& config, const std::string& command, const std::string& id, bool json,
+             std::string_view step) {
     if (command == "sessions") return sessions(config, json);
     if (command == "stats" || command == "scripts")
         return usage_report(config, json, command == "scripts", id);
@@ -234,6 +255,6 @@ void inspect(const Config& config, const std::string& command, const std::string
     if (command == "show")
         show(events, json);
     else
-        context(events);
+        context(events, step);
 }
 }

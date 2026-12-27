@@ -1,6 +1,10 @@
 #include "tools.hpp"
+#include "peers.hpp"
+#include "session.hpp"
 #include <algorithm>
+#include <fcntl.h>
 #include <iostream>
+#include <sys/file.h>
 
 namespace kiln {
 namespace {
@@ -37,6 +41,8 @@ void validate(const Json& spec, const Json& args) {
             if (!value.is_string() ||
                 value.get_ref<const std::string&>().find('\0') != std::string::npos)
                 throw Error("invalid string: " + key);
+        } else if (field.at("type") == "array") {
+            if (!value.is_array()) throw Error("expected an array: " + key);
         } else if (!value.is_number_integer() || value < field.at("minimum") ||
                    value > field.at("maximum")) {
             throw Error("integer out of range: " + key);
@@ -47,58 +53,130 @@ void validate(const Json& spec, const Json& args) {
 bool approve(const std::string& name, const Json& args) {
     if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) return false;
     for (const auto& [key, value] : args.items()) {
-        if (key == "path") continue;
+        if (key == "path") {
+            std::cerr << "  path │ " << printable(dump(value)) << "\n";
+            continue;
+        }
         std::cerr << "  " << printable(key) << " │ "
-                  << printable(value.is_string() ? value.get<std::string>() : dump(value)) << "\n";
+                  << printable(value.is_string() ? value.get<std::string>() : dump(value, 2))
+                  << "\n";
     }
     std::cerr << "允许本次 " << name << "？[y/N] " << std::flush;
     std::string response;
-    if (!std::getline(std::cin, response)) return false;
+    char ch;
+    while (!interrupted) {
+        if (::read(STDIN_FILENO, &ch, 1) != 1) return false;
+        if (ch == '\n') break;
+        if (response.size() < 8) response.push_back(ch);
+    }
     return !interrupted && (response == "y" || response == "Y" || response == "yes");
 }
 }
 
-Tools::Tools(const Config& config) : config_(config), files_(config) {
+Tools::Tools(const Config& config, Mailbox* mailbox, const Session& session)
+    : config_(config), files_(config), mailbox_(mailbox) {
     const auto path = string_arg("Relative workspace path");
     tools_ = {
-        {schema("list_files", "List one directory (default .).", {{"path", path}}), true,
+        {schema("list_files", "List one directory (default .).", {{"path", path}}), Read,
          [this](const Json& a) { return Result{files_.list(a)}; }},
         {schema("read_file", "Read text with line numbers. Read before changing existing files.",
                 {{"path", path},
                  {"offset", number_arg(1048576, "First line, default 1")},
                  {"limit", number_arg(2000, "Line count, default 200")}},
                 {"path"}),
-         true, [this](const Json& a) { return Result{files_.read(a)}; }},
+         Read, [this](const Json& a) { return Result{files_.read(a)}; }},
         {schema("search",
                 "Find literal text recursively in a directory or one file. Returns path:line.",
                 {{"query", string_arg("Case-sensitive text")}, {"path", path}}, {"query"}),
-         true, [this](const Json& a) { return Result{files_.search(a)}; }},
+         Read, [this](const Json& a) { return Result{files_.search(a)}; }},
         {schema("write_file", "Create a file and parents or replace a previously read file.",
                 {{"path", path}, {"content", string_arg("Full file contents")}},
                 {"path", "content"}),
-         false, [this](const Json& a) { return Result{files_.change(a, false)}; }},
+         Write, [this](const Json& a) { return files_.change(a, false); }},
         {schema("edit_file", "Replace one exact, unique substring in a previously read file.",
                 {{"path", path},
                  {"old_text", string_arg("Unique text, without line numbers")},
                  {"new_text", string_arg("Replacement text")}},
                 {"path", "old_text", "new_text"}),
-         false, [this](const Json& a) { return Result{files_.change(a, true)}; }},
+         Write, [this](const Json& a) { return files_.change(a, true); }},
         {schema("shell",
                 "Run a non-interactive /bin/sh command at the workspace root. No persistent shell.",
                 {{"command", string_arg("Command or short script")},
                  {"timeout_seconds", number_arg(120, "Default 30 seconds")}},
                 {"command"}),
-         false, shell}};
+         Shell, shell},
+        {schema(
+             "list_agents",
+             "Inspect peer agents, their current tasks, progress and availability. Optional name.",
+             {{"name", string_arg("Exact peer name")}}),
+         Peer,
+         [this](const Json& a) {
+             return Result{dump(peers(mailbox_->board(), a.value("name", "")))};
+         }},
+        {schema("send_message",
+                "Send one message to a peer by name. For a question to another terminal, set "
+                "wait_seconds. Workers exchange notes without auto-replies.",
+                {{"to", string_arg("Agent name without @")},
+                 {"text", string_arg("Message or question")},
+                 {"wait_seconds", number_arg(60, "Ask another terminal and wait up to this long")}},
+                {"to", "text"}),
+         Peer,
+         [this](const Json& a) {
+             int wait = config_.worker() ? 0 : a.value("wait_seconds", 0);
+             auto result = mailbox_->send(a.at("to"), a.at("text"), wait ? "question" : "note");
+             if (wait && result.at("online").get<bool>())
+                 result["replies"] = mailbox_->receive(wait, false, result.at("id"));
+             return Result{dump(result)};
+         }},
+        {schema("receive_messages",
+                "Read incoming messages or recent replies. Optionally wait briefly for a teammate.",
+                {{"wait_seconds", number_arg(30, "Seconds to wait for messages")}}),
+         Peer,
+         [this](const Json& a) {
+             auto wait = a.value("wait_seconds", 0);
+             auto rows = mailbox_->receive(wait, config_.worker());
+             if (rows.empty() && !wait && !config_.worker()) rows = mailbox_->recent();
+             return Result{dump(rows)};
+         }},
+        {schema("delegate",
+                "Dispatch 2-4 concurrent workers sharing this directory and wait for all reports. "
+                "Assign distinct relative paths. Empty files means read-only. Workers can message "
+                "each other but cannot run commands.",
+                {{"tasks", task_schema()}}, {"tasks"}),
+         Delegate, [this, &session](const Json& a) {
+             return delegate(config_, mailbox_, session.id(), a.at("tasks"));
+         }}};
+}
+
+bool Tools::enabled(Access access) const {
+    switch (access) {
+    case Read:
+        return true;
+    case Write:
+        return config_.permission != Permission::ReadOnly;
+    case Shell:
+        return !config_.worker() && config_.permission != Permission::ReadOnly;
+    case Peer:
+        return mailbox_ && !config_.answering;
+    case Delegate:
+        return config_.swarm && config_.save && !config_.worker() && !config_.answering;
+    }
+    return false;
 }
 
 Json Tools::definitions() const {
     auto all = Json::array();
-    for (const auto& tool : tools_) {
-        auto spec = tool.schema;
-        spec["read_only"] = tool.read_only;
-        all.push_back(std::move(spec));
-    }
+    for (const auto& tool : tools_)
+        all.push_back(tool.schema);
     return all;
+}
+
+Json Tools::available() const {
+    auto names = Json::array();
+    for (const auto& tool : tools_) {
+        if (enabled(tool.access)) names.push_back(tool.schema.at("name"));
+    }
+    return names;
 }
 
 Result Tools::run(const Json& call) {
@@ -109,15 +187,25 @@ Result Tools::run(const Json& call) {
                                [&](const Tool& t) { return t.schema.at("name") == name; });
         if (it == tools_.end()) throw Error("unknown tool: " + name);
         validate(it->schema.at("parameters"), args);
-        std::cerr << "  → " << name;
-        for (const auto& key : {"path", "query", "command"}) {
-            if (args.contains(key)) std::cerr << " " << printable(clip(dump(args.at(key)), 180));
-        }
-        std::cerr << "\n";
-        if (!it->read_only) {
-            if (config_.permission == Permission::ReadOnly)
-                return {"Read-only mode: operation denied.", "denied"};
-            if (config_.permission == Permission::Ask && !approve(name, args))
+        if (!enabled(it->access))
+            return {"Operation denied by the current role or permissions.", "denied"};
+        {
+            Fd console;
+            if (config_.worker()) {
+                console = Fd(open(config_.board().c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+                if (!console || flock(console.get(), LOCK_EX) < 0)
+                    system_error("lock worker console");
+                std::cerr << "    @" << config_.name;
+            }
+            const bool ask = (it->access == Write || it->access == Shell) &&
+                             config_.permission == Permission::Ask;
+            std::cerr << "  → " << name;
+            for (const auto& key : {"path", "query", "command", "to"}) {
+                if (!args.contains(key) || ask) continue;
+                std::cerr << " " << printable(clip(dump(args.at(key)), 180));
+            }
+            std::cerr << "\n";
+            if (ask && !approve(name, args))
                 return {"Permission denied. Do not retry or bypass this operation.", "denied"};
         }
         if (interrupted) return {"Interrupted before execution", "denied"};

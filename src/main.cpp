@@ -1,3 +1,4 @@
+#include "peers.hpp"
 #include "session.hpp"
 #include <charconv>
 #include <cstdlib>
@@ -12,16 +13,20 @@ constexpr auto help = R"(KilnCode  ·  终端编程助手
   kilncode [选项]                         开始交互会话
   kilncode [选项] "任务"                  单次执行，也可从标准输入读取
   kilncode --resume <ID|last> [任务]      继续当前项目的会话
+  kilncode swarm "目标"                   一个 Leader 在本目录并行派工
+  kilncode agents [--json]               查看独立终端及在线状态
+  kilncode inbox 名字 [--json]            查看本机收件箱
   kilncode sessions [--json]             列出会话
   kilncode show [ID|last] [--json]       回看会话，--json 输出 JSONL
-  kilncode context [ID|last]             还原最后一次模型请求（不含请求头）
+  kilncode context [ID|last] [--step N]  还原第 N 次模型请求，默认最近一次
   kilncode stats [--json]                统计工具与常用脚本
   kilncode scripts [关键词] [--json]      展开命令和脚本，按任务或内容筛选
 
 选项
+  --name <名字>                          本机终端名，如 ci 或 cd
   -C <目录>                              指定项目根目录
   --protocol responses|anthropic         接口协议，默认 responses
-  --read-only                            仅开放读文件、列目录和搜索
+  --read-only                            禁用文件修改和 Shell，保留本机通信
   --yes                                  允许写入及任意本机命令，无沙箱
   --no-save                              不保存本次会话
   --max-steps <1..100>                   每轮最多请求模型的次数，默认 24
@@ -45,7 +50,7 @@ int cli(int argc, char** argv) {
     config.model = env("KILNCODE_MODEL", config.model);
     config.protocol = env("KILNCODE_PROTOCOL", config.protocol);
     fs::path dir = ".";
-    std::string resume, command, id = "last", prompt;
+    std::string resume, command, id = "last", prompt, step;
     bool json = false, literal = false;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
@@ -66,6 +71,10 @@ int cli(int argc, char** argv) {
             return 0;
         } else if (arg == "-C")
             dir = value();
+        else if (arg == "--step")
+            step = value();
+        else if (arg == "--name")
+            config.name = value();
         else if (arg == "--protocol")
             config.protocol = value();
         else if (arg == "--no-save")
@@ -88,7 +97,7 @@ int cli(int argc, char** argv) {
             throw std::invalid_argument("unknown option: " + arg);
         else if (positional.empty() && command.empty() &&
                  (arg == "sessions" || arg == "show" || arg == "context" || arg == "stats" ||
-                  arg == "scripts"))
+                  arg == "scripts" || arg == "agents" || arg == "inbox" || arg == "swarm"))
             command = arg;
         else
             positional.push_back(arg);
@@ -103,6 +112,23 @@ int cli(int argc, char** argv) {
     }
     config.home = fs::weakly_canonical(fs::absolute(home));
     fs::current_path(config.root);
+    if (!step.empty() && command != "context")
+        throw std::invalid_argument("--step requires context");
+    if (command == "swarm") {
+        config.swarm = true;
+        command.clear();
+        if (positional.empty() && isatty(STDIN_FILENO))
+            throw std::invalid_argument("swarm requires a goal");
+    }
+    if (command == "agents" || command == "inbox") {
+        if (positional.size() > 1) throw std::invalid_argument("specify one agent");
+        auto target = positional.empty() ? std::string{} : positional.front();
+        if (command == "agents")
+            show_peers(config, target, json);
+        else
+            show_mail(config, target, json);
+        return 0;
+    }
     if (!command.empty()) {
         if (!resume.empty() || positional.size() > 1 ||
             (!positional.empty() && command != "show" && command != "context" &&
@@ -110,11 +136,13 @@ int cli(int argc, char** argv) {
             throw std::invalid_argument("unexpected argument for " + command);
         if (command == "scripts") id.clear();
         if (!positional.empty()) id = positional.front();
-        inspect(config, command, id, json);
+        inspect(config, command, id, json, step);
         return 0;
     }
     if (json)
         throw std::invalid_argument("--json is available for sessions, show, scripts and stats");
+    if (!config.save && (config.swarm || !config.name.empty()))
+        throw std::invalid_argument("swarm and --name require session storage");
     if (!config.save && !resume.empty())
         throw std::invalid_argument("--resume cannot use --no-save");
     for (const auto& word : positional) {

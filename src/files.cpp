@@ -184,8 +184,11 @@ std::string Files::search(const Json& args) const {
     return out;
 }
 
-std::string Files::change(const Json& args, bool edit) {
+Result Files::change(const Json& args, bool edit) {
     auto path = checked(args.at("path").get<std::string>());
+    if (config_.worker() &&
+        std::find(config_.owned.begin(), config_.owned.end(), path.string()) == config_.owned.end())
+        throw Error("outside assigned files; ask the leader to reassign this path");
     auto name = path.filename();
     if (path == ".") throw Error("expected a file path");
     bool exists = fs::exists(config_.root / path);
@@ -211,7 +214,7 @@ std::string Files::change(const Json& args, bool edit) {
     }
     if (after.size() > file_limit || after.find('\0') != after.npos)
         throw Error("expected text up to 1 MiB");
-    if (exists && before == after) return "No change to " + path.string();
+    if (exists && before == after) return {"No change to " + path.string()};
     auto dir = directory(config_.root, path.parent_path(), !exists);
     const auto tmp = ".kiln-write-" + std::to_string(std::random_device{}());
     Fd file(openat(dir.get(), tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644));
@@ -238,6 +241,6 @@ std::string Files::change(const Json& args, bool edit) {
     }
     if (snapshots_.size() >= 32) snapshots_.erase(snapshots_.begin());
     snapshots_[path.string()] = after;
-    return "Wrote " + std::to_string(after.size()) + " bytes to " + path.string();
+    return {"Wrote " + std::to_string(after.size()) + " bytes to " + path.string(), "ok", true};
 }
 }

@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -9,7 +10,7 @@ Json new_request(const Config& config, const Events& events) {
     for (size_t i = events.size(); i-- > 1;) {
         const auto& event = events[i];
         const auto& type = event.at("type");
-        if (type == "request" || type == "error") continue;
+        if (type == "request" || type == "error" || type == "setup") continue;
         bytes += dump(event).size();
         if (bytes > budget && first != events.size()) break;
         if (bytes > budget && !omit && type == "tool") omit = i + 1;
@@ -25,12 +26,19 @@ Json new_request(const Config& config, const Events& events) {
 }
 
 Json request_body(const Events& events, size_t request_index) {
-    const auto& header = events.at(0);
+    size_t setup = request_index;
+    while (setup > 0 && events.at(setup).at("type") != "setup")
+        --setup;
+    const auto& header = events.at(setup);
     const auto& req = events.at(request_index);
     const bool anthropic = req.at("protocol") == "anthropic";
     auto tools = Json::array();
     for (auto spec : header.at("tools")) {
-        if (req.at("read_only").get<bool>() && !spec.at("read_only").get<bool>()) continue;
+        if (req.contains("available")) {
+            const auto& names = req.at("available");
+            if (std::find(names.begin(), names.end(), spec.at("name")) == names.end()) continue;
+        } else if (req.at("read_only").get<bool>() && !spec.at("read_only").get<bool>())
+            continue;
         spec.erase("read_only");
         if (anthropic) {
             spec["input_schema"] = spec.at("parameters");
@@ -93,7 +101,8 @@ Json request_body(const Events& events, size_t request_index) {
         }
     }
     Json body{{"model", req.at("model")}, {"stream", true}, {"tools", tools}};
-    body[anthropic ? "system" : "instructions"] = header.at("instructions");
+    body[anthropic ? "system" : "instructions"] =
+        header.at("instructions").get<std::string>() + req.value("mode", "");
     body[anthropic ? "messages" : "input"] = std::move(messages);
     body[anthropic ? "max_tokens" : "max_output_tokens"] = 8192;
     if (!anthropic) body["store"] = false;
