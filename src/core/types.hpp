@@ -10,8 +10,8 @@
 namespace kilncode {
 using Clock = std::chrono::steady_clock;
 using Pump = std::function<void()>;
-extern volatile std::sig_atomic_t terminating;
 enum class PermissionMode { Full, Auto };
+enum class RoleKind { Commander, Executor, Auditor };
 enum class CorpsState { Idle, Thinking, ToolRunning, Auditing, AwaitingApproval, Paused, Halted };
 
 struct InvalidEffort : Error {
@@ -76,7 +76,9 @@ struct Settings {
         max_delay = 16000;
     explicit Settings(Paths p);
     const ModelProfile& select(const std::string& role, const std::string& name) const;
+    void assign(const std::string& role, const std::string& name, std::string effort = {});
     void choose(const std::string& role, const std::string& name, std::string effort = {});
+    ModelProfile active(RoleKind role) const;
     ModelProfile active(const std::string& role) const;
     Json choices(const std::string& role) const;
     Json routing() const;
@@ -121,6 +123,8 @@ Json load_json(const fs::path& path, Json fallback = Json::object(), bool follow
 void atomic_json(const fs::path& path, const Json& data);
 void append_line(const fs::path& path, const Json& row);
 Fd lock_file(const fs::path& path, int mode, const Pump& pump = {});
+std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,
+                                                          size_t limit = SIZE_MAX);
 Json lines(const fs::path& path, uint64_t& from, size_t limit = SIZE_MAX);
 Json lines(const fs::path& path);
 std::string slurp(const fs::path& file, size_t cap = 1024 * 1024, bool follow_symlink = false);

@@ -166,7 +166,6 @@ Fd lock_file(const fs::path& path, int mode, const Pump& pump) {
     }
 }
 
-#include <atomic>
 std::string slurp(const fs::path& file, size_t cap, bool follow_symlink) {
     int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (follow_symlink ? 0 : O_NOFOLLOW);
     Fd fd(open(file.c_str(), flags));
@@ -217,8 +216,9 @@ void append_line(const fs::path& path, const Json& row) {
     write_all(fd.get(), dump(row) + "\n");
 }
 
-Json lines(const fs::path& path, uint64_t& from, size_t limit) {
-    Json rows = Json::array();
+std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,
+                                                          size_t limit) {
+    std::vector<std::pair<Json, uint64_t>> rows;
     if (!fs::exists(path)) return rows;
     if (fs::is_symlink(path)) throw Error("invalid journal path");
     std::ifstream src(path);
@@ -231,6 +231,14 @@ Json lines(const fs::path& path, uint64_t& from, size_t limit) {
         if (!item.is_object())
             throw Error("invalid record at byte " + std::to_string(from) + " in " + path.string());
         from += line.size() + 1;
+        rows.emplace_back(std::move(item), from);
+    }
+    return rows;
+}
+Json lines(const fs::path& path, uint64_t& from, size_t limit) {
+    Json rows = Json::array();
+    for (auto& [item, off] : lines_with_offsets(path, from, limit)) {
+        (void)off;
         rows.push_back(std::move(item));
     }
     return rows;

@@ -6,8 +6,9 @@
 #include <sys/stat.h>
 
 namespace kilncode {
-Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& path, bool resume)
-    : cfg_(cfg), corps_(std::move(corps)), actor_(std::move(actor)) {
+Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& path, bool resume,
+         RoleKind role)
+    : cfg_(cfg), corps_(std::move(corps)), actor_(std::move(actor)), role_(role) {
     fd_ = Fd(open(path.c_str(),
                   O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW | (resume ? 0 : O_CREAT | O_EXCL),
                   0600));
@@ -46,7 +47,7 @@ Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& pa
     }
 }
 void Log::append(std::string type, Json payload, Json opaque, const ModelProfile* used) {
-    auto model = used ? *used : cfg_.active("commander");
+    auto model = used ? *used : cfg_.active(role_);
     cfg_.scrub(payload);
     cfg_.scrub(opaque);
     const auto& usage = payload.value("usage", Json::object());
@@ -119,7 +120,7 @@ void Log::setup(const std::string& instructions, const Json& tools) {
 }
 
 Json Log::request() {
-    auto m = cfg_.active("commander");
+    auto m = cfg_.active(role_);
     Json payload = {{"extra", m.extra},
                     {"wire", m.wire()},
                     {"context_limit", m.context_limit},

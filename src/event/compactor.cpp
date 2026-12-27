@@ -110,7 +110,7 @@ size_t Log::tokens() const {
 }
 
 bool Log::compact(bool manual, bool preparing_request) {
-    const auto& profile = cfg_.profiles.at(cfg_.commander);
+    const auto profile = cfg_.active(role_);
     const auto consumed = tokens();
     // Always protect the active user goal even during end-of-turn or manual compaction.
     // Reserve setup and unsent notes only when preparing an active upstream request.

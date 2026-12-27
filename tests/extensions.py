@@ -176,6 +176,21 @@ print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn"
         for block in blocks[2:]:
             self.assertIn("hook note", block["text"])
 
+    def test_oneshot_plugin_over_256kb_json_and_fenced_auditor_json(self):
+        self.install("bigjson", 'print(json.dumps({"blob": "x" * 300000}))',
+                     harness={"mutates_files": False})
+        self.sequence(
+            answer(call("bigjson", {}, "b1")),
+            answer(text='```json\n{"decision":"allow","reason":"safe read"}\n```'),
+            answer(text="big ok"))
+        self.cli("--name", "big", "--mode", "auto", "run bigjson")
+        out = outputs(self.api.requests[-1][2])[0]
+        parsed = json.loads(out)
+        self.assertTrue(parsed.get("truncated"))
+        audits = [e["payload"] for e in self.events("big") if e["type"] == "audit_decision"]
+        self.assertEqual(audits[0]["decision"], "allow")
+        self.assertEqual(audits[0]["reason"], "safe read")
+
 
 if __name__ == "__main__":
     unittest.main()

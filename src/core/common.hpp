@@ -63,6 +63,7 @@ class Fd {
 };
 
 extern volatile std::sig_atomic_t interrupted;
+extern volatile std::sig_atomic_t terminating;
 constexpr size_t output_limit = 24 * 1024;
 std::string timestamp();
 std::string new_id();

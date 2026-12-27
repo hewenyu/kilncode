@@ -8,7 +8,6 @@
 #endif
 
 namespace kilncode {
-volatile std::sig_atomic_t terminating = 0;
 namespace {
 constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
 
@@ -189,7 +188,7 @@ int cli(int argc, char** argv) {
             auto& r = routes.at(role);
             auto level = r.value("reasoning_level", Json(nullptr));
             auto override = lead ? opt.commander_effort : opt.executor_effort;
-            cfg.choose(role, r.at("profile"),
+            cfg.assign(role, r.at("profile"),
                        !override.empty()   ? override
                        : level.is_string() ? level.get<std::string>()
                                            : "");
@@ -199,10 +198,10 @@ int cli(int argc, char** argv) {
     if (slots) cfg.slots = slots;
     if (!opt.permission.empty()) cfg.set_permission(opt.permission);
     if (!opt.commander.empty() || !opt.commander_effort.empty())
-        cfg.choose("commander", opt.commander.empty() ? cfg.commander : opt.commander,
+        cfg.assign("commander", opt.commander.empty() ? cfg.commander : opt.commander,
                    opt.commander_effort);
     if (!opt.executor.empty() || !opt.executor_effort.empty())
-        cfg.choose("executor", opt.executor.empty() ? cfg.executor : opt.executor,
+        cfg.assign("executor", opt.executor.empty() ? cfg.executor : opt.executor,
                    opt.executor_effort);
     if (cmd == "models") {
         Json result = {

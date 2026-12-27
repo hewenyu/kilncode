@@ -70,7 +70,15 @@ void merge_config(Json& data, const fs::path& file, bool follow_symlink) {
 
 Settings::Settings(Paths p) : paths(std::move(p)), data(defaults()) {
     merge_config(data, paths.home / "config.json", true);
+    const auto global_defaults = data.at("corps_defaults");
+    const bool global_auto = global_defaults.value("permission_mode", "full") == "auto";
     merge_config(data, paths.root / ".kilncode/config.json", false);
+    if (global_auto) {
+        if (data["corps_defaults"].value("permission_mode", "full") != "auto")
+            data["corps_defaults"]["permission_mode"] = "auto";
+        if (global_defaults.contains("whitelist"))
+            data["corps_defaults"]["whitelist"] = global_defaults.at("whitelist");
+    }
     const auto& defs = data.at("profiles");
     if (!defs.is_object()) throw Error("profiles must be an object");
     for (const auto& [name, d] : defs.items()) {
@@ -154,7 +162,7 @@ Settings::Settings(Paths p) : paths(std::move(p)), data(defaults()) {
             level = cfg.at("default_reasoning").get<std::string>();
             if (level.empty()) throw Error("empty default_reasoning for " + std::string(role));
         }
-        choose(role, cfg.at("default"), level);
+        assign(role, cfg.at("default"), level);
     }
     auditor = data.at("roles").at("auditor").at("profile");
     if (!profiles.contains(auditor)) throw Error("unknown auditor profile");

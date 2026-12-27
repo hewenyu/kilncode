@@ -39,7 +39,7 @@ add_executable(kilncode
     src/event/jsonl_store.cpp src/event/compactor.cpp src/event/history.cpp
     src/protocol/retry_policy.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
     src/corps/commander.cpp src/corps/control.cpp src/corps/uds.cpp src/corps/blackboard.cpp
-    src/security/permission_gate.cpp src/swarm/wave_scheduler.cpp
+    src/security/approval_broker.cpp src/security/permission_gate.cpp src/swarm/wave_scheduler.cpp
     src/plugin/registry.cpp src/tools/bootstrap_tools.cpp src/tui/app_ui.cpp src/web/server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     config/defaults.json ui/index.html ui/style.css ui/app.js)

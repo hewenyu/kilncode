@@ -76,6 +76,15 @@ ModelProfile with_effort(ModelProfile m, const std::string& id) {
     return m;
 }
 
+void Settings::assign(const std::string& role, const std::string& name, std::string effort) {
+    const auto& target = select(role, name);
+    auto& current = role == "commander" ? commander_effort : executor_effort;
+    if (effort.empty()) effort = target.reasoning.resolve_on_switch(std::nullopt).value_or("");
+    const auto selected = with_effort(target, effort);
+    current = selected.reasoning_level.value_or("");
+    (role == "commander" ? commander : executor) = name;
+}
+
 void Settings::choose(const std::string& role, const std::string& name, std::string effort) {
     const auto& target = select(role, name);
     auto& current = role == "commander" ? commander_effort : executor_effort;
@@ -85,11 +94,17 @@ void Settings::choose(const std::string& role, const std::string& name, std::str
     (role == "commander" ? commander : executor) = name;
 }
 
-ModelProfile Settings::active(const std::string& role) const {
-    if (role == "auditor") return with_effort(profiles.at(auditor), auditor_effort);
-    bool lead = role == "commander";
+ModelProfile Settings::active(RoleKind role) const {
+    if (role == RoleKind::Auditor) return with_effort(profiles.at(auditor), auditor_effort);
+    bool lead = role == RoleKind::Commander;
     return with_effort(profiles.at(lead ? commander : executor),
                        lead ? commander_effort : executor_effort);
+}
+
+ModelProfile Settings::active(const std::string& role) const {
+    if (role == "auditor") return active(RoleKind::Auditor);
+    if (role == "commander") return active(RoleKind::Commander);
+    return active(RoleKind::Executor);
 }
 Json Settings::choices(const std::string& role) const {
     auto out = Json::array();

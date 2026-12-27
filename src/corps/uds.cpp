@@ -65,6 +65,7 @@ bool alive(Json& row, const fs::path& run) {
     auto id = row.at("corps_id").get<std::string>();
     check_id(id);
     auto pid = row.value("pid", 0);
+    if (!row.value("online", false) && pid <= 0) return false;
     auto owned = lock_file(run / (id + ".lock"), LOCK_EX | LOCK_NB);
     if (!owned && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
     if (owned && row.value("online", false)) {
@@ -275,6 +276,7 @@ void Server::tick(const std::function<Json(const Json&)>& handle) {
             }
             flush(c);
         } catch (const std::exception&) {
+            flush(c);
             c.dead = true;
         }
     }
