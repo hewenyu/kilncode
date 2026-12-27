@@ -80,7 +80,17 @@ Json request_body(const Events& events, size_t request_index) {
                                {"content", result},
                                {"is_error", failed}});
             } else {
-                if (failed) result = event.at("status").get<std::string>() + ": " + result;
+                if (failed) {
+                    // Responses has no is_error field. Keep an executor report parseable
+                    // even if only one member failed or the wave exceeded its slot limit.
+                    auto object = Json::parse(result, nullptr, false);
+                    if (object.is_object()) {
+                        object["tool_status"] = event.at("status");
+                        result = dump(object);
+                    } else {
+                        result = event.at("status").get<std::string>() + ": " + result;
+                    }
+                }
                 messages.push_back({{"type", "function_call_output"},
                                     {"call_id", event.at("call_id")},
                                     {"output", result}});

@@ -1,5 +1,6 @@
 """Exercise the installed CLI against a local model endpoint."""
 import contextlib
+import errno
 import http.server
 import json
 import pty
@@ -78,17 +79,43 @@ class Window:
         os.close(slave)
         self.buf = b""
         self.name = name
+        self.changed = threading.Condition()
+        self.stopping = threading.Event()
+        self.closed = False
+        self.reader = threading.Thread(target=self.drain, daemon=True)
+        self.reader.start()
+
+    def drain(self):
+        # Emulate a real terminal even while the test is listening on UDS, HTTP
+        # or another window. Darwin's PTY can fill after a single status panel.
+        try:
+            while not self.stopping.is_set():
+                if not select.select([self.master], [], [], 0.1)[0]:
+                    continue
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break  # Linux signals the last slave closing with EIO.
+                if not chunk:
+                    break
+                with self.changed:
+                    self.buf += chunk
+                    self.changed.notify_all()
+        finally:
+            with self.changed:
+                self.closed = True
+                self.changed.notify_all()
 
     def expect(self, needle, timeout=6):
-        end = time.monotonic() + timeout
         token = needle.encode()
-        while token not in self.buf:
-            if time.monotonic() > end or self.p.poll() is not None:
+        with self.changed:
+            self.changed.wait_for(lambda: token in self.buf or self.closed, timeout)
+            if token not in self.buf:
                 raise AssertionError(f"{self.name}: no {needle!r} in {self.buf.decode(errors='replace')!r}")
-            if select.select([self.master], [], [], 0.1)[0]:
-                self.buf += os.read(self.master, 65536)
-        head, self.buf = self.buf.split(token, 1)
-        return head.decode(errors="replace")
+            head, self.buf = self.buf.split(token, 1)
+            return head.decode(errors="replace")
 
     def send(self, line):
         os.write(self.master, (line + "\n").encode())
@@ -102,6 +129,8 @@ class Window:
                 self.p.kill()
                 self.p.wait()
         if self.master >= 0:
+            self.stopping.set()
+            self.reader.join(timeout=2)
             os.close(self.master)
             self.master = -1
 

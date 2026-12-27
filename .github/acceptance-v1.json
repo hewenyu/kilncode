@@ -128,6 +128,18 @@
       "round": 2,
       "command": "python3 tests/extensions.py build/kilncode -v Extensions.test_read_only_worker_cannot_trigger_mutating_hooks Extensions.test_structured_hook_notes_follow_tool_results",
       "expectOutput": "test_structured_hook_notes_follow_tool_results"
+    },
+    {
+      "id": "v1-wave-conflicts",
+      "round": 3,
+      "command": "python3 tests/swarm.py build/kilncode -v Swarm.test_competing_waves_report_conflicts_and_can_undo_by_worker Swarm.test_limits_invalid_assignments_and_forbidden_grandchildren Swarm.test_child_failure_stays_local_and_rework_has_fresh_id",
+      "expectOutput": "test_competing_waves_report_conflicts_and_can_undo_by_worker"
+    },
+    {
+      "id": "v1-terminal-drain",
+      "round": 3,
+      "command": "python3 tests/collaboration.py build/kilncode -v Collaboration.test_console_keeps_draining_while_operator_controls_over_socket",
+      "expectOutput": "test_console_keeps_draining_while_operator_controls_over_socket"
     }
   ],
   "blockers": [],

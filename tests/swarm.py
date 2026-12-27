@@ -98,6 +98,8 @@ class Swarm(CLI):
         for reason, result in zip(["active_slots", "conflicting file ownership", "candidate", "high, max",
                                    '"ok":false'], out):
             self.assertIn(reason, result)
+        self.assertEqual(json.loads(out[0])["active_slots"], [])
+        self.assertFalse(json.loads(out[-1])["reports"][0]["ok"])
         self.assertFalse((self.root / "b").exists())
         results = outputs(self.api.requests[-2][2])
         self.assertEqual(len(results), 3)
@@ -112,7 +114,9 @@ class Swarm(CLI):
         self.cli("--name", "parent", "swarm", "finish")
         self.assertEqual([b["model"] for _, _, b in self.api.requests],
                          ["two", *(["none"] * 5), "two", "none", "two"])
-        self.assertIn("upstream_failed", outputs(self.api.requests[6][2])[0])
+        failed = json.loads(outputs(self.api.requests[6][2])[0])
+        self.assertEqual(failed["tool_status"], "error")
+        self.assertTrue(failed["reports"][0]["upstream_failed"])
         self.assertNotIn("flaky", json.dumps(self.api.requests[7][2]))
         self.assertEqual(self.events("parent/wave-02/unit-1")[-1]["payload"]["summary"], "new success")
         self.assertEqual(self.events("parent/wave-01/unit-1")[-1]["payload"]["ok"], False)
@@ -235,6 +239,54 @@ class Swarm(CLI):
         two.send("/swarm two")
         one.expect("team one ready", 12)
         two.expect("team two ready", 12)
+
+    def test_competing_waves_report_conflicts_and_can_undo_by_worker(self):
+        leaders = ["build-one", "build-two"]
+        files = ["a.txt", "b.txt"]
+        for path in files:
+            (self.root / path).write_text("original\n")
+        ready = threading.Barrier(len(leaders) * len(files), timeout=8)
+        edits, reports = {}, {}
+
+        def respond(body):
+            prompt = body["input"][0]["content"]
+            out = outputs(body)
+            if prompt in leaders:
+                if not out:
+                    tasks = [{"task": prompt + " " + path, "files": [path]} for path in files]
+                    return answer(call("spawn_unit", {"units": tasks}))
+                reports[prompt] = json.loads(out[0])["reports"]
+                return answer(text="reported " + prompt)
+            owner, path = prompt.split()
+            if not out:
+                return answer(call("read_file", {"path": path}))
+            if len(out) == 1:
+                self.assertIn("original", out[0])
+                ready.wait()  # All four readers saw the same initial versions.
+                return answer(call("edit_file", {"path": path, "old_str": "original", "new_str": owner}, "edit"))
+            edits[owner, path] = out[-1]
+            return answer(text="returned")
+
+        self.api.respond = respond
+        windows = {name: self.window(name) for name in leaders}
+        for name, win in windows.items():
+            win.send(name)
+        for name, win in windows.items():
+            win.expect("reported " + name, 15)
+        history = json.loads(self.cli("journal", "--json").stdout)
+        self.assertEqual(len(history), len(files))
+        for index, path in enumerate(files):
+            winner = (self.root / path).read_text().strip()
+            self.assertIn(winner, leaders)
+            actor = next(row["actor"] for row in history if row["path"] == path)
+            self.assertEqual(actor, f"{winner}/wave-01/unit-{index + 1}")
+            for name in leaders:
+                self.assertEqual(reports[name][index]["ok"], winner == name)
+                if name != winner:
+                    for expected in ("CAS conflict", "last_actor=" + actor, "-original", "+" + winner):
+                        self.assertIn(expected, edits[name, path])
+            self.cli("rollback", actor)
+            self.assertEqual((self.root / path).read_text(), "original\n")
 
 
 if __name__ == "__main__":

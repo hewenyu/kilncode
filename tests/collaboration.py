@@ -3,6 +3,7 @@ import concurrent.futures
 import fcntl
 import json
 from pathlib import Path
+import socket
 import threading
 import time
 import unittest
@@ -343,6 +344,25 @@ class Collaboration(CLI):
         self.assertEqual([e["payload"]["decision"] for e in rows if e["type"] == "corps_msg_in"], ["reject"])
         self.assertEqual([e["payload"]["note"] for e in rows if e["type"] == "approval_resolved"], ["cancelled"])
         self.assertEqual(len(self.api.requests), 2)
+
+    def test_console_keeps_draining_while_operator_controls_over_socket(self):
+        self.env.pop("NO_COLOR", None)
+        w = self.window("models")
+        # RPC invokes a full status panel on the TUI for every change. A real
+        # terminal keeps consuming it even when the user is working elsewhere.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(self.rows("models")[0]["socket"])
+            with client.makefile("rb") as stream:
+                for i in range(40):
+                    level = "max" if i % 2 == 0 else "high"
+                    op = {"op": "set_reasoning", "role": "commander", "reasoning_level": level}
+                    client.sendall((json.dumps(op) + "\n").encode())
+                    result = json.loads(stream.readline())
+                    self.assertEqual(result["reasoning_level"], level)
+        w.send("/effort commander")
+        w.expect("● high")
+        self.assertFalse(self.api.requests)
 
 
 if __name__ == "__main__":
