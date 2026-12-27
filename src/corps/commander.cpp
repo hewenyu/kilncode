@@ -236,7 +236,10 @@ int Corps::run() {
             result = turn(unit_.task);
         } catch (const std::exception& e) {
             auto reason = cfg_.clean(e.what());
-            log_->append("unit_error", {{"reason", reason}});
+            try {
+                log_->append("unit_error", {{"reason", reason}});
+            } catch (...) {
+            }
             result = {{"actor", actor_},
                       {"ok", false},
                       {"summary", reason},
@@ -247,7 +250,10 @@ int Corps::run() {
         result["name"] = unit_.name;
         result["profile"] = cfg_.commander;
         result["reasoning_level"] = cfg_.active("commander").level();
-        log_->append("subagent_result", result);
+        try {
+            log_->append("subagent_result", result);
+        } catch (...) {
+        }
         return result.at("ok").get<bool>() ? 0 : 1;
     }
     std::unique_ptr<Terminal> terminal;
@@ -320,9 +326,12 @@ int Corps::run() {
             auto message = cfg_.clean(e.what());
             bool cancelled = interrupted || terminating;
             close_pending(actor_);
-            log_->repair();
-            reply_pending("未完成。" + message);
-            log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+            try {
+                log_->repair();
+                reply_pending("未完成。" + message);
+                log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+            } catch (...) {
+            }
             std::cerr << "kilncode: " << printable(message) << "\n";
             meta_["last_error"] = clip(message, 600);
             meta_["tool"] = "";

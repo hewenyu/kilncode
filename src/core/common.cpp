@@ -63,7 +63,7 @@ std::string clip(std::string_view s, size_t limit) {
 }
 
 std::string redact(std::string text, std::string_view key) {
-    if (key.empty()) return text;
+    if (key.size() < 4) return text;
     size_t pos = 0;
     while ((pos = text.find(key, pos)) != text.npos) {
         text.replace(pos, key.size(), "[REDACTED]");

@@ -1,8 +1,8 @@
-# 模型、思考档位与权限
+# 模型、思考档位、认证与权限
 
 ## 选择模型
 
-直接运行 `kilncode models`，可以同时看到两个角色当前的模型、思考档位和各自的候选池。内置模型都读取 `KILNCODE_API_KEY`。
+直接运行 `kilncode models`，可以同时看到两个角色当前的模型、思考档位、认证类型（`auth_kind` / `auth_source`）和各自的候选池。内置模型优先读取 `KILNCODE_API_KEY`，未设置时自动回退读取 `ANTHROPIC_AUTH_TOKEN`（若显式置空 `KILNCODE_API_KEY=""` 则直接报错，不会静默回退）。
 
 | 配置名 | 协议 | 用途 | 内置档位 |
 | --- | --- | --- | --- |
@@ -12,9 +12,92 @@
 
 三者默认指向 `https://2api.i6dc.com` 的 `deepseek-v4.1-flash`。审核配置独立，默认使用同一个上游模型。需要不同的审核模型时，增加一个 Profile 并修改 `roles.auditor.profile`。
 
-配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`、项目 `.kilncode/config.json` 的顺序合并。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
+配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
 
-可以用 `KILNCODE_HOME` 指定独立的状态目录。`KILNCODE_BASE_URL`、`KILNCODE_MODEL` 和 `KILNCODE_PROTOCOL` 只调整内置默认值。自定义模型建议用独立 Profile，避免同时改动审核模型。支持 HTTPS，上游根地址可带 `/v1`。仅本机服务可以使用 HTTP。无鉴权的本机模型可省略 `api_key_env`。
+可以用 `KILNCODE_HOME` 指定独立的状态目录。`KILNCODE_BASE_URL`（或别名 `KILN_BASE_URL`）、`KILNCODE_MODEL`（或 `KILN_MODEL`）和 `KILNCODE_PROTOCOL`（或 `KILN_PROTOCOL`）调整内置默认值。当 `KILNCODE_PROTOCOL=anthropic_messages` 时，`audit` Profile 会同步切为 `anthropic_messages`。自定义模型建议用独立 Profile，避免同时改动审核模型。支持 HTTPS，上游根地址可带 `/v1`，也可用 `endpoint_path` 覆盖请求路径或用 `append_v1: false` 关闭自动补 `/v1`。仅本机服务（或 `sprite_connector` 的 `*.internal` 内网网关）可以使用 HTTP。无鉴权的本机模型可省略 `api_key_env`。
+
+## 可扩展认证与接入方式（Provider Auth & Connectors）
+
+所有 Profile 通过统一的 `auth` 契约接入（禁止在配置文件中内联明文 `api_key`、`token` 或 `access_token`）。内核已在 `src/protocol/auth.hpp` 提供 `register_auth_provider(kind, resolver)` 注册接口，方便后续继续接入 OAuth、IAM 或企业凭证代理。
+
+### 1. 手动填写 URL + API Key / 自定义请求头 / 查询参数（`kind: "api_key"`）
+
+```json
+{
+  "profiles": {
+    "custom-openai": {
+      "protocol": "openai_responses",
+      "model": "deepseek-v4.1-flash",
+      "base_url": "https://2api.i6dc.com",
+      "api_key_env": "ANTHROPIC_AUTH_TOKEN",
+      "max_output_tokens": 16384,
+      "auth": {
+        "kind": "api_key",
+        "scheme": "bearer",
+        "api_key_envs": ["ANTHROPIC_AUTH_TOKEN"],
+        "headers": {"X-Client": "kilncode"},
+        "header_envs": {"X-Org-Key": "MY_ORG_SECRET"}
+      }
+    },
+    "custom-header-or-query": {
+      "protocol": "anthropic_messages",
+      "model": "my-model",
+      "base_url": "https://gateway.example.com",
+      "endpoint_path": "/custom/messages",
+      "auth": {
+        "kind": "api_key",
+        "scheme": "header",
+        "api_key_envs": ["MY_GATEWAY_KEY"],
+        "header": "X-Api-Key",
+        "prefix": ""
+      }
+    }
+  }
+}
+```
+
+- `scheme` 支持：`auto`（默认：Responses 用 `Authorization: Bearer`，Messages 用 `x-api-key`）、`bearer`、`x-api-key`、`header`（配合 `header` 与可选 `prefix`）、`query`（配合 `query_param`，默认 `api_key`）、`none`。
+- `auth.headers` 添加固定请求头；`auth.header_envs` 从环境变量读取敏感请求头（自动加入进程 `unsetenv` 与脱敏集合）。禁止覆盖 `Content-Type`、`Host`、`Content-Length`、`Transfer-Encoding`。
+- 匿名本机服务可设 `"auth": {"kind": "none"}` 或省略 `api_key_env`。
+
+### 2. Fly.io Sprite Connectors 免密网关（`kind: "sprite_connector"`）
+
+面向 [Fly.io Sprite Connectors](https://docs.fly.io/sprites/concepts/connectors) 等免落盘凭证代理：运行时无需把真实上游 API Key 放进环境，请求直接发往网关，由平台注入上游凭证。
+
+```json
+{
+  "profiles": {
+    "sprite-openrouter": {
+      "protocol": "openai_responses",
+      "model": "openai/gpt-5",
+      "auth": {
+        "kind": "sprite_connector",
+        "provider": "openrouter",
+        "connection_id": "conn_example",
+        "gateway_url": "http://sprite.internal/v1/gateway",
+        "append_v1": true
+      }
+    },
+    "sprite-auto-discover": {
+      "protocol": "anthropic_messages",
+      "model": "claude-sonnet-4-5",
+      "base_url": "auto",
+      "auth": {
+        "kind": "sprite_connector",
+        "provider": "anthropic",
+        "discover": true,
+        "gateway_url": "https://api.sprites.dev/v1/gateway",
+        "token_env": "SPRITES_TOKEN",
+        "api_version": "2026-12-01"
+      }
+    }
+  }
+}
+```
+
+- **Sprites 2 内网网关**：默认 `http://sprite.internal/v1/gateway/<provider>/<connection_id>`（也可通过 `SPRITES_GATEWAY_URL` 覆盖）。仅在 `kind: "sprite_connector"` 下允许 `http://sprite.internal` 与 `http://*.internal`。
+- **Sprites 1 / 自动发现**：设置 `"discover": true` 或 `"base_url": "auto"` 时，自动请求 `<gateway_url>/list`（或显式 `discovery_url`）匹配 `connection_id`/`provider` 的 `gateway_base_url`。
+- 未配置 `token_env` 时不发送 `Authorization` / `x-api-key`，避免凭证泄漏。
 
 ## 只给出上游实际接受的选项
 
@@ -30,7 +113,7 @@
         "default": "high",
         "levels": [
           {"id": "high", "label": "高", "wire": {"reasoning": {"effort": "high"}}},
-          {"id": "max", "label": "最高", "wire": {"reasoning": {"effort": "max"}}}
+          {"id": "max", "label": "最高", "wire": {"reasoning": {"effort": "xhigh"}}}
         ]
       }
     },
@@ -61,7 +144,7 @@
 
 - `id` 是 CLI、TUI 和控制面使用的值，可以是上游自定义档位。`label` 只用于显示。`wire` 是合并到请求体里的 JSON 片段。比如上游只接收 `xhigh` 时，本地的 `max` 可以映射为 `{"reasoning":{"effort":"xhigh"}}`。
 - 无能力表表示沿用上游行为，不等于关闭推理。只有供应商明确支持关闭时，才声明 `off` 和相应的 `wire`。单档可省略 `default`，多档必须指定合法默认值。
-- 请求先合并 `extra`，再合并选定档位的 `wire`。不要用这两个字段替换会话、模型和工具定义。对于需要预算的 Messages 服务，可用 `{"thinking":{"type":"enabled","budget_tokens":8192}}`。此时强制 `max_tokens` 至少为预算加 `4096`，并去掉 `temperature` 和 `top_p`。额外输出空间可用 `extra.min_output_tokens` 调整。
+- 请求先合并 `extra`，再合并选定档位的 `wire`。不要用这两个字段替换会话、模型和工具定义。开启推理时默认输出上限为 `16384`（未开启时为 `8192`，也可通过 `max_output_tokens` 自定义）。OpenAI Responses 启用推理且 `store: false` 时会自动附加 `include: ["reasoning.encrypted_content"]`。对于 Anthropic Messages 启用 `thinking`（含 `enabled` / `adaptive`）时会剥离 `temperature`、`top_p`、`top_k`；若含 `budget_tokens`，则强制 `max_tokens` 至少为预算加 `4096`（可用 `extra.min_output_tokens` 调整）。
 - 角色候选池是硬边界。优先级从高到低依次为单次派工、派工模板、运行中手动选择、启动参数、配置默认项。指挥官调整下一次推理，执行者调整下一波派工。已发出的请求继续按原配置解码。
 - `/effort commander` 列出档位，`/effort commander low` 只改档位。`/use commander flash max` 同时改两项。切模型不填档位时保留相同 ID，否则使用目标模型默认值。配置不合法会在本机报错。
 

@@ -289,6 +289,111 @@ class Kernel(CLI):
         stats = json.loads(self.cli("stats").stdout)
         self.assertEqual(stats["profiles"]["pair / high"]["input"], len(self.api.requests) * 7)
 
+    def test_provider_auth_fallbacks_custom_schemes_and_sprite_connectors(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        # 1. Custom env fallbacks (defaults.json): ANTHROPIC_AUTH_TOKEN + KILN_BASE_URL work when KILNCODE_* unset.
+        custom_home = self.base / "defaults-home"
+        custom_home.mkdir()
+        fallback_env = {"KILNCODE_HOME": str(custom_home), "KILNCODE_API_KEY": None,
+                        "KILNCODE_BASE_URL": None, "ANTHROPIC_AUTH_TOKEN": "mock-fallback-tok-1234",
+                        "KILN_BASE_URL": url}
+        self.sequence(answer(text="fallback ok"))
+        self.assertIn("fallback ok", self.cli("hello", env=fallback_env).stdout)
+        self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer mock-fallback-tok-1234")
+        # Explicit empty KILNCODE_API_KEY still fails instead of falling back.
+        self.cli("blocked", code=1, env={**fallback_env, "KILNCODE_API_KEY": ""})
+
+        # 2. Custom header, query, header_envs, custom endpoint_path, and inline secret rejection.
+        bad = {"profiles": {"bad": {"protocol": "openai_responses", "model": "m",
+                                    "base_url": url, "api_key": "forbidden"}}}
+        self.config(bad, local=True)
+        self.cli("models", code=1)
+        bad_kind = {"profiles": {"bad": {"protocol": "openai_responses", "model": "m",
+                                         "base_url": url, "auth": {"kind": "oauth_magic"}}}}
+        self.config(bad_kind, local=True)
+        self.assertIn("unsupported auth kind", self.cli("models", code=1).stderr)
+
+        cfg = profiles(url)
+        cfg["profiles"]["hdr"] = {
+            "protocol": "anthropic_messages", "model": "custom-m", "base_url": url,
+            "endpoint_path": "/custom/msg",
+            "auth": {"kind": "api_key", "scheme": "header", "api_key_envs": ["MOCK_GW_KEY"],
+                     "header": "X-Custom-Key", "prefix": "",
+                     "headers": {"X-App": "kiln"},
+                     "header_envs": {"X-Org": "MOCK_ORG_KEY"}}}
+        cfg["profiles"]["qry"] = {
+            "protocol": "openai_responses", "model": "query-m", "base_url": url,
+            "append_v1": False,
+            "auth": {"kind": "api_key", "scheme": "query", "api_key_envs": ["MOCK_GW_KEY"],
+                     "query_param": "token"}}
+        cfg["profiles"]["sprite_direct"] = {
+            "protocol": "openai_responses", "model": "sp-m",
+            "auth": {"kind": "sprite_connector", "provider": "openrouter",
+                     "connection_id": "conn_1", "gateway_url": url + "/gw"}}
+        cfg["profiles"]["sprite_auto"] = {
+            "protocol": "anthropic_messages", "model": "sp-a", "base_url": "auto",
+            "auth": {"kind": "sprite_connector", "provider": "anthropic", "discover": True,
+                     "gateway_url": url + "/gw", "api_version": "2026-12-01"}}
+        cfg["roles"]["commander"]["candidates"].extend(["hdr", "qry", "sprite_direct", "sprite_auto"])
+        self.config(cfg)
+        (self.root / ".kilncode/config.json").unlink()
+        self.api.get_respond = lambda path, hdrs: (200, {"connectors": [
+            {"provider": "anthropic", "connected": True, "gateway_base_url": url + "/auto-gw"}]})
+        self.sequence(anthropic(text="hdr ok"), answer(text="qry ok"),
+                      answer(text="sprite direct ok"), anthropic(text="sprite auto ok"))
+        extra_env = {"MOCK_GW_KEY": "mock-gw-secret-999", "MOCK_ORG_KEY": "mock-org-secret-888"}
+        self.cli("--commander", "hdr", "t1", env=extra_env)
+        p, h, _ = self.api.requests[-1]
+        self.assertEqual(p, "/custom/msg")
+        self.assertEqual(h["X-Custom-Key"], "mock-gw-secret-999")
+        self.assertEqual(h["X-Org"], "mock-org-secret-888")
+        self.assertEqual(h["X-App"], "kiln")
+        self.assertIsNone(h.get("Authorization"))
+        self.cli("--commander", "qry", "t2", env=extra_env)
+        self.assertEqual(self.api.requests[-1][0], "/responses?token=mock-gw-secret-999")
+        self.cli("--commander", "sprite_direct", "t3")
+        p, h, _ = self.api.requests[-1]
+        self.assertEqual(p, "/gw/openrouter/conn_1/v1/responses")
+        self.assertIsNone(h.get("Authorization"))
+        self.cli("--commander", "sprite_auto", "t4")
+        p, h, _ = self.api.requests[-1]
+        self.assertEqual(p, "/auto-gw/v1/messages")
+        self.assertEqual(h["Sprites-Api-Version"], "2026-12-01")
+        self.assertIsNone(h.get("x-api-key"))
+        # Verify secrets are redacted from all persisted session files.
+        for f in self.home.rglob("*"):
+            if f.is_file():
+                blob = f.read_bytes()
+                self.assertNotIn(b"mock-gw-secret-999", blob)
+                self.assertNotIn(b"mock-org-secret-888", blob)
+
+    def test_encrypted_reasoning_include_and_compaction_goal_plus_error_tail(self):
+        self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
+        # Verify OpenAI Responses with active reasoning requests encrypted_content, 16384 ceiling,
+        # and exact tail error + active_task preservation when compaction runs after tool failure.
+        self.sequence(
+            answer(call("shell", {"command": "i=0; while [ $i -lt 50 ]; do echo compile progress $i; i=$((i+1)); done; echo FATAL_TAIL_ERROR_MARKER; exit 1"})),
+            dict(answer(text="finished"), usage={"input_tokens": 7000, "output_tokens": 100}),
+            answer(text="continued"))
+        goal = "UNIQUE_END_OF_TURN_GOAL_MARKER"
+        self.cli("--name", "tail", goal, code=1)
+        first_body = self.api.requests[0][2]
+        self.assertEqual(first_body.get("include"), ["reasoning.encrypted_content"])
+        self.assertEqual(first_body.get("max_output_tokens"), 16384)
+        events = self.events("tail")
+        comp = next(e for e in events if e["type"] == "compaction")
+        self.assertEqual(comp["payload"]["active_task"], goal)
+        self.assertIn("FATAL_TAIL_ERROR_MARKER", comp["payload"]["summary"])
+        # Confirm KILNCODE_PROTOCOL=anthropic_messages syncs commander, executor, and auditor profiles.
+        (self.root / ".kilncode/config.json").unlink()
+        proto_home = self.base / "proto-home"
+        proto_home.mkdir()
+        env_ant = {**self.env, "KILNCODE_HOME": str(proto_home), "KILNCODE_PROTOCOL": "anthropic_messages"}
+        models = json.loads(self.cli("models", env=env_ant).stdout)
+        self.assertEqual(models["routing"]["commander"]["protocol"], "anthropic_messages")
+        self.assertEqual(models["routing"]["executor"]["protocol"], "anthropic_messages")
+        self.assertEqual(models["routing"]["auditor"]["protocol"], "anthropic_messages")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ class Log {
     Settings& cfg_;
     std::string corps_, actor_;
     Fd fd_;
+    uint64_t committed_offset_ = 0;
     Json events_ = Json::array();
     size_t setup_tokens_ = 0, estimated_tokens_ = 0, reported_tokens_ = 0;
     void account(const Json& event);

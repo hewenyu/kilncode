@@ -27,7 +27,7 @@ FetchContent_Declare(httplib
 FetchContent_MakeAvailable(httplib)
 
 add_library(kiln_common STATIC
-    src/core/common.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/harness/files.cpp src/tui/terminal.cpp)
+    src/core/common.cpp src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/harness/files.cpp src/tui/terminal.cpp)
 target_compile_features(kiln_common PUBLIC cxx_std_20)
 target_compile_definitions(kiln_common PUBLIC KILNCODE_VERSION="${PROJECT_VERSION}")
 target_include_directories(kiln_common SYSTEM PUBLIC "${JSON_INCLUDE_DIR}")

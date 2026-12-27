@@ -19,6 +19,9 @@ using Error = std::runtime_error;
 struct TransportError : Error {
     using Error::Error;
 };
+struct Cancelled : Error {
+    using Error::Error;
+};
 
 enum class ProtocolKind { OpenAIResponses, AnthropicMessages };
 struct TransportOptions {
@@ -26,6 +29,13 @@ struct TransportOptions {
     ProtocolKind protocol = ProtocolKind::OpenAIResponses;
     std::string api_key;
     bool anonymous = false;
+    std::string endpoint_path;
+    bool append_v1 = true;
+    bool allow_internal_http = false;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string query_suffix;
+    std::string auth_label;
+    std::vector<std::string> secret_values;
     std::function<void()> pump;
 };
 
@@ -41,7 +51,11 @@ class Fd {
     Fd& operator=(const Fd&) = delete;
     Fd(Fd&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
     Fd& operator=(Fd&& other) noexcept {
-        std::swap(fd_, other.fd_);
+        if (this != &other) {
+            if (fd_ >= 0) ::close(fd_);
+            fd_ = other.fd_;
+            other.fd_ = -1;
+        }
         return *this;
     }
     int get() const { return fd_; }

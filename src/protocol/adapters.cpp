@@ -97,7 +97,8 @@ Json request_body(const Events& events, size_t request_index) {
             }
         }
     }
-    Json body{{"model", req.at("model")}, {"stream", true}, {"tools", tools}};
+    Json body{{"model", req.at("model")}, {"stream", true}};
+    if (!tools.empty()) body["tools"] = tools;
     body[anthropic ? "system" : "instructions"] =
         header.at("instructions").get<std::string>() + req.value("mode", "");
     body[anthropic ? "messages" : "input"] = std::move(messages);
@@ -105,19 +106,42 @@ Json request_body(const Events& events, size_t request_index) {
     auto minimum = extra.value("min_output_tokens", 4096);
     if (minimum < 1 || minimum > 100000000) throw Error("invalid min_output_tokens");
     extra.erase("min_output_tokens");
-    body[anthropic ? "max_tokens" : "max_output_tokens"] = 8192;
+    auto max_key = anthropic ? "max_tokens" : "max_output_tokens";
+    Json patch = extra;
+    if (req.contains("wire") && req.at("wire").is_object()) patch.merge_patch(req.at("wire"));
+    bool reasoning_active = false;
+    if (!anthropic && patch.contains("reasoning") && patch.at("reasoning").is_object())
+        reasoning_active = patch.at("reasoning").value("effort", "") != "none";
+    if (anthropic && patch.contains("thinking") && patch.at("thinking").is_object()) {
+        auto ttype = patch.at("thinking").value("type", "");
+        reasoning_active = (ttype == "enabled" || ttype == "adaptive");
+    }
+    int64_t default_ceiling = reasoning_active ? 16384LL : 8192LL;
+    if (req.contains("max_output_tokens") && req.at("max_output_tokens").is_number_integer()) {
+        default_ceiling = req.at("max_output_tokens").get<int64_t>();
+    }
+    body[max_key] = default_ceiling;
     body.merge_patch(extra);
     if (req.contains("wire")) body.merge_patch(req.at("wire"));
+    if (!body.contains(max_key) || !body.at(max_key).is_number_integer())
+        body[max_key] = default_ceiling;
     if (anthropic && body.contains("thinking") && body.at("thinking").is_object()) {
         const auto& thinking = body.at("thinking");
-        if (thinking.value("type", "") == "enabled" && thinking.contains("budget_tokens")) {
-            int64_t budget = thinking.at("budget_tokens");
-            if (budget < 1 || budget > 100000000) throw Error("invalid budget_tokens");
-            body["max_tokens"] =
-                std::max<int64_t>(body.value("max_tokens", 8192LL), budget + minimum);
+        auto ttype = thinking.value("type", "");
+        if (ttype == "enabled" || ttype == "adaptive") {
             body.erase("temperature");
             body.erase("top_p");
+            body.erase("top_k");
+            if (ttype == "enabled" && thinking.contains("budget_tokens")) {
+                int64_t budget = thinking.at("budget_tokens");
+                if (budget < 1 || budget > 100000000) throw Error("invalid budget_tokens");
+                body["max_tokens"] =
+                    std::max<int64_t>(body.value("max_tokens", default_ceiling), budget + minimum);
+            }
         }
+    }
+    if (!anthropic && reasoning_active && !body.contains("include")) {
+        body["include"] = Json::array({"reasoning.encrypted_content"});
     }
     body["model"] = req.at("model");
     body["stream"] = true;
@@ -169,8 +193,13 @@ class Decoder {
         if (name.empty() || id.empty() || !ids_.insert(id).second)
             throw Error("empty or duplicate tool call identifier");
         if (args.is_string()) {
-            auto parsed = Json::parse(args.get<std::string>(), nullptr, false);
-            if (!parsed.is_discarded()) args = std::move(parsed);
+            auto raw = trim(args.get<std::string>());
+            if (raw.empty()) {
+                args = Json::object();
+            } else {
+                auto parsed = Json::parse(raw, nullptr, false);
+                if (!parsed.is_discarded()) args = std::move(parsed);
+            }
         }
         calls_.push_back({{"name", name}, {"id", id}, {"arguments", args}});
     }
@@ -230,10 +259,16 @@ class Decoder {
             const auto& delta = e.at("delta");
             auto& block = blocks_.at(e.at("index").get<int>());
             if (delta.at("type") == "text_delta") text(delta.at("text").get<std::string>());
-            if (delta.at("type") == "thinking_delta")
-                block["thinking"] = block.value("thinking", "") + delta.value("thinking", "");
-            if (delta.at("type") == "signature_delta")
-                block["signature"] = block.value("signature", "") + delta.value("signature", "");
+            if (delta.at("type") == "thinking_delta") {
+                if (!block.contains("thinking") || !block["thinking"].is_string())
+                    block["thinking"] = "";
+                block["thinking"].get_ref<std::string&>() += delta.value("thinking", "");
+            }
+            if (delta.at("type") == "signature_delta") {
+                if (!block.contains("signature") || !block["signature"].is_string())
+                    block["signature"] = "";
+                block["signature"].get_ref<std::string&>() += delta.value("signature", "");
+            }
             if (delta.at("type") == "input_json_delta") {
                 if (!block.contains("parts")) block["parts"] = "";
                 block.at("parts").get_ref<std::string&>() +=
@@ -335,7 +370,11 @@ class Decoder {
 Json complete(const TransportOptions& config, const Json& body, const TextSink& output) {
     Decoder decoder(output);
     post(config, body, [&](const Json& e) {
-        decoder.receive(e, config.protocol == ProtocolKind::AnthropicMessages);
+        try {
+            decoder.receive(e, config.protocol == ProtocolKind::AnthropicMessages);
+        } catch (const Json::exception& err) {
+            throw TransportError(std::string("malformed API event: ") + err.what());
+        }
     });
     return decoder.finish();
 }

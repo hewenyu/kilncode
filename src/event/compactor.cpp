@@ -14,6 +14,31 @@ size_t estimate(std::string_view s) {
     }
     return (ascii + 3) / 4 + wide;
 }
+
+std::string head_and_tail(std::string_view s, size_t head_bytes, size_t tail_bytes) {
+    if (s.size() <= head_bytes + tail_bytes + 8) return one_line(s, head_bytes + tail_bytes + 8);
+    auto head = one_line(s.substr(0, head_bytes), head_bytes);
+    size_t tail_start = s.size() - tail_bytes;
+    while (tail_start < s.size() && (static_cast<unsigned char>(s[tail_start]) & 0xc0) == 0x80)
+        ++tail_start;
+    auto tail = one_line(s.substr(tail_start), tail_bytes);
+    return head + " ... " + tail;
+}
+
+size_t estimate_opaque_text(const Json& opaque) {
+    size_t total = 0;
+    if (!opaque.is_array()) return 0;
+    for (const auto& item : opaque) {
+        if (!item.is_object()) continue;
+        // Exclude untokenized cryptographic signatures and encrypted blobs.
+        if (item.contains("thinking") && item.at("thinking").is_string())
+            total += estimate(item.at("thinking").get<std::string>());
+        if (item.contains("summary") && item.at("summary").is_array())
+            total += estimate(dump(item.at("summary")));
+    }
+    return total;
+}
+
 std::string abstract(const Json& row) {
     auto type = row.at("type").get<std::string>();
     auto& p = row.at("payload");
@@ -23,14 +48,24 @@ std::string abstract(const Json& row) {
     if (type == "context_note") return "Context: " + one_line(p.value("text", ""), 400);
     if (type == "tool_call")
         return "Call: " + p.value("name", "") + " " + one_line(dump(p.at("arguments")), 260);
-    if (type == "tool_result")
-        return p.value("name", "") + " [" + p.value("status", "") +
-               "]: " + one_line(p.value("content", ""), 560);
+    if (type == "tool_result") {
+        auto status = p.value("status", "");
+        auto content = p.value("content", "");
+        auto summary = status != "ok" ? head_and_tail(content, 240, 320) : one_line(content, 560);
+        return p.value("name", "") + " [" + status + "]: " + summary;
+    }
+    if (type == "subagent_result") {
+        auto actor = p.value("actor", "");
+        auto ok = p.value("ok", false) ? "ok" : "error";
+        auto summary = one_line(p.value("summary", ""), 360);
+        auto files = dump(p.value("changes", Json::array()));
+        return "Subagent " + actor + " [" + ok + "]: " + summary + " files=" + files;
+    }
     if (type == "file_mutation") return "Changed: " + p.value("path", "");
-    if (type == "compaction") return "Prior: " + one_line(p.value("summary", ""), 650);
+    if (type == "compaction") return "Prior: " + one_line(p.value("summary", ""), 2400);
     return {};
 }
-}
+} // namespace
 
 void Log::account(const Json& event) {
     const auto& type = event.at("type");
@@ -61,7 +96,8 @@ void Log::account(const Json& event) {
         reported_tokens_ = input > 0 && static_cast<size_t>(input) >= minimum
                                ? static_cast<size_t>(input) + static_cast<size_t>(output)
                                : 0;
-        if (event.contains("provider_opaque")) cost += estimate(dump(event.at("provider_opaque")));
+        if (event.contains("provider_opaque"))
+            cost += estimate_opaque_text(event.at("provider_opaque"));
     } else if (reported_tokens_ && type != "tool_call") {
         // The provider's output count already includes its tool calls.
         reported_tokens_ += cost;
@@ -76,31 +112,29 @@ size_t Log::tokens() const {
 bool Log::compact(bool manual, bool preparing_request) {
     const auto& profile = cfg_.profiles.at(cfg_.commander);
     const auto consumed = tokens();
-    // Reserve the active task and notes not yet submitted to the provider. Reducing
-    // the history must never silently cut an instruction out of the next request.
+    // Always protect the active user goal even during end-of-turn or manual compaction.
+    // Reserve setup and unsent notes only when preparing an active upstream request.
     std::string task;
     Json notes = Json::array();
-    size_t setup = 0, protected_from = events_.size(), goal_index = events_.size();
-    if (preparing_request) {
-        setup = setup_tokens_ + 16;
-        bool unsent = true;
-        for (size_t i = events_.size(); i-- > 0;) {
-            const auto& event = events_[i];
-            const auto& type = event.at("type");
-            const auto& p = event.at("payload");
-            if (type == "user_input" || type == "compaction") {
-                task = type == "user_input" ? p.value("text", "") : p.value("active_task", "");
-                if (type == "user_input") goal_index = i;
-                break;
-            }
-            if (type == "assistant_output") unsent = false;
-            if (unsent && type == "context_note") {
-                notes.push_back(p.at("text"));
-                protected_from = i;
-            }
+    size_t setup = preparing_request ? setup_tokens_ + 16 : 0;
+    size_t protected_from = events_.size(), goal_index = events_.size();
+    bool unsent = true;
+    for (size_t i = events_.size(); i-- > 0;) {
+        const auto& event = events_[i];
+        const auto& type = event.at("type");
+        const auto& p = event.at("payload");
+        if (type == "user_input" || type == "compaction") {
+            task = type == "user_input" ? p.value("text", "") : p.value("active_task", "");
+            if (type == "user_input") goal_index = i;
+            break;
         }
-        std::reverse(notes.begin(), notes.end());
+        if (type == "assistant_output") unsent = false;
+        if (preparing_request && unsent && type == "context_note") {
+            notes.push_back(p.at("text"));
+            protected_from = i;
+        }
     }
+    std::reverse(notes.begin(), notes.end());
     const auto reserved = setup + estimate(task) + estimate(dump(notes)) + 16;
     if (preparing_request && reserved >= profile.context_limit)
         throw Error("current task and tools exceed context_limit; shorten the task or select a "
@@ -108,12 +142,15 @@ bool Log::compact(bool manual, bool preparing_request) {
     if (!manual && std::max(consumed, reserved) < profile.context_limit * profile.compact_ratio)
         return false;
 
-    // Never split a tool call/result pair. The summary is a byte budget and the
-    // reserved input is a token estimate, so the remaining allowance is conservative.
     const size_t available =
         profile.context_limit > reserved ? profile.context_limit - reserved : 0;
+    const size_t target_tokens =
+        static_cast<size_t>(std::floor(profile.context_limit * profile.compact_ratio * 0.65));
+    const size_t safe_room = available > 48 ? available - 48 : available;
+    const size_t desired = target_tokens > reserved ? target_tokens - reserved : 0;
+    const size_t floor_budget = std::min<size_t>(safe_room / 2u, 256);
     const size_t budget =
-        std::min<size_t>({profile.context_limit / 2u, 24000, available > 48 ? available - 48 : 0});
+        std::min<size_t>({24000, safe_room, std::max(desired, floor_budget)});
     std::vector<std::string> facts;
     size_t used = 0, first = 0;
     bool fresh = false;
@@ -177,6 +214,8 @@ Json tail_turns(const Json& events, int count) {
                 for (auto& file : p.value("changes", Json::array()))
                     add(file);
             if (x.at("type") == "corps_halted") row["summary"] = one_line(p.value("reason", ""));
+            if (x.at("type") == "turn_error" && row["summary"].get<std::string>().empty())
+                row["summary"] = one_line(p.value("reason", ""));
         }
         turns.push_back(std::move(row));
         --count;
@@ -184,4 +223,4 @@ Json tail_turns(const Json& events, int count) {
     std::reverse(turns.begin(), turns.end());
     return turns;
 }
-}
+} // namespace kilncode

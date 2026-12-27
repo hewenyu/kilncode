@@ -19,7 +19,12 @@ ReasoningSchema ReasoningSchema::parse(const std::string& profile, const Json& d
     auto list = definition.value("levels", Json::array());
     if (!list.is_array()) throw Error(profile + ": reasoning.levels must be a list");
     for (const auto& row : list) {
+        if (!row.is_object()) throw Error(profile + ": reasoning level must be an object");
+        if (row.contains("id") && !row.at("id").is_string())
+            throw Error(profile + ": reasoning level id must be a string");
         auto id = row.value("id", "");
+        if (row.contains("wire") && !row.at("wire").is_object())
+            throw Error(profile + ": reasoning level wire must be an object");
         auto wire = row.value("wire", Json::object());
         if (id.empty() || id.size() > 128 || id.find_first_of(" \t\r\n") != id.npos ||
             printable(id) != id || schema.find(id) || !wire.is_object())
@@ -96,6 +101,8 @@ Json Settings::choices(const std::string& role) const {
         out.push_back({{"profile", id},
                        {"model", m.model},
                        {"protocol", m.origin()},
+                       {"auth_kind", m.auth.kind},
+                       {"auth_source", m.auth.display_source()},
                        {"levels", effort_options(m)},
                        {"labels", labels},
                        {"default_level", m.level()}});
@@ -104,11 +111,13 @@ Json Settings::choices(const std::string& role) const {
 }
 Json Settings::routing() const {
     Json out = Json::object();
-    for (auto role : {"commander", "executor"}) {
+    for (auto role : {"commander", "executor", "auditor"}) {
         auto m = active(role);
         out[role] = {{"profile", m.name},
                      {"protocol", m.origin()},
                      {"model", m.model},
+                     {"auth_kind", m.auth.kind},
+                     {"auth_source", m.auth.display_source()},
                      {"reasoning_level", m.level()},
                      {"available_levels", effort_options(m)},
                      {"fixed", m.reasoning.is_fixed()},
