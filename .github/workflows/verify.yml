@@ -1,0 +1,52 @@
+name: verify
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: kilncode
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kilncode
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hewenyu/dsh-osc
+          ref: f00104f1bf19e85db56e4f15b3e174a8cca8ddb5
+          path: dsh-osc
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev nlohmann-json3-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+      - name: Test the CLI and concurrent terminals
+        run: ctest --test-dir build --no-tests=error --output-on-failure
+      - name: Verify project guidance and replay acceptance cases
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
+            BASE=HEAD
+          fi
+          checks=../dsh-osc/skills/sustainable-engineering/scripts
+          node "$checks/verify-agent-notes.mjs" --base "$BASE"
+          node "$checks/verify-md-links.mjs"
+          node "$checks/verify-governance-tree.mjs" --base "$BASE"
+          node ../dsh-osc/skills/acceptance-gate/scripts/verify-acceptance.mjs --project --base "$BASE" --timeout-ms 60000 --json
