@@ -65,6 +65,18 @@
       "round": 1,
       "command": "python3 tests/cli.py build/kilncode CLI.test_bad_tail_does_not_hide_other_sessions CLI.test_resume_pairs_unfinished_calls_without_repeating_them",
       "expectOutput": "test_bad_tail_does_not_hide_other_sessions"
+    },
+    {
+      "id": "named-terminal-swarm-progress",
+      "round": 2,
+      "command": "python3 tests/teams.py build/kilncode Teams.test_hub_can_observe_a_live_swarm_without_joining_it",
+      "expectOutput": "test_hub_can_observe_a_live_swarm_without_joining_it"
+    },
+    {
+      "id": "swarm-interruption-and-lock-release",
+      "round": 2,
+      "command": "python3 tests/teams.py build/kilncode Teams.test_cancelled_swarm_stops_reporting_work_in_progress",
+      "expectOutput": "test_cancelled_swarm_stops_reporting_work_in_progress"
     }
   ],
   "blockers": [],

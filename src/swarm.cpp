@@ -174,7 +174,15 @@ Result delegate(const Config& config, Mailbox* mailbox, const std::string& paren
     Json reports = Json::array();
     bool ok = true;
     for (const auto& job : jobs) {
-        auto status = read_json(lead.board() / (job.config.name + ".json"));
+        auto file = lead.board() / (job.config.name + ".json");
+        auto status = read_json(file);
+        // A worker killed while waiting on the model cannot publish a final status.
+        if (!job.succeeded && status.value("status", "") != "error") {
+            status["status"] = interrupted ? "interrupted" : "error";
+            status["last"] = interrupted ? "interrupted" : "worker exited unexpectedly";
+            status["time"] = timestamp();
+            save_json(file, status);
+        }
         const bool success = job.succeeded && status.value("status", "") == "done";
         ok = ok && success;
         std::cerr << "    " << (success ? "✓ " : "× ") << job.config.name << "  "

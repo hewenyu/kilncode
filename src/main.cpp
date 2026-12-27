@@ -14,7 +14,7 @@ constexpr auto help = R"(KilnCode  ·  终端编程助手
   kilncode [选项] "任务"                  单次执行，也可从标准输入读取
   kilncode --resume <ID|last> [任务]      继续当前项目的会话
   kilncode swarm "目标"                   一个 Leader 在本目录并行派工
-  kilncode agents [--json]               查看独立终端及在线状态
+  kilncode agents [名字] [--json]        查看独立终端，指定名字可查看成员分工
   kilncode inbox 名字 [--json]            查看本机收件箱
   kilncode sessions [--json]             列出会话
   kilncode show [ID|last] [--json]       回看会话，--json 输出 JSONL

@@ -174,6 +174,83 @@ class Teams(unittest.TestCase):
             self.assertEqual(list(self.root.iterdir()), [])
         self.assertFalse((self.home / "swarms").exists())
 
+    def test_hub_can_observe_a_live_swarm_without_joining_it(self):
+        ready, release = threading.Event(), threading.Event()
+
+        def respond(body):
+            prompt = body["input"][0]["content"]
+            seen = outputs(body)
+            if prompt == "check ci":
+                if not seen:
+                    return answer(call("list_agents", {"name": "ci"}))
+                members = json.loads(seen[-1])[0]["members"]
+                self.assertEqual([m["name"] for m in members], ["alpha", "beta"])
+                self.assertEqual(members[0]["status"], "working")
+                self.assertEqual(members[0]["changes"], ["alpha.txt"])
+                return answer(text="observed ci")
+            if prompt == "build both":
+                return answer(text="review complete") if seen else split()
+            if prompt == "do alpha":
+                if not seen:
+                    return answer(call("write_file", {"path": "alpha.txt", "content": "ready"}))
+                ready.set()
+                self.assertTrue(release.wait(timeout=12))
+            return answer(text="finished")
+
+        self.api.respond = respond
+        ci = self.window("ci", "--yes")
+        hub = self.window("hub", "--read-only")
+        ci.send("/swarm build both")
+        try:
+            self.assertTrue(ready.wait(timeout=4))
+            hub.send("/status ci")
+            hub.expect("do alpha")
+            hub.expect("已改")
+            hub.expect("alpha.txt")
+            hub.expect("do beta")
+            hub.send("/msg alpha private")
+            hub.expect("unknown agent: alpha")
+            hub.send("check ci")
+            hub.expect("observed ci")
+        finally:
+            release.set()
+        ci.expect("review complete")
+        ci.exit()
+        recorded = json.loads(self.cli("agents", "ci", "--json").stdout)[0]
+        self.assertFalse(recorded["online"])
+        self.assertEqual([m["status"] for m in recorded["members"]], ["done", "done"])
+        self.assertEqual(recorded["members"][1]["files"], ["beta.txt"])
+        self.assertEqual(recorded["members"][1]["changes"], [])
+        self.assertEqual([a["name"] for a in json.loads(self.cli("agents", "--json").stdout)],
+                         ["ci", "hub"])
+
+    def test_cancelled_swarm_stops_reporting_work_in_progress(self):
+        entered = threading.Barrier(3, timeout=5)
+        release = threading.Event()
+
+        def respond(body):
+            if body["input"][0]["content"] == "hold":
+                return split()
+            if body["input"][0]["content"] == "new task":
+                return answer(text="acquired")
+            entered.wait()
+            release.wait(timeout=8)
+            return answer(text="late")
+
+        self.api.respond = respond
+        leader = self.window("ci", "--yes")
+        leader.send("/swarm hold")
+        try:
+            entered.wait()
+            leader.p.send_signal(signal.SIGINT)
+            leader.expect("kilncode: interrupted")
+            status = json.loads(self.cli("agents", "ci", "--json").stdout)[0]
+            self.assertEqual([m["status"] for m in status["members"]], ["interrupted"] * 2)
+            self.assertEqual(status["status"], "error")
+        finally:
+            release.set()
+        self.assertIn("acquired", self.cli("--yes", "new task", cwd=self.base / "ci").stdout)
+
     def test_member_cannot_write_another_file_or_run_shell(self):
         def respond(body):
             prompt = body["input"][0]["content"]

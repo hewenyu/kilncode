@@ -105,14 +105,11 @@ Tools::Tools(const Config& config, Mailbox* mailbox, const Session& session)
                  {"timeout_seconds", number_arg(120, "Default 30 seconds")}},
                 {"command"}),
          Shell, shell},
-        {schema(
-             "list_agents",
-             "Inspect peer agents, their current tasks, progress and availability. Optional name.",
-             {{"name", string_arg("Exact peer name")}}),
-         Peer,
-         [this](const Json& a) {
-             return Result{dump(peers(mailbox_->board(), a.value("name", "")))};
-         }},
+        {schema("list_agents",
+                "Inspect peer agents, tasks, progress and availability. Supply a terminal name to "
+                "also see its latest swarm assignments, status and files changed.",
+                {{"name", string_arg("Exact peer name")}}),
+         Peer, [this](const Json& a) { return Result{dump(peers(config_, a.value("name", "")))}; }},
         {schema("send_message",
                 "Send one message to a peer by name. For a question to another terminal, set "
                 "wait_seconds. Workers exchange notes without auto-replies.",

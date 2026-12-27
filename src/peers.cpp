@@ -68,7 +68,8 @@ Json read_json(const fs::path& path) {
     return Json::parse(input);
 }
 
-Json peers(const fs::path& board, const std::string& name) {
+namespace {
+Json registered(const fs::path& board, const std::string& name) {
     if (!name.empty() && !valid_name(name)) throw Error("invalid agent name");
     auto rows = Json::array();
     if (fs::exists(board)) {
@@ -89,9 +90,34 @@ Json peers(const fs::path& board, const std::string& name) {
               [](const Json& a, const Json& b) { return a.at("name") < b.at("name"); });
     return rows;
 }
+}
+
+Json peers(const Config& config, const std::string& name) {
+    auto rows = registered(config.board(), name);
+    if (config.worker() || name.empty()) return rows;
+    auto& leader = rows.at(0);
+    auto team = leader.value("team", "");
+    if (!valid_name(team) || !leader.contains("workers")) return rows;
+    // A named status lookup exposes only the last batch's work, never its mailboxes.
+    auto& members = leader["members"] = Json::array();
+    for (const auto& id : leader.at("workers").get<std::vector<std::string>>()) {
+        if (!valid_name(id)) continue;
+        auto file = config.home / "swarms" / team / (id + ".json");
+        if (!fs::exists(file)) continue;
+        auto member = read_json(file);
+        if (member.at("root") != leader.at("root") || member.at("name") != id) continue;
+        members.push_back({{"name", id},
+                           {"status", member.at("status")},
+                           {"task", clip(member.value("task", ""), 600)},
+                           {"files", member.value("files", Json::array())},
+                           {"changes", member.value("changes", Json::array())},
+                           {"session", member.value("session", "")}});
+    }
+    return rows;
+}
 
 void show_peers(const Config& config, const std::string& name, bool json) {
-    auto rows = peers(config.board(), name);
+    auto rows = peers(config, name);
     if (json) {
         std::cout << dump(rows, 2) << "\n";
         return;
@@ -108,8 +134,17 @@ void show_peers(const Config& config, const std::string& name, bool json) {
         if (name.empty()) continue;
         if (!row.value("last", "").empty())
             std::cout << "  进度  " << printable(row.value("last", "")) << "\n";
-        if (row.contains("workers") && !row.at("workers").empty())
-            std::cout << "  成员  " << dump(row.at("workers")) << "\n";
+        if (row.contains("members")) {
+            for (const auto& member : row.at("members")) {
+                std::cout << "  成员  " << member.at("name").get<std::string>() << "  "
+                          << printable(member.value("status", "")) << "  "
+                          << printable(member.value("task", "")) << "\n";
+                if (!member.at("files").empty())
+                    std::cout << "        可写  " << dump(member.at("files")) << "\n";
+                if (!member.at("changes").empty())
+                    std::cout << "        已改  " << dump(member.at("changes")) << "\n";
+            }
+        }
         std::cout << "  更新  " << row.value("time", "") << "  " << row.value("session", "")
                   << "\n";
     }
@@ -172,7 +207,7 @@ Json Mailbox::send(const std::string& to, const std::string& text, const std::st
     if (!valid_name(to)) throw Error("invalid recipient");
     if (to == name()) throw Error("cannot address yourself");
     if (trim(text).empty() || text.size() > 8192) throw Error("message must be 1..8192 bytes");
-    auto peer = peers(board_, to).at(0);
+    auto peer = registered(board_, to).at(0);
     Json msg{{"id", new_id()},      {"from", name()}, {"to", to},
              {"time", timestamp()}, {"kind", kind},   {"text", text},
              {"reply_to", reply_to}};
