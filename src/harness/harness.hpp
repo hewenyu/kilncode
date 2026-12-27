@@ -52,11 +52,13 @@ class Harness {
     Version snapshot(const std::string& path, bool text_only) const;
     Changes scan(const Changes* prev = nullptr) const;
     void journal(const std::string& path, const Version& before, const Version& after,
-                 const std::string& via, uint64_t rolled_back_turn = 0);
+                 const std::string& via, uint64_t rolled_back_turn = 0,
+                 const std::string& rolled_back_owner = {});
     std::string conflict(const std::string& path, const Version& before,
                          const Version& after) const;
     Result replace(const std::string& path, const Version& before, const Version& after,
-                   const std::string& via, uint64_t rolled_back_turn = 0);
+                   const std::string& via, uint64_t rolled_back_turn = 0,
+                   const std::string& rolled_back_owner = {});
 
   public:
     uint64_t turn_id = 0;

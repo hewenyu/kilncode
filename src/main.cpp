@@ -26,6 +26,7 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode candidates | forge 哈希 插件名     聚类重复命令或生成插件
   kilncode journal [代号]                  查看文件变更和补丁
   kilncode rollback 代号 [轮次]             仅在版本仍匹配时回滚
+  kilncode clean [代号]                    清理本工作区已离线的历史兵团
 
   -C 目录      --name 代号      --mode full|auto      --max-steps N
   --commander Profile    --commander-effort 档位
@@ -69,7 +70,7 @@ int cli(int argc, char** argv) {
     static const std::set<std::string> commands = {
         "status",  "ls",       "resume",  "run",   "swarm",   "models",     "ui",
         "plugins", "sessions", "show",    "stats", "scripts", "candidates", "forge",
-        "journal", "rollback", "context", "send",  "rpc"};
+        "journal", "rollback", "context", "send",  "rpc",     "clean"};
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto value = [&]() -> std::string {

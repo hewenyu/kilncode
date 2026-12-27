@@ -316,8 +316,14 @@ int Corps::run() {
                 if (input.starts_with("/swarm ")) {
                     input = trim(input.substr(7));
                     swarm = true;
-                } else if (command(input))
-                    continue;
+                } else {
+                    try {
+                        if (command(input)) continue;
+                    } catch (const std::exception& e) {
+                        std::cerr << "kilncode: " << printable(cfg_.clean(e.what())) << "\n";
+                        continue;
+                    }
+                }
             }
             auto result = turn(input, swarm, continuing);
             if (!result.at("ok").get<bool>() && !interactive_) code = 1;

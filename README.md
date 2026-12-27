@@ -23,7 +23,7 @@ macOS 先安装 Xcode 命令行工具，然后用 `brew install cmake ninja open
 
 ## 第一次使用
 
-默认使用 `https://2api.i6dc.com` 和 `deepseek-v4.1-flash`。在可信项目目录里运行下列命令。用隐藏输入读取密钥，避免它进入终端命令历史。
+默认使用 `https://2api.i6dc.com` 和 `deepseek-v4.1-flash`。优先读取 `KILNCODE_API_KEY`，未设置时自动回退至 `ANTHROPIC_AUTH_TOKEN`（地址也兼容 `KILN_BASE_URL`）。同时支持手动填写任意 URL/API Key/自定义请求头，以及 Fly.io Sprite Connectors 免密网关，见[认证与模型配置](docs/configuration.md)。在可信项目目录里运行下列命令。用隐藏输入读取密钥，避免它进入终端命令历史。
 
 ```sh
 read -rs KILNCODE_API_KEY

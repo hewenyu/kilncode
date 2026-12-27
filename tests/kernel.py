@@ -300,6 +300,11 @@ class Kernel(CLI):
         self.sequence(answer(text="fallback ok"))
         self.assertIn("fallback ok", self.cli("hello", env=fallback_env).stdout)
         self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer mock-fallback-tok-1234")
+        self.sequence(anthropic(text="msg fallback ok"))
+        self.assertIn("msg fallback ok", self.cli("--commander", "flash-messages", "hello", env=fallback_env).stdout)
+        self.assertEqual(self.api.requests[-1][0], "/v1/messages")
+        self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer mock-fallback-tok-1234")
+        self.assertIsNone(self.api.requests[-1][1].get("x-api-key"))
         # Explicit empty KILNCODE_API_KEY still fails instead of falling back.
         self.cli("blocked", code=1, env={**fallback_env, "KILNCODE_API_KEY": ""})
 
@@ -326,6 +331,9 @@ class Kernel(CLI):
             "append_v1": False,
             "auth": {"kind": "api_key", "scheme": "query", "api_key_envs": ["MOCK_GW_KEY"],
                      "query_param": "token"}}
+        cfg["profiles"]["auto_tok"] = {
+            "protocol": "anthropic_messages", "model": "auto-tok-m", "base_url": url,
+            "auth": {"kind": "api_key", "scheme": "auto", "api_key_envs": ["MOCK_AUTH_TOKEN"]}}
         cfg["profiles"]["sprite_direct"] = {
             "protocol": "openai_responses", "model": "sp-m",
             "auth": {"kind": "sprite_connector", "provider": "openrouter",
@@ -334,14 +342,16 @@ class Kernel(CLI):
             "protocol": "anthropic_messages", "model": "sp-a", "base_url": "auto",
             "auth": {"kind": "sprite_connector", "provider": "anthropic", "discover": True,
                      "gateway_url": url + "/gw", "api_version": "2026-12-01"}}
-        cfg["roles"]["commander"]["candidates"].extend(["hdr", "qry", "sprite_direct", "sprite_auto"])
+        cfg["roles"]["commander"]["candidates"].extend(["hdr", "qry", "auto_tok", "sprite_direct", "sprite_auto"])
         self.config(cfg)
         (self.root / ".kilncode/config.json").unlink()
         self.api.get_respond = lambda path, hdrs: (200, {"connectors": [
             {"provider": "anthropic", "connected": True, "gateway_base_url": url + "/auto-gw"}]})
         self.sequence(anthropic(text="hdr ok"), answer(text="qry ok"),
+                      anthropic(text="auto tok ok"),
                       answer(text="sprite direct ok"), anthropic(text="sprite auto ok"))
-        extra_env = {"MOCK_GW_KEY": "mock-gw-secret-999", "MOCK_ORG_KEY": "mock-org-secret-888"}
+        extra_env = {"MOCK_GW_KEY": "mock-gw-secret-999", "MOCK_ORG_KEY": "mock-org-secret-888",
+                     "MOCK_AUTH_TOKEN": "mock-auto-tok-777"}
         self.cli("--commander", "hdr", "t1", env=extra_env)
         p, h, _ = self.api.requests[-1]
         self.assertEqual(p, "/custom/msg")
@@ -351,6 +361,11 @@ class Kernel(CLI):
         self.assertIsNone(h.get("Authorization"))
         self.cli("--commander", "qry", "t2", env=extra_env)
         self.assertEqual(self.api.requests[-1][0], "/responses?token=mock-gw-secret-999")
+        self.cli("--commander", "auto_tok", "t2b", env=extra_env)
+        p, h, _ = self.api.requests[-1]
+        self.assertEqual(p, "/v1/messages")
+        self.assertEqual(h["Authorization"], "Bearer mock-auto-tok-777")
+        self.assertIsNone(h.get("x-api-key"))
         self.cli("--commander", "sprite_direct", "t3")
         p, h, _ = self.api.requests[-1]
         self.assertEqual(p, "/gw/openrouter/conn_1/v1/responses")
@@ -366,6 +381,7 @@ class Kernel(CLI):
                 blob = f.read_bytes()
                 self.assertNotIn(b"mock-gw-secret-999", blob)
                 self.assertNotIn(b"mock-org-secret-888", blob)
+                self.assertNotIn(b"mock-auto-tok-777", blob)
 
     def test_encrypted_reasoning_include_and_compaction_goal_plus_error_tail(self):
         self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
@@ -393,6 +409,42 @@ class Kernel(CLI):
         self.assertEqual(models["routing"]["commander"]["protocol"], "anthropic_messages")
         self.assertEqual(models["routing"]["executor"]["protocol"], "anthropic_messages")
         self.assertEqual(models["routing"]["auditor"]["protocol"], "anthropic_messages")
+
+    def test_directory_read_crlf_edit_consecutive_rollback_clean_and_slash_errors(self):
+        (self.root / "sub").mkdir()
+        (self.root / ".env").write_text("SECRET=1\n")
+        crlf = self.root / "crlf.txt"
+        crlf.write_bytes(b"line1\r\nline2\r\n")
+        self.sequence(
+            answer(call("read_file", {"path": "."}, "d1"),
+                   call("read_file", {"path": "crlf.txt"}, "f1")),
+            answer(call("edit_file", {"path": "crlf.txt", "old_str": "line1\nline2", "new_str": "one\ntwo"}, "e1")),
+            answer(text="turn1 done"),
+            answer(call("read_file", {"path": "crlf.txt"}, "f2")),
+            answer(call("edit_file", {"path": "crlf.txt", "old_str": "one\ntwo", "new_str": "alpha\nbeta"}, "e2")),
+            answer(text="turn2 done"))
+        self.cli("--name", "ux1", "first edit")
+        self.assertIn("sub/", outputs(self.api.requests[1][2])[0])
+        self.assertNotIn(".env", outputs(self.api.requests[1][2])[0])
+        self.assertEqual(crlf.read_bytes(), b"one\r\ntwo\r\n")
+        self.cli("resume", "ux1", "second edit")
+        self.assertEqual(crlf.read_bytes(), b"alpha\r\nbeta\r\n")
+        # Consecutive rollbacks unwind turn 2 then turn 1.
+        self.cli("rollback", "ux1")
+        self.assertEqual(crlf.read_bytes(), b"one\r\ntwo\r\n")
+        self.cli("rollback", "ux1")
+        self.assertEqual(crlf.read_bytes(), b"line1\r\nline2\r\n")
+        # Slash command errors (/context trailing space, /unknown) must not emit turn_error.
+        w = self.window("uxcmd")
+        w.send("/context ")
+        w.expect("model request step not found")
+        w.send("/unknown")
+        w.expect("unknown command")
+        self.assertIn("cannot clean an online corps", self.cli("clean", "uxcmd", code=1).stderr)
+        w.exit()
+        self.assertFalse(any(e["type"] == "turn_error" for e in self.events("uxcmd")))
+        self.cli("clean", "ux1")
+        self.assertEqual([r["corps_id"] for r in self.rows()], ["uxcmd"])
 
 
 if __name__ == "__main__":

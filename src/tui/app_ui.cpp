@@ -204,6 +204,8 @@ bool Corps::command(const std::string& line) {
   /abort 代号                          中止对方当前操作
   /stats   /scripts [关键词]  /show    复盘
   /context [步骤]   /candidates        模型输入与重复脚本
+  /journal [代号]   /rollback [轮次]   变更账本与回滚
+  /forge 哈希 插件名  /clean [代号]    生成插件与清理离线历史
   /exit                               退出
 )";
     } else if (cmd == "/models") {
@@ -279,12 +281,49 @@ bool Corps::command(const std::string& line) {
                           ? control(req)
                           : rpc(find_corps(cfg_.paths, to).at("socket").get<std::string>(), req);
         std::cerr << "  " << dump(result) << "\n";
+    } else if (cmd == "/rollback") {
+        auto arg = rest(input);
+        uint64_t turn = 0;
+        if (!arg.empty()) {
+            if (arg.find_first_not_of("0123456789") != arg.npos) throw Error("invalid turn ID");
+            turn = std::stoull(arg);
+            if (!turn) throw Error("invalid turn ID");
+        }
+        std::cerr << "  " << files_.rollback(opt_.id, turn).content << "\n";
+    } else if (cmd == "/journal" || cmd == "/forge" || cmd == "/clean") {
+        Options query;
+        query.command = cmd.substr(1);
+        if (cmd == "/journal") {
+            auto who = next(input);
+            query.args.push_back(who.empty() ? opt_.id : who);
+        } else if (cmd == "/forge") {
+            auto hash = next(input);
+            auto name = next(input);
+            if (hash.empty() || name.empty() || !next(input).empty())
+                throw Error("use /forge <command hash> <plugin name>");
+            query.args = {hash, name};
+        } else {
+            auto who = next(input);
+            if (!who.empty()) {
+                if (who == opt_.id) throw Error("cannot clean the active corps");
+                query.args.push_back(who);
+            }
+        }
+        history(cfg_, query);
     } else if (cmd == "/stats" || cmd == "/scripts" || cmd == "/show" || cmd == "/context" ||
                cmd == "/candidates") {
         Options query;
         query.command = cmd.substr(1);
         if (cmd == "/context" || cmd == "/show") query.args.push_back(opt_.id);
-        if (cmd == "/context" && !input.eof()) query.step = std::stoi(rest(input));
+        if (cmd == "/context") {
+            auto arg = rest(input);
+            if (!arg.empty()) {
+                if (arg.find_first_not_of("0123456789") != arg.npos)
+                    throw Error("expected positive step integer");
+                query.step = std::stoi(arg);
+                if (query.step < 1) throw Error("expected positive step integer");
+            }
+        }
         if (cmd == "/scripts") query.args.push_back(rest(input));
         history(cfg_, query);
     } else

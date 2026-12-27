@@ -93,7 +93,8 @@ Json ToolDispatcher::schemas() const {
             {{"name", name}, {"description", description}, {"parameters", std::move(params)}});
     };
     auto path = str("Relative path in this workspace");
-    add("read_file", "Read numbered lines. Required before editing an existing file.",
+    add("read_file",
+        "Read numbered lines of a file or list entries of a workspace directory (e.g. \".\"). Required before editing an existing file.",
         object({{"path", path}, {"offset", integer(1048576)}, {"limit", integer(2000)}}, {"path"}));
     if (!unit.active() || !unit.restricted || !unit.files.empty())
         add("edit_file",

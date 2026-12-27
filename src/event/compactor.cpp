@@ -193,17 +193,23 @@ Json tail_turns(const Json& events, int count) {
     for (auto it = events.rbegin(); it != events.rend() && count > 0; ++it) {
         auto& e = *it;
         if (e.at("type") != "user_input") continue;
+        auto task_raw = e.at("payload").value("text", "");
         Json row = {{"seq", e.at("seq")},
                     {"ts_ms", e.at("ts_ms")},
-                    {"task", one_line(e.at("payload").value("text", ""), 400)},
+                    {"task", one_line(task_raw, 400)},
+                    {"full_task", clip(trim(task_raw), 4000)},
                     {"summary", ""},
+                    {"full_text", ""},
                     {"files", Json::array()}};
         for (size_t i = e.at("seq").get<size_t>(); i < events.size(); ++i) {
             auto& x = events[i];
             auto& p = x.at("payload");
             if (x.at("type") == "user_input") break;
-            if (x.at("type") == "assistant_output" && !p.value("text", "").empty())
-                row["summary"] = one_line(p.value("text", ""), 640);
+            if (x.at("type") == "assistant_output" && !p.value("text", "").empty()) {
+                auto ans_raw = p.value("text", "");
+                row["summary"] = one_line(ans_raw, 640);
+                row["full_text"] = clip(trim(ans_raw), 12000);
+            }
             auto add = [&](const Json& path) {
                 auto& files = row["files"];
                 if (std::find(files.begin(), files.end(), path) == files.end())
@@ -213,9 +219,16 @@ Json tail_turns(const Json& events, int count) {
             if (x.at("type") == "subagent_result")
                 for (auto& file : p.value("changes", Json::array()))
                     add(file);
-            if (x.at("type") == "corps_halted") row["summary"] = one_line(p.value("reason", ""));
-            if (x.at("type") == "turn_error" && row["summary"].get<std::string>().empty())
-                row["summary"] = one_line(p.value("reason", ""));
+            if (x.at("type") == "corps_halted") {
+                auto reason = p.value("reason", "");
+                row["summary"] = one_line(reason);
+                row["full_text"] = clip(trim(reason), 4000);
+            }
+            if (x.at("type") == "turn_error" && row["summary"].get<std::string>().empty()) {
+                auto reason = p.value("reason", "");
+                row["summary"] = one_line(reason);
+                row["full_text"] = clip(trim(reason), 4000);
+            }
         }
         turns.push_back(std::move(row));
         --count;

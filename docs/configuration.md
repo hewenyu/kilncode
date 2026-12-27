@@ -56,7 +56,7 @@
 }
 ```
 
-- `scheme` 支持：`auto`（默认：Responses 用 `Authorization: Bearer`，Messages 用 `x-api-key`）、`bearer`、`x-api-key`、`header`（配合 `header` 与可选 `prefix`）、`query`（配合 `query_param`，默认 `api_key`）、`none`。
+- `scheme` 支持：`auto`（默认：Responses 或 `*_AUTH_TOKEN` / `*_BEARER_TOKEN` 环境变量用 `Authorization: Bearer`，其他 `anthropic_messages` API Key 用 `x-api-key`）、`bearer`、`x-api-key`、`header`（配合 `header` 与可选 `prefix`）、`query`（配合 `query_param`，默认 `api_key`）、`none`。
 - `auth.headers` 添加固定请求头；`auth.header_envs` 从环境变量读取敏感请求头（自动加入进程 `unsetenv` 与脱敏集合）。禁止覆盖 `Content-Type`、`Host`、`Content-Length`、`Transfer-Encoding`。
 - 匿名本机服务可设 `"auth": {"kind": "none"}` 或省略 `api_key_env`。
 

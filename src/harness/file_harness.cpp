@@ -169,7 +169,42 @@ Version Harness::snapshot(const std::string& path, bool text_only) const {
 }
 
 std::string Harness::read(const Json& args) {
-    auto path = checked(args.at("path").get<std::string>());
+    auto raw = args.at("path").get<std::string>();
+    if (raw.find_first_of("\r\n") != raw.npos) throw Error("expected a relative file path");
+    auto rel_path = files_.checked(raw);
+    auto rel = rel_path.string();
+    auto full = cfg_.paths.root / rel_path;
+    struct stat st{};
+    if (lstat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        auto is_private = [](const std::string& n) {
+            return n == ".git" || n == ".kilncode" || n == ".ssh" || n == ".gnupg" || n == ".env" ||
+                   (n.starts_with(".env.") && n != ".env.example");
+        };
+        std::vector<std::string> dirs, items;
+        for (const auto& entry : fs::directory_iterator(full)) {
+            auto name = entry.path().filename().string();
+            if (is_private(name) || entry.path() == cfg_.paths.home) continue;
+            struct stat est{};
+            if (lstat(entry.path().c_str(), &est) != 0) continue;
+            if (S_ISDIR(est.st_mode))
+                dirs.push_back(name + "/");
+            else if (S_ISLNK(est.st_mode))
+                items.push_back(name + "@");
+            else if (S_ISREG(est.st_mode))
+                items.push_back(name + " (" + std::to_string(est.st_size) + " B)");
+            else
+                items.push_back(name);
+        }
+        std::sort(dirs.begin(), dirs.end());
+        std::sort(items.begin(), items.end());
+        std::string listing;
+        for (const auto& d : dirs)
+            listing += d + "\n";
+        for (const auto& f : items)
+            listing += f + "\n";
+        return listing.empty() ? "(empty directory)" : Files::numbered(listing, args);
+    }
+    auto path = checked(raw);
     auto v = snapshot(path, true);
     if (!v.present()) {
         forget_seen(path);
@@ -194,7 +229,8 @@ std::string Harness::conflict(const std::string& path, const Version& a, const V
 }
 
 void Harness::journal(const std::string& path, const Version& a, const Version& b,
-                      const std::string& via, uint64_t rolled_back_turn) {
+                      const std::string& via, uint64_t rolled_back_turn,
+                      const std::string& rolled_back_owner) {
     if (a.hash == b.hash && a.mode == b.mode) return;
     const bool can_undo =
         a.stored && b.stored && cfg_.clean(a.text) == a.text && cfg_.clean(b.text) == b.text;
@@ -214,13 +250,15 @@ void Harness::journal(const std::string& path, const Version& a, const Version& 
                 {"patch", cfg_.clean(patch(path, a, b))},
                 {"reversible", can_undo}};
     if (rolled_back_turn) row["rolled_back_turn"] = rolled_back_turn;
+    if (!rolled_back_owner.empty()) row["rolled_back_owner"] = rolled_back_owner;
     cfg_.scrub(row);
     append_line(cfg_.paths.space / "file_journal.jsonl", row);
     if (mutation) mutation(row);
 }
 
 Result Harness::replace(const std::string& path, const Version& before, const Version& after,
-                        const std::string& via, uint64_t rolled_back_turn) {
+                        const std::string& via, uint64_t rolled_back_turn,
+                        const std::string& rolled_back_owner) {
     if (after.hash == before.hash && after.mode == before.mode) return {"unchanged: " + path};
     if (after.present()) {
         auto verified = snapshot(path, true);
@@ -237,7 +275,7 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
         remember_seen(path, current);
     else
         forget_seen(path);
-    journal(path, before, current, via, rolled_back_turn);
+    journal(path, before, current, via, rolled_back_turn, rolled_back_owner);
     return {std::string(current.present() ? "Updated " : "Deleted ") + path, "ok", true};
 }
 
@@ -261,7 +299,27 @@ Result Harness::edit(const Json& args) {
     if (!before.present()) {
         if (!old.empty()) throw Error("file not found: " + path);
     } else if (!old.empty()) {
+        auto to_crlf = [](std::string_view src) {
+            std::string out;
+            out.reserve(src.size() + 16);
+            for (size_t i = 0; i < src.size(); ++i) {
+                if (src[i] == '\n' && (i == 0 || src[i - 1] != '\r')) out.push_back('\r');
+                out.push_back(src[i]);
+            }
+            return out;
+        };
         auto pos = before.text.find(old);
+        if (pos == old.npos && before.text.find("\r\n") != before.text.npos &&
+            old.find("\r\n") == old.npos) {
+            auto old_crlf = to_crlf(old);
+            pos = before.text.find(old_crlf);
+            if (pos != before.text.npos && before.text.find(old_crlf, pos + 1) == before.text.npos) {
+                old = std::move(old_crlf);
+                if (text.find("\r\n") == text.npos) text = to_crlf(text);
+            } else {
+                pos = old.npos;
+            }
+        }
         if (pos == old.npos || before.text.find(old, pos + 1) != old.npos)
             throw Error("old_str must match exactly once");
         text = std::string(before.text).replace(pos, old.size(), text);
@@ -406,7 +464,26 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
     auto jlock = lock_file(cfg_.paths.run / "leases" / "journal.lock", LOCK_EX, pump);
     auto rows = journal_view(cfg_.paths, owner, SIZE_MAX);
     if (rows.empty()) throw Error("no journal entries for " + owner);
-    if (!turn) turn = rows.back().at("turn_id");
+    if (!turn) {
+        std::set<uint64_t> undone;
+        for (const auto& row : lines(cfg_.paths.space / "file_journal.jsonl")) {
+            if (row.value("via", "") != "rollback") continue;
+            if (row.value("rolled_back_owner", "") == owner) {
+                if (row.contains("rolled_back_turn"))
+                    undone.insert(row.at("rolled_back_turn").get<uint64_t>());
+                undone.insert(row.at("turn_id").get<uint64_t>());
+            }
+        }
+        for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+            if (it->value("via", "") == "rollback") continue;
+            auto candidate = it->at("turn_id").get<uint64_t>();
+            if (!undone.contains(candidate)) {
+                turn = candidate;
+                break;
+            }
+        }
+        if (!turn) throw Error("no reversible turns remaining for " + owner);
+    }
     Changes original, targets;
     for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
         if (it->at("turn_id") != turn) continue;
@@ -431,7 +508,7 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
     }
     if (targets.empty()) throw Error("turn not found in file journal");
     for (auto& [path, v] : targets)
-        replace(path, original.at(path), v, "rollback", turn);
+        replace(path, original.at(path), v, "rollback", turn, owner);
     return {"rolled back " + std::to_string(targets.size()) + " files", "ok", true};
 }
 

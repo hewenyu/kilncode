@@ -154,8 +154,12 @@ void resolve_api_key(const AuthSpec& spec, const AuthContext& ctx, TransportOpti
     out.auth_label = chosen_var;
 
     std::string scheme = spec.scheme;
-    if (scheme == "auto")
-        scheme = ctx.protocol == ProtocolKind::OpenAIResponses ? "bearer" : "x-api-key";
+    if (scheme == "auto") {
+        bool bearer_token = ctx.protocol == ProtocolKind::OpenAIResponses ||
+                            chosen_var.ends_with("_AUTH_TOKEN") ||
+                            chosen_var.ends_with("_BEARER_TOKEN");
+        scheme = bearer_token ? "bearer" : "x-api-key";
+    }
 
     if (scheme == "bearer") {
         out.headers.emplace_back("Authorization", "Bearer " + chosen_key);
