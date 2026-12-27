@@ -1,9 +1,12 @@
 # Third-party notices
 
 KilnCode links to [libcurl](https://curl.se/libcurl/) under the [curl license](https://curl.se/docs/copyright.html).
+KilnCode uses OpenSSL via [libcrypto](https://www.openssl.org/) under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). The embedded TUI uses [FTXUI](https://github.com/ArthurSonzogni/FTXUI) and the loopback HTTP service uses [cpp-httplib](https://github.com/yhirose/cpp-httplib), both under the MIT terms below.
 
 The project guidance adapts [dsh-osc](https://github.com/hewenyu/dsh-osc/tree/f00104f1bf19e85db56e4f15b3e174a8cca8ddb5). KilnCode includes [JSON for Modern C++](https://github.com/nlohmann/json) via system headers. The MIT terms below apply to those components.
 
+- FTXUI · Copyright (c) 2019 Arthur Sonzogni.
+- cpp-httplib · Copyright (c) 2017 yhirose
 - dsh-osc · Copyright (c) 2026 hi_yueban
 - JSON for Modern C++ · Copyright (c) 2013–2025 Niels Lohmann
 - Number conversion · Copyright (c) 2009 Florian Loitsch

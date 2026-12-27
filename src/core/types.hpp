@@ -1,0 +1,128 @@
+#pragma once
+#include "core/common.hpp"
+#include <chrono>
+#include <map>
+#include <optional>
+#include <set>
+#include <sys/types.h>
+
+namespace kilncode {
+using Clock = std::chrono::steady_clock;
+using Pump = std::function<void()>;
+extern volatile std::sig_atomic_t terminating;
+enum class PermissionMode { Full, Auto };
+enum class CorpsState { Idle, Thinking, ToolRunning, Auditing, AwaitingApproval, Paused, Halted };
+
+struct InvalidEffort : Error {
+    Json available;
+    InvalidEffort(std::string message, Json levels)
+        : Error(std::move(message)), available(std::move(levels)) {}
+};
+struct Halted : Error {
+    using Error::Error;
+};
+struct Cancelled : Error {
+    using Error::Error;
+};
+struct ReasoningLevelSpec {
+    std::string id, label;
+    Json wire;
+};
+struct ReasoningSchema {
+    std::string default_level;
+    std::vector<ReasoningLevelSpec> levels;
+    bool supported() const { return !levels.empty(); }
+    bool is_fixed() const { return levels.size() == 1; }
+    const ReasoningLevelSpec* find(std::string_view id) const;
+    std::optional<std::string> resolve_on_switch(const std::optional<std::string>& current) const;
+    static ReasoningSchema parse(const std::string& profile, const Json& definition);
+};
+
+struct ModelProfile {
+    std::string name, model, base_url, api_key_env;
+    ProtocolKind protocol = ProtocolKind::OpenAIResponses;
+    uint32_t context_limit = 200000;
+    double compact_ratio = 0.8;
+    ReasoningSchema reasoning;
+    std::optional<std::string> reasoning_level;
+    Json level() const { return reasoning_level ? Json(*reasoning_level) : Json(nullptr); }
+    Json wire() const;
+    Json extra = Json::object();
+    std::string origin() const {
+        return protocol == ProtocolKind::AnthropicMessages ? "anthropic_messages"
+                                                           : "openai_responses";
+    }
+};
+
+struct Paths {
+    fs::path root, home, space, run, sessions;
+    explicit Paths(const fs::path& dir);
+    void init() const;
+    fs::path meta(const std::string& id) const { return run / (id + ".meta.json"); }
+    fs::path socket(const std::string& id) const { return run / (id + ".sock"); }
+};
+
+struct Settings {
+    Paths paths;
+    Json data;
+    std::map<std::string, ModelProfile> profiles;
+    std::map<std::string, std::string> secrets;
+    std::string commander, executor, auditor;
+    std::string commander_effort, executor_effort, auditor_effort;
+    PermissionMode permission = PermissionMode::Full;
+    int slots = 4, unit_turns = 25, timeout = 300, attempts = 5, base_delay = 1000,
+        max_delay = 16000;
+    explicit Settings(Paths p);
+    const ModelProfile& select(const std::string& role, const std::string& name) const;
+    void choose(const std::string& role, const std::string& name, std::string effort = {});
+    ModelProfile active(const std::string& role) const;
+    Json choices(const std::string& role) const;
+    Json routing() const;
+    void set_permission(const std::string& name);
+    TransportOptions wire(const ModelProfile& profile) const;
+    std::string clean(std::string text) const;
+    void scrub(Json& value) const;
+    std::string mode() const { return permission == PermissionMode::Full ? "full" : "auto"; }
+};
+
+struct Options {
+    std::string id, commander, executor, commander_effort, executor_effort, permission, prompt,
+        command;
+    bool resume = false, headless = false, swarm = false, json = false;
+    int steps = 32, port = 0, step = 0;
+    std::vector<std::string> args;
+};
+
+struct Unit {
+    std::string name, actor, profile, effort, task, system;
+    std::vector<std::string> files;
+    bool restricted = false;
+    std::set<std::string> peers;
+    std::optional<std::set<std::string>> allowed;
+    fs::path dir;
+    int channel = -1;
+    uint64_t turn_id = 0;
+    int timeout = 0;
+    bool active() const { return channel >= 0; }
+};
+
+int64_t now_ms();
+Json effort_options(const ModelProfile& profile);
+ModelProfile with_effort(ModelProfile profile, const std::string& effort);
+std::string env(const std::string& key, std::string fallback = {});
+std::string sha256(std::string_view text);
+std::string short_label(std::string_view text);
+bool identifier(std::string_view id);
+void check_id(std::string_view id);
+std::string state_name(CorpsState state);
+Json load_json(const fs::path& path, Json fallback = Json::object());
+void atomic_json(const fs::path& path, const Json& data);
+void append_line(const fs::path& path, const Json& row);
+Fd lock_file(const fs::path& path, int mode, const Pump& pump = {});
+Json lines(const fs::path& path, uint64_t& from, size_t limit = SIZE_MAX);
+Json lines(const fs::path& path);
+std::string slurp(const fs::path& file, size_t cap = 1024 * 1024);
+std::string next_id(const Paths& paths);
+std::string one_line(std::string_view value, size_t limit = 160);
+void nap(int ms, const Pump& pump);
+}

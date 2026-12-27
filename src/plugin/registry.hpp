@@ -1,0 +1,31 @@
+#pragma once
+#include "harness/harness.hpp"
+
+namespace kilncode {
+struct Plugin {
+    Json manifest;
+    fs::path executable;
+    bool local = false;
+    std::unique_ptr<Child> daemon;
+    Clock::time_point last{};
+    bool busy = false;
+};
+class Registry {
+    const Settings& cfg_;
+    std::map<std::string, Plugin> items_;
+    int serial_ = 0;
+
+  public:
+    explicit Registry(const Settings& cfg) : cfg_(cfg) {}
+    void reload();
+    void reap();
+    Json list() const;
+    bool global(const std::string& name) const;
+    std::string fingerprint(const std::string& name) const;
+    Json schemas() const;
+    const Json* find(const std::string& name, const std::string& kind = "tool") const;
+    Result invoke(const std::string& name, const Json& args, const Pump& pump);
+    std::vector<std::string> hooks(const std::string& point) const;
+};
+bool reserved_tool(std::string_view name);
+}

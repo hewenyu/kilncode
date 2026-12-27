@@ -1,0 +1,166 @@
+#include "plugin/registry.hpp"
+#include <algorithm>
+#include <array>
+
+namespace kilncode {
+bool reserved_tool(std::string_view name) {
+    static constexpr std::array names = {
+        "read_file",  "edit_file",       "shell",      "corps_list", "corps_inspect",
+        "corps_send", "blackboard_post", "spawn_unit", "unit_send",  "unit_receive"};
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+void Registry::reload() {
+    std::map<std::string, Plugin> merged;
+    for (bool local : {false, true}) {
+        auto dir = (local ? cfg_.paths.root / ".kilncode" : cfg_.paths.home) / "plugins";
+        if (!fs::exists(dir)) continue;
+        std::set<std::string> in_layer;
+        for (auto& entry : fs::directory_iterator(dir)) {
+            if (entry.is_symlink() || !entry.is_directory()) continue;
+            auto file = entry.path() / "plugin.json";
+            if (!fs::exists(file)) continue;
+            Plugin plugin;
+            auto& m = plugin.manifest;
+            m = load_json(file);
+            plugin.local = local;
+            auto name = m.value("name", "");
+            auto kind = m.value("kind", "");
+            auto mode = m.value("mode", "oneshot");
+            if (!identifier(name) || reserved_tool(name) || !in_layer.insert(name).second)
+                throw Error("reserved, duplicate or invalid plugin name: " + name);
+            if (kind == "preset") {
+                if (!m.contains("system_prompt") || !m.at("system_prompt").is_string())
+                    throw Error("missing preset system_prompt");
+                if (m.contains("allowed_tools"))
+                    m.at("allowed_tools").get<std::vector<std::string>>();
+                if (m.contains("preferred_profile")) {
+                    const auto& p = cfg_.select("executor", m.at("preferred_profile"));
+                    with_effort(p, m.value("preferred_reasoning", ""));
+                }
+            } else {
+                if (kind == "hook") {
+                    static const std::set<std::string> points = {"pre_tool", "post_file_edit",
+                                                                 "pre_turn", "on_corps_msg"};
+                    if (!points.contains(m.value("hook_point", "")))
+                        throw Error("invalid hook point for " + name);
+                } else if (kind == "tool") {
+                    if (!m.contains("input_schema"))
+                        m["input_schema"] = {{"type", "object"}, {"properties", Json::object()}};
+                    if (m.at("input_schema").value("type", "") != "object")
+                        throw Error("expected object input_schema for " + name);
+                } else
+                    throw Error("plugin must be tool, hook or preset");
+                if (mode != "oneshot" && mode != "daemon")
+                    throw Error("invalid plugin mode: " + mode);
+                auto exe = fs::canonical(entry.path() / m.at("exec").get<std::string>());
+                if (!exe.string().starts_with(fs::canonical(entry.path()).string() + "/") ||
+                    !fs::is_regular_file(exe) || access(exe.c_str(), X_OK) != 0)
+                    throw Error("expected an executable inside " + entry.path().string());
+                plugin.executable = exe;
+                auto h = m.value("harness", Json::object());
+                auto timeout = h.value("timeout_sec", 60);
+                if (timeout < 1 || timeout > 86400 || h.value("idle_sec", 60) < 1)
+                    throw Error("invalid plugin timeout");
+                auto lease = h.value("lease", "");
+                if (!lease.empty() && lease != "git-write" && lease != "pkg-install" &&
+                    lease != "build-test")
+                    throw Error("invalid plugin lease for " + name);
+            }
+            merged.insert_or_assign(name, std::move(plugin));
+        }
+    }
+    items_ = std::move(merged);
+}
+
+const Json* Registry::find(const std::string& name, const std::string& kind) const {
+    auto it = items_.find(name);
+    if (it == items_.end() || it->second.manifest.at("kind") != kind) return nullptr;
+    return &it->second.manifest;
+}
+
+bool Registry::global(const std::string& name) const {
+    auto it = items_.find(name);
+    return it != items_.end() && !it->second.local;
+}
+
+std::string Registry::fingerprint(const std::string& name) const {
+    auto it = items_.find(name);
+    if (it == items_.end()) return {};
+    auto& p = it->second;
+    // A local override or changed executable must not inherit an earlier approval.
+    return sha256(p.executable.string() + "\n" + dump(p.manifest) + "\n" +
+                  sha256(slurp(p.executable, 64 * 1024 * 1024)));
+}
+
+Json Registry::list() const {
+    Json result = Json::array();
+    for (auto& [name, item] : items_)
+        result.push_back({{"name", name},
+                          {"kind", item.manifest.at("kind")},
+                          {"source", item.local ? "workspace" : "global"},
+                          {"mode", item.manifest.value("mode", "oneshot")},
+                          {"pid", item.daemon ? item.daemon->pid() : 0}});
+    return result;
+}
+Json Registry::schemas() const {
+    Json result = Json::array();
+    for (auto& [name, p] : items_) {
+        const auto& m = p.manifest;
+        if (m.at("kind") == "tool")
+            result.push_back({{"name", name},
+                              {"description", m.value("description", name)},
+                              {"parameters", m.at("input_schema")}});
+    }
+    return result;
+}
+std::vector<std::string> Registry::hooks(const std::string& point) const {
+    std::vector<std::string> names;
+    for (auto& [name, p] : items_)
+        if (p.manifest.at("kind") == "hook" && p.manifest.at("hook_point") == point)
+            names.push_back(name);
+    return names;
+}
+void Registry::reap() {
+    for (auto& [name, item] : items_) {
+        if (!item.daemon || item.busy) continue;
+        int idle = item.manifest.value("harness", Json::object())
+                       .value("idle_sec", item.manifest.value("idle_sec", 60));
+        if (Clock::now() - item.last >= std::chrono::seconds(idle)) item.daemon.reset();
+    }
+}
+Result Registry::invoke(const std::string& name, const Json& args, const Pump& pump) {
+    auto& item = items_.at(name);
+    auto& m = item.manifest;
+    const bool rpc = m.value("mode", "oneshot") == "daemon";
+    auto timeout = m.value("harness", Json::object()).value("timeout_sec", 60);
+    std::vector<std::string> argv{item.executable.string()};
+    Json input = args;
+    if (rpc)
+        input = {{"jsonrpc", "2.0"},
+                 {"id", ++serial_},
+                 {"method", m.value("method", name)},
+                 {"params", args}};
+    if (!item.daemon) item.daemon = std::make_unique<Child>(argv, false);
+    item.busy = true;
+    try {
+        auto result = item.daemon->communicate(dump(input) + "\n", rpc, timeout, pump);
+        item.busy = false;
+        item.last = Clock::now();
+        if (!rpc || result.status != "ok") item.daemon.reset();
+        if (result.status != "ok") return result;
+        auto out = Json::parse(result.content, nullptr, false);
+        if (out.is_discarded()) throw Error("plugin " + name + " did not return JSON");
+        if (rpc) {
+            if (!out.is_object() || out.value("jsonrpc", "") != "2.0" || out.at("id") != serial_)
+                throw Error("unexpected daemon response");
+            if (out.contains("error")) throw Error("daemon " + name + ": " + dump(out.at("error")));
+            out = Json(out.at("result"));
+        }
+        return {dump(out)};
+    } catch (...) {
+        item.busy = false;
+        item.daemon.reset();
+        throw;
+    }
+}
+}

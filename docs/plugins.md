@@ -1,0 +1,54 @@
+# 把反复出现的脚本做成工具
+
+## 从自己的历史开始
+
+在项目根目录依次运行 `kilncode stats`、`kilncode scripts` 和 `kilncode candidates`。前者按模型配置与档位统计用量，后两者能查到原始脚本、任务、执行者、请求步骤和成功次数。
+
+```sh
+kilncode scripts ctest
+kilncode candidates --json
+kilncode context dev/wave-01/unit-1 --step 2
+```
+
+同一项目的主会话和执行者归档都参与统计。候选表按完整 Shell 命令的 SHA-256 前 16 个十六进制字符分组，至少出现两次才展示。同一命令中的路径、参数或者空格不同会分开统计。生成前先检查是否含敏感值、临时目录和对当前项目的假设。
+
+```sh
+kilncode forge 这里填候选哈希 project_check
+```
+
+上述命令创建 `~/.kilncode/plugins/project_check/`，不会运行脚本或覆盖同名目录。至少要有一次成功记录，已脱敏的命令不能生成。生成的是固定命令，参数化、错误处理和结果摘要可以随后再写。启动兵团时会自动读取可用插件。已运行的兵团输入 `/reload` 即可刷新。若清单校验失败，原注册表仍可用。
+
+## 安装示例
+
+一个插件占一个目录。全局目录为 `~/.kilncode/plugins/`，仓库目录为 `.kilncode/plugins/`。清单中 `name` 相同时，以项目目录为准。禁止覆盖内置工具。只装了解并信任的程序，特别要检查仓库内的自动钩子。
+
+```sh
+mkdir -p .kilncode/plugins
+cp -R examples/plugins/ctest_summary .kilncode/plugins/
+cp -R examples/plugins/reader .kilncode/plugins/
+kilncode plugins
+```
+
+[CTest 工具](../examples/plugins/ctest_summary/plugin.json)演示了可选的正则过滤、资源租约和输出截断。[入口脚本](../examples/plugins/ctest_summary/run.py)可以在构建完成后单独验证。
+
+```sh
+printf '%s\n' '{"regex":"^kernel$"}' | examples/plugins/ctest_summary/run.py
+```
+
+[reader 模板](../examples/plugins/reader/plugin.json)只开放读文件与波次内通信。若修改了执行者候选池，也要同步修改模板中的模型和思考等级。
+
+## 进程约定
+
+工具的 `exec` 必须指向插件目录内的可执行文件。进程工作目录为项目根目录。若入口要读同目录资源，用脚本自身的路径定位。程序应只把协议数据放在标准输出。程序崩溃、超时、非零退出码或非法 JSON 都会成为失败结果。
+
+| 类型 | 输入 | 返回 |
+| --- | --- | --- |
+| `tool`，`oneshot` | 标准输入读一个参数对象 | 标准输出写一个 JSON 值后退出 |
+| `tool`，`daemon` | 每行一个 JSON-RPC 2.0 请求，方法默认为插件名 | 每行返回一个匹配 `id` 的 `result` 或 `error`，及时刷新 |
+| `hook` | 含 `actor`、`hook_point` 和该事件数据的对象 | `{"action":"continue"}`、`{"action":"inject","message":"…"}` 或 `{"action":"block","message":"…"}` |
+| `preset` | 无进程。清单定义 `system_prompt` 和可选的 `allowed_tools`、`preferred_profile`、`preferred_reasoning` | 只作用于本次派工 |
+
+- `harness.timeout_sec` 控制单次运行时间。常驻插件首次调用时启动，`harness.idle_sec` 默认为 60 秒。超时、协议错误、重载和所属兵团退出都会清理相应进程。
+- `harness.lease` 可为 `git-write`、`pkg-install`、`build-test`。修改文件的插件要声明 `mutates_files: true`。工具默认扫描改动，钩子默认不扫描。全局安装的工具可声明 `default_whitelisted: true`。项目覆盖不会自动继承全局放行。
+- `hook_point` 可为 `pre_turn`、`pre_tool`、`post_file_edit` 或 `on_corps_msg`。前置钩子可以阻止后续操作。后置钩子作用于已经完成的改动，失败不会抹掉已写入的文件。
+- 执行者只在指定的候选池内选择模型。传入 `files` 后移除 Shell 和可能改文件的插件，同时跳过声明 `mutates_files: true` 的钩子。只读插件还需要由模板明确允许。`allowed_tools` 不能给执行者增加递归派工或跨兵团发令权限。

@@ -1,0 +1,57 @@
+# 同机兵团与控制接口
+
+## 查看和通信
+
+每个 `kilncode` 进程负责一个长期存在的指挥官。启动不需要中心守护程序。自动分配的代号在同一个状态目录中唯一，`--name` 可以指定代号，后续用 `resume` 重新打开。免模型的控制请求和唤起对方推理的协作指令分开处理。
+
+| 操作 | TUI | CLI |
+| --- | --- | --- |
+| 查看本项目 | `/corps` | `kilncode ls` |
+| 查看所有项目 | `/corps --all` | `kilncode status --all --json` |
+| 检查指定兵团 | `/status ci` | `kilncode status ci` |
+| 发送协作指令 | `@ci 请汇报测试结果` | `kilncode send ci "请汇报测试结果"` |
+| 紧急提醒 | `/urgent ci 暂停发布` | `kilncode send ci --urgent "暂停发布"` |
+| 留言或复查 | `/msg ci 更新了部署契约`、`/inbox` | `kilncode show ci` |
+| 声明、取消防区 | `/claim src/* include/*`、`/claim -` | `kilncode status ci` 可查看 |
+| 共享简报 | `/post 制品格式已确定`、`/board` | 使用 `blackboard_post` 工具 |
+| 调度控制 | `/pause [代号]`、`/resume [代号]`、`/abort 代号` | 通过 `rpc` 发送 `control` |
+
+`/status`、`/corps` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信绑定原任务。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
+
+## 本机接口
+
+`kilncode ls --all --json` 返回每个兵团的 `socket` 绝对路径。使用 Unix Domain Socket，每行一个 UTF-8 JSON 帧。普通请求返回带 `ok` 的对象。`subscribe` 先返回 `subscribed`，之后持续推送事件。收到 `state` 时可用 `snapshot` 字段更新快照。掉线后重新订阅并拉取一次快照。
+
+```sh
+kilncode rpc ci '{"op":"snapshot"}'
+kilncode rpc ci '{"op":"tail_turns","limit":3}'
+kilncode rpc ci '{"op":"changes"}'
+kilncode rpc ci '{"op":"switch_model","role":"executor","profile":"flash","reasoning_level":"low"}'
+kilncode rpc ci '{"op":"set_reasoning","role":"commander","reasoning_level":"high"}'
+kilncode rpc ci '{"op":"control","action":"pause"}'
+kilncode rpc ci '{"op":"control","action":"resume"}'
+```
+
+- `snapshot` 含 `routing`、`candidates`、`context`、`territory`、`active_units`、`last_units`、`changes` 和 `pending_approvals`。非法档位的 UDS 错误对象包含 `available_levels`。
+- `control` 支持 `pause`、`resume`、`abort_tool`。`shutdown` 只适用于后台兵团。已关闭的兵团需要 `kilncode resume <代号>`。关闭后仍可以 `send` 投递离线消息。
+- `send_msg` 含 `from`、`content`、`priority` 和可选 `kind`。优先级为 `normal` 或 `urgent`。默认 `instruction` 会进入收件方的审核与任务循环，`note` 仅提供上下文，`reply` 用 `in_reply_to` 关联原始请求。发送方名称用于协作寻址，同一系统用户下的进程彼此信任。
+- `approval_requested` 的 `payload` 包含 `approval_id`、执行者、参数、目标和审核原因。取最新快照中的编号发 `{"op":"resolve_approval","approval_id":"…","decision":"reject","note":"请缩小范围"}`。裁决可为 `allow_once`、`allow_and_whitelist`、`reject`。第一份有效裁决生效，重复提交返回错误。
+
+```python
+import json, socket, subprocess
+
+rows = json.loads(subprocess.check_output(["kilncode", "ls", "--all", "--json"]))
+target = next(r for r in rows if r["corps_id"] == "ci" and r["online"])
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(target["socket"])
+    client.sendall(b'{"op":"subscribe"}\n')
+    for line in client.makefile():
+        event = json.loads(line)
+        print(event["type"], event.get("status", ""), flush=True)
+```
+
+## 图形控制台
+
+运行 `kilncode ui`，或指定 `--port 8321`。服务只监听 IPv4 环回地址，随机生成访问凭据。网址片段不会发给 HTTP 服务，页面读取后将其移入当前标签页的会话存储并清除网址片段。请使用启动时的完整链接。
+
+控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。所有 API 请求要带 `X-Kiln-Token`。网页还支持 `journal`、`board`、`resume`，以及对历史兵团的 `tail_turns`。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。

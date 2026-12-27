@@ -1,0 +1,349 @@
+"""Real PTYs, independent processes and UDS, inside one or several projects."""
+import concurrent.futures
+import fcntl
+import json
+from pathlib import Path
+import threading
+import time
+import unittest
+
+from support import CLI, answer, call, outputs, profiles
+
+
+class Collaboration(CLI):
+    def setUp(self):
+        super().setUp()
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+
+    def test_three_tuis_control_plane_and_durable_cross_project_mail(self):
+        ci = self.window("ci")
+        cd = self.window("cd")
+        hub = self.window("hub")
+        ci.send("/claim ci/*")
+        ci.expect("防区变更")
+        self.sequence(answer(call("edit_file", {"path": "build.yml", "new_str": "v1"})),
+                      answer(text="build passed"), answer(text="deploy waiting"))
+        ci.send("build for release")
+        ci.expect("build passed")
+        cd.send("deploy for release")
+        cd.expect("deploy waiting")
+        cd.expect("cd ›")
+        self.assertIn("ci/*", json.dumps(self.api.requests[-1][2]["input"]))
+        hub.send("/corps")
+        hub.expect("deploy waiting")
+        hub.expect("build passed")
+        hub.expect("build.yml")
+        self.assertEqual(self.rpc("ci", "tail_turns")["turns"][-1]["summary"], "build passed")
+        self.assertEqual(self.rpc("ci", "changes")["changes"][0]["path"], "build.yml")
+        self.assertEqual({r["corps_id"] for r in self.rows() if r["online"]}, {"hub", "ci", "cd"})
+        self.assertEqual(len(self.api.requests), 3)
+        self.sequence(answer(text="contract ready"))
+        hub.send("@ci what changed?")
+        ci.expect("what changed?")
+        hub.expect("contract ready")
+        hub.send("/msg cd prepare")
+        cd.expect("prepare")
+        cd.exit()
+        self.assertFalse(self.rows("cd")[0]["online"])
+        hub.send("/msg cd delivery-on-resume")
+        hub.expect("离线")
+        ci.send("/post contract: build 123")
+        ci.expect("已发送到战情板")
+        reopened = self.window("cd", resume=True)
+        reopened.send("/inbox")
+        reopened.expect("delivery-on-resume")
+        self.assertEqual(len(self.api.requests), 4)
+        ops = self.window("ops", root=self.base / "ops")
+        ops.send("/corps --all")
+        ops.expect("contract ready")
+        self.assertEqual(len(self.rows("--all")), 4)
+        self.assertEqual(len(self.rows()), 3)
+        self.sequence(answer(text="deployment 123 ready"))
+        ops.send("/urgent cd has CI finished?")
+        reopened.expect("紧急")
+        ops.expect("deployment 123 ready")
+        self.assertIn("contract: build 123", json.dumps(self.api.requests[-1][2]))
+        self.assertEqual(len(self.api.requests), 5)
+        self.assertIn("already assigned", self.cli("--name", "ops", "test", code=1).stderr)
+        self.assertIn("already online", self.cli("resume", "ops", code=1).stderr)
+
+    def test_model_to_model_reply_wait_and_mid_turn_injection(self):
+        ci = self.window("ci", root=self.base / "CI")
+        ops = self.window("ops")
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def respond(body):
+            past = outputs(body)
+            if body["input"][0]["content"] == "compile":
+                if not past:
+                    started.set()
+                    release.wait(5)
+                    return answer(call("shell", {"command": "echo build"}))
+                self.assertIn("what is the version", json.dumps(body["input"]))
+                return answer(text="version v42")
+            if not past:
+                return answer(call("corps_list", {"all": True}, "a"),
+                              call("corps_inspect", {"corps_id": "ci"}, "b"),
+                              call("corps_send", {"to": "ci", "content": "what is the version",
+                                                  "wait_seconds": 4}, "c"))
+            self.assertTrue(any(row["corps_id"] == "ci" for row in json.loads(past[0])))
+            self.assertEqual(json.loads(past[1])["task"], "compile")
+            self.assertEqual(json.loads(past[2])["reply"], "version v42")
+            return answer(text="report 42")
+
+        self.api.respond = respond
+        ci.send("compile")
+        self.assertTrue(started.wait(4))
+        ops.send("ask CI")
+        self.wait(lambda: list(self.home.glob("workspaces/*/run/ci.inbox.jsonl")))
+        release.set()
+        ops.expect("report 42")
+        rows = [e["payload"] for e in self.events("ops") if e["type"] == "corps_msg_in"]
+        self.assertEqual(rows[0]["kind"], "reply")
+        self.assertTrue(rows[0]["in_reply_to"])
+        self.assertEqual(len(self.api.requests), 4)
+
+    def test_simultaneous_edits_reject_stale_read_show_actor_and_diff(self):
+        file = self.root / "value"
+        file.write_text("start\n")
+        barrier = threading.Barrier(2, timeout=4)
+
+        def respond(body):
+            name = body["input"][0]["content"]
+            out = outputs(body)
+            if not out:
+                return answer(call("read_file", {"path": "value"}))
+            if len(out) == 1:
+                barrier.wait()
+                return answer(call("edit_file", {"path": "value", "old_str": "start", "new_str": name}, "b"))
+            return answer(text=name + " finished")
+
+        self.api.respond = respond
+        alpha, beta = self.window("alpha"), self.window("beta")
+        alpha.send("/claim value")
+        alpha.expect("防区变更")
+        alpha.send("alpha")
+        beta.send("beta")
+        alpha.expect("alpha finished")
+        beta.expect("beta finished")
+        winner = file.read_text().strip()
+        self.assertIn(winner, ("alpha", "beta"))
+        loser = "alpha" if winner == "beta" else "beta"
+        event = [e["payload"] for e in self.events(loser) if e["type"] == "tool_result"][-1]
+        self.assertEqual(event["status"], "error")
+        for expected in ["CAS conflict", "last_actor=" + winner, "-start", "+" + winner]:
+            self.assertIn(expected, event["content"])
+        self.assertEqual([e["actor"] for e in json.loads(self.cli("journal", "--json").stdout)], [winner])
+        self.assertEqual(file.read_text(), winner + "\n")
+        self.sequence(answer(call("read_file", {"path": "value"})),
+                      answer(call("edit_file", {"path": "value", "old_str": winner, "new_str": "next"})),
+                      answer(text="territory verified"))
+        beta.send("update")
+        beta.expect("territory verified")
+        self.assertIn("Territory:", outputs(self.api.requests[-1][2])[-1])
+        self.assertIn("CAS conflict", self.cli("rollback", winner, str(json.loads(self.cli("journal", "--json").stdout)[0]["turn_id"]), code=1).stderr)
+        self.cli("rollback", "beta", str(self.rows("beta")[0]["turn_id"]))
+        self.assertEqual(file.read_text(), winner + "\n")
+
+    def test_shell_leases_and_partial_rollback_guard(self):
+        barrier = threading.Barrier(2, timeout=4)
+
+        def respond(body):
+            if outputs(body):
+                return answer(text="ok")
+            who = body["input"][0]["content"]
+            barrier.wait()
+            return answer(call("shell", {"lease": "build-test", "command":
+                f"echo start-{who} >> trace; sleep .18; echo end-{who} >> trace; echo created > {who}"}))
+
+        self.api.respond = respond
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            list(pool.map(lambda who: self.cli("--name", who, who), ["one", "two"]))
+        trace = (self.root / "trace").read_text().splitlines()
+        first = trace[0].split("-")[1]
+        last = "two" if first == "one" else "one"
+        self.assertEqual(trace, [f"start-{first}", f"end-{first}", f"start-{last}", f"end-{last}"])
+        rows = json.loads(self.cli("journal", last, "--json").stdout)
+        self.assertEqual({r["path"] for r in rows if r["via"] == "shell"}, {"trace", last})
+        self.assertIn("CAS conflict", self.cli("rollback", first, code=1).stderr)
+        self.assertTrue((self.root / first).exists())
+        self.cli("rollback", last)
+        self.assertFalse((self.root / last).exists())
+        self.cli("rollback", first)
+        self.assertFalse((self.root / "trace").exists())
+
+    def test_approval_modal_subscribe_first_wins_no_lease_during_wait(self):
+        win = self.window("guard", "--mode", "auto")
+        stream = self.subscribe("guard")
+        cmd = {"command": "printf x >> count", "lease": "build-test"}
+        rejected = answer(text=json.dumps({"decision": "reject", "reason": "needs review"}))
+        self.sequence(answer(call("shell", cmd)), rejected, answer(text="approved"),
+                      answer(call("shell", cmd)), answer(text="automatic"))
+        win.send("run command")
+        win.expect("裁决 [1/2/3]")
+        for _ in range(30):
+            evt = json.loads(stream.readline())
+            if evt["type"] == "approval_requested":
+                break
+        self.assertEqual(evt["type"], "approval_requested")
+        approval = evt["payload"]["approval_id"]
+        snap = self.rpc("guard")
+        self.assertEqual(snap["status"], "awaiting_approval")
+        self.assertEqual(snap["pending_approvals"][0]["audit_reason"], "needs review")
+        self.assertFalse((self.root / "count").exists())
+        self.assertNotIn("tools", self.api.requests[1][2])
+        self.assertEqual(self.api.requests[1][2]["model"], "auditor")
+        with (Path(snap["socket"]).parent / "leases/build-test.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.rpc("guard", "resolve_approval", approval_id=approval, decision="allow_and_whitelist")
+        win.expect("\033[?1049l")
+        win.expect("approved")
+        win.expect("guard ›")
+        self.assertEqual(self.rpc("guard")["pending_approvals"], [])
+        stale = {"op": "resolve_approval", "approval_id": approval, "decision": "reject"}
+        self.assertIn("already resolved", self.cli("rpc", "guard", json.dumps(stale), code=1).stderr)
+        win.exit()
+        self.cli("resume", "guard", "run command again")
+        self.assertEqual((self.root / "count").read_text(), "xx")
+        self.assertEqual([e["payload"]["source"] for e in self.events() if e["type"] == "audit_decision"],
+                         ["model", "whitelist"])
+        self.assertEqual(len(self.api.requests), 5)
+
+    def test_rejected_operation_and_inbound_message_use_receivers_permissions(self):
+        audit = self.window("audit", "--mode", "auto")
+        sender = self.window("client")
+        deny = answer(text='{"decision":"reject","reason":"requires review"}')
+        self.sequence(deny, answer(call("edit_file", {"path": "wrong", "new_str": "x"})), deny,
+                      answer(text="operation blocked"))
+        sender.send("@audit run remote task")
+        audit.expect("裁决 [1/2/3]")
+        request = self.rpc("audit")["pending_approvals"][0]
+        self.assertEqual(request["tool_name"], "corps_msg_in")
+        audit.send("3 no remote changes")
+        sender.expect("指令未获准")
+        audit.send("try editing")
+        audit.expect("裁决 [1/2/3]")
+        audit.send("3 wait for review")
+        audit.expect("operation blocked")
+        self.assertFalse((self.root / "wrong").exists())
+        output = outputs(self.api.requests[-1][2])[0]
+        self.assertIn("requires review", output)
+        self.assertIn("wait for review", output)
+
+    def test_pause_resume_abort_and_discovery_after_abrupt_exit(self):
+        win = self.window("worker")
+        self.rpc("worker", "control", action="pause")
+        self.cli("send", "worker", "queued")
+        self.assertFalse(self.api.requests)
+        self.rpc("worker", "control", action="resume")
+        win.expect("成功")
+        win.expect("worker ›")
+        self.sequence(answer(call("shell", {"command":
+            "trap '' TERM; (trap '' TERM; sleep 3; touch orphan) & echo started > begun; wait"})))
+        win.send("start blocking tool")
+        self.wait(lambda: (self.root / "begun").exists())
+        self.rpc("worker", "control", action="abort_tool")
+        win.expect("interrupted")
+        win.expect("worker ›")
+        self.assertTrue(any(e["payload"].get("synthetic") for e in self.events("worker")))
+        win.p.kill()
+        win.p.wait()
+        row = self.rows("worker")[0]
+        self.assertFalse(row["online"])
+        self.assertFalse(Path(row["socket"]).exists())
+        self.assertEqual(row["status"], "offline")
+        self.sequence(answer(call("shell", {"command": "echo release"})), answer(text="lease available"))
+        self.cli("resume", "worker", "test lease")
+        self.assertIn("release", outputs(self.api.requests[-1][2])[-1])
+        time.sleep(1.7)
+        self.assertFalse((self.root / "orphan").exists())
+
+    def test_automatic_names_and_atomic_metadata(self):
+        def launch(n):
+            self.cli("task " + str(n))
+
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            list(pool.map(launch, range(12)))
+        rows = self.rows()
+        self.assertEqual(len({r["corps_id"] for r in rows}), 12)
+        for row in rows:
+            self.assertRegex(row["corps_id"], r"^[a-z]+-[a-z]+")
+            self.assertTrue(row["label"])
+            self.assertFalse(row["online"])
+        win = self.window("watch")
+        meta = Path(self.rows("watch")[0]["socket"]).with_name("watch.meta.json")
+        self.assertEqual(meta.stat().st_mode & 0o777, 0o600)
+        for _ in range(8):
+            win.send("/effort commander max")
+            win.send("/effort commander high")
+        for _ in range(120):
+            row = json.loads(meta.read_text())
+            self.assertIn(row["routing"]["commander"]["reasoning_level"], ["high", "max"])
+        win.exit()
+        self.assertFalse(list(meta.parent.glob("*.tmp")))
+
+    def test_long_socket_address_is_outside_the_project(self):
+        self.env["KILNCODE_HOME"] = str(self.home / ("state-" + "x" * 100))
+        name = "c" * 64
+        w = self.window(name)
+        meta = self.rpc(name)
+        self.assertTrue(Path(meta["socket"]).is_socket())
+        self.assertFalse((self.root / (name + ".sock")).exists())
+        self.assertEqual(meta["corps_id"], name)
+        w.exit()
+        self.assertFalse(Path(meta["socket"]).exists())
+
+    def test_replaced_task_never_answers_an_old_request(self):
+        sender = self.window("sender")
+        target = self.window("target")
+        self.sequence(*[(503, {})] * 5, answer(text="unrelated private result"))
+        sender.send("@target version question")
+        target.expect("HALTED")
+        self.assertEqual(target.p.wait(timeout=5), 3)
+        self.cli("resume", "target", "different task")
+        self.wait(lambda: any(e["type"] == "corps_msg_in" for e in self.events("sender")))
+        replies = [e["payload"] for e in self.events("sender") if e["type"] == "corps_msg_in"]
+        self.assertTrue(replies[0]["in_reply_to"])
+        self.assertIn("中断", replies[0]["content"])
+        self.assertNotIn("unrelated private result", json.dumps(replies))
+
+    def test_interrupted_approval_does_not_affect_next_turn(self):
+        w = self.window("denied", "--mode", "auto")
+        self.sequence(answer(call("shell", {"command": "touch unexpected"})),
+                      answer(text='{"decision":"reject","reason":"wait"}'), answer(text="fresh result"))
+        w.send("first")
+        w.expect("裁决 [1/2/3]")
+        self.rpc("denied", "control", action="abort_tool")
+        w.expect("denied ›")
+        self.assertEqual(self.rpc("denied")["pending_approvals"], [])
+        approvals = [e["payload"] for e in self.events("denied") if e["type"].startswith("approval_")]
+        self.assertEqual(len(approvals), 2)
+        self.assertEqual(approvals[0]["approval_id"], approvals[1]["approval_id"])
+        self.assertEqual(approvals[1]["decision"], "reject")
+        self.assertEqual(approvals[1]["note"], "cancelled")
+        w.send("second")
+        w.expect("fresh result")
+        self.assertFalse((self.root / "unexpected").exists())
+
+    def test_abort_idle_inbound_approval_is_durable_and_does_not_requeue(self):
+        receiver = self.window("receiver", "--mode", "auto")
+        sender = self.window("sender")
+        self.sequence(answer(text='{"decision":"reject","reason":"check source"}'),
+                      answer(text="regular task complete"))
+        sender.send("@receiver ask me first")
+        receiver.expect("裁决 [1/2/3]")
+        self.rpc("receiver", "control", action="abort_tool")
+        sender.expect("指令未获准")
+        receiver.expect("receiver ›")
+        self.assertFalse(self.rpc("receiver")["pending_approvals"])
+        receiver.exit()
+        self.cli("resume", "receiver", "regular local work")
+        rows = self.events("receiver")
+        self.assertEqual([e["payload"]["decision"] for e in rows if e["type"] == "corps_msg_in"], ["reject"])
+        self.assertEqual([e["payload"]["note"] for e in rows if e["type"] == "approval_resolved"], ["cancelled"])
+        self.assertEqual(len(self.api.requests), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

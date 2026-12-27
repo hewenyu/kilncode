@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <title>kilncode · 本机控制台</title>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <aside id="rail" aria-label="兵团导航">
+    <div class="brand">
+      <svg viewBox="0 0 36 36" width="33" height="33" aria-hidden="true">
+        <path fill="#ff884f" d="M3 9 14 3v13L26 3l8 6-9 9 9 10-9 6-11-13v13L3 28Z"/>
+        <path fill="#ffd0a1" d="M14 16 26 3l8 6-13 9Z"/>
+        <path fill="#d7572e" d="m14 21 7-3 13 10-9 6Z"/>
+      </svg>
+      <span>kilncode</span>
+      <button data-action="hide-rail" class="icon mobile" aria-label="关闭导航" data-icon="close"></button>
+    </div>
+    <button class="overview" data-action="overview"><i data-icon="grid"></i>全局概览<span id="online-count"></span></button>
+    <div class="rail-heading">兵团列表<button id="scope" data-action="scope" title="切换项目范围">所有项目</button></div>
+    <label class="search"><i data-icon="search"></i><input id="filter" type="search" placeholder="搜索兵团或项目" aria-label="搜索兵团或项目"><kbd>/</kbd></label>
+    <nav id="list" aria-label="在线与历史兵团"></nav>
+    <div class="rail-bottom"><i data-icon="terminal"></i> 本机控制台 <button class="icon" data-action="help" data-icon="help" aria-label="使用帮助"></button></div>
+  </aside>
+  <div id="shade" data-action="hide-rail"></div>
+  <main>
+    <header>
+      <button class="icon mobile" data-action="show-rail" data-icon="menu" aria-label="打开导航"></button>
+      <div id="crumbs"></div>
+      <span id="live" class="state muted" aria-live="polite">正在连接</span>
+      <button class="icon" data-action="refresh" title="刷新列表" aria-label="刷新列表" data-icon="refresh"></button>
+    </header>
+    <section id="view"><p class="empty">正在连接本机兵团…</p></section>
+  </main>
+  <dialog id="decision" aria-labelledby="approval-title"></dialog>
+  <dialog id="detail" aria-labelledby="detail-title"></dialog>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

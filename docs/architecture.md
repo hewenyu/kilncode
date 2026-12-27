@@ -1,61 +1,71 @@
-# KilnCode 开发指南
+# 实现边界与验证
 
-## 一次任务如何运行
+[需求规格](requirements.md)保留了产品定义和推荐的技术选型。以下说明当前可执行文件的行为。
 
-1. [main.cpp](../src/main.cpp) 解析参数和环境变量，确定项目目录。启动命令前从进程环境中移除 `KILNCODE_API_KEY`。
-2. [agent.cpp](../src/agent.cpp) 维护会话循环。每轮把用户目标交给模型，逐个处理本次答复里的工具请求，把结果送回模型，直到拿到最终答复、超过步数或中断。
-3. [protocol.cpp](../src/protocol.cpp) 从统一事件构建 Responses 或 Anthropic Messages 请求。[http.cpp](../src/http.cpp) 用 libcurl 发往配置的网关。只有收到完整答复才会开始执行工具。
-4. [tools.cpp](../src/tools.cpp) 中的注册表提供名称、参数、权限和回调。工具拒绝与执行失败都返回给模型。[files.cpp](../src/files.cpp) 负责文本读写，[shell.cpp](../src/shell.cpp) 负责命令、超时和输出限制。
+## 请求和事件
 
-## 新增一个工具
+`src/core` 解析工作区、模型配置和每个角色的选择。`src/protocol` 使用 libcurl multi 处理 HTTPS、JSON 和 SSE，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障最多发出五次请求，默认间隔为 1、2、4、8 秒。认证和参数错误直接返回。
 
-先从 `kilncode scripts 关键词 --json` 找两三个真实用例。以只读的行数统计为例。
+同一用户状态目录下，每个项目由真实根路径的 SHA-256 前 16 个十六进制字符标识。Git 子目录会回溯到最近的仓库根。其他目录以启动目录为根。不会创建额外的 Git 工作树。
 
-1. 在 `Files` 增加 `line_count`。复用 `checked` 和 `load`，定义空文件、末行无换行符和读取失败时的结果。
-2. 在 `Tools::Tools` 的工具表内添加一项。
-
-```cpp
-{schema("line_count", "Count lines in a text file.", {{"path", path}}, {"path"}),
- Read, [this](const Json& a) { return Result{files_.line_count(a)}; }},
+```text
+~/.kilncode/
+  config.json
+  plugins/
+  workspaces/<项目标识>/
+    sessions/<代号>.jsonl
+    sessions/<代号>.sub/wave-01-unit-1.jsonl
+    file_journal.jsonl
+    blackboard.jsonl
+    objects/<sha256>
+    run/<代号>.{meta.json,sock,lock,inbox.jsonl,whitelist.json}
+    run/leases/
 ```
 
-3. 只读工具使用 `Read`。写入工具要用 `Write`，并复用文件归属、版本检查及原子替换。能执行本机命令的能力必须受 `Shell` 权限限制。
-4. 在 [CLI 测试](../tests/cli.py) 中要求本地模型服务发出调用，断言下一次请求带有正确结果。补一个越界路径或非法参数用例。涉及权限或并发时也更新[团队测试](../tests/teams.py)。
+会话是单写者追加日志。除规格的 16 种核心事件外，`model_request` 保存重建请求所需的参数，`context_note` 保存战情板、收件箱和钩子输入，`upstream_retry`、`unit_error`、`turn_error` 记录异常。指令或工具表改变时追加 `session_meta`。`kilncode context <代号> --step N` 据此重建当时的模型输入，不含 HTTP 密钥。原始日志含用户代码与提供方返回的不透明块，本机持久保存，控制订阅不推送 `provider_opaque`。
 
-两种协议共用定义。终端统计从工具事件读取名称，新增普通工具无需改模型循环。
+跨协议重建时只回填同协议的不透明项。工具调用 ID 和结果 ID 成对映射。恢复时先将不完整末行单独存为 `.partial`，再补齐未完成调用的未知结果。模型需要重新核实工具的副作用。
 
-## 历史与请求
+自动压缩先参考提供方上报的用量，对未计量的新内容按文本估算。默认阈值为当前 Profile 的 80%。压缩提取最近目标、工具结果、变更和结论，追加本地摘要锚点，不发起额外模型请求。重建只使用最后一个锚点及其后的事件。摘要有长度限制，完整记录仍可查阅。自动压缩会原样保留当前任务和待发送的补充消息。任务本身超过配置窗口时会报错，避免默默截掉末尾要求。`/compact` 主动追加锚点。
 
-[session.cpp](../src/session.cpp) 把每个会话存为 `$KILNCODE_HOME/sessions/<ID>.jsonl`，目录权限为 0700，文件权限为 0600。主会话、成员和自动答复各有记录。`last` 指当前项目最近更新的主会话。成员和回复可按 ID 查看，不能直接当作主会话恢复。
+## 进程与文件
 
-| 事件 | 内容 |
+每个指挥官拥有独立的 UDS、收件箱和日志。自动标签在本地从首条任务提取。状态由同目录临时文件原子替换，发现时同时校验 PID 和实例锁。收件箱只在消费后推进游标。一般消息在工具调用批次结束时注入。共享战情板在下一次推理前读取增量。战情板和文件租约按项目隔离，跨项目定向寻址共用同一用户的状态目录。
+
+指挥官用 `spawn_unit` 接收单个任务或 `units` 数组。一批先校验槽位、候选模型、档位、模板和写入集合，再启动独立子进程。执行者仅得到任务、限定上下文、新的工具表和项目规则。子进程通过 socketpair 汇报状态与裁决请求。执行者之间不共享历史。已完成的派工随当前任务一起恢复，汇总时出现断流无需重跑整波。返工使用下一波全新编号。指挥官的 `/swarm` 要求至少完成一波成功派工。
+
+| 参数 | 边界 |
 | --- | --- |
-| `session`、`setup` | 初始规则和工具定义，以及后续变化 |
-| `user`、`assistant` | 任务、对外答复、调用参数和服务返回的用量 |
-| `request` | 模型、协议、可用工具和本次选中的上下文范围 |
-| `tool` | 调用 ID、状态、结果、耗时和实际写入标记 |
-| `error` | 中断、步数上限或接口错误 |
+| `files: []` | 只读，可在波次内通信 |
+| `files: ["src/a.cpp"]` | 只允许内置编辑工具写入列出的精确路径，不提供 Shell |
+| 省略 `files` | 可使用常规编辑和 Shell，适合独立构建、调查等工作 |
+| `max_turns`、`timeout_sec` | 可在默认上限内缩短本次派工时长 |
+| `profile`、`reasoning_level`、`preset` | 本次明确指定优先，仍受执行者候选池限制 |
 
-[history.cpp](../src/history.cpp) 按步骤还原模型输入，不含认证头和模型内部推理。按约 256 KiB 的历史预算优先移除旧的完整轮次，单轮过长时省略较早的工具输出。本地日志仍保留当时的工具结果。工具输出单次上限约 24 KiB，内置文件工具处理 1 MiB 以内的文本。恢复时，结果缺失的调用标记为未知，不重新执行。
+执行顺序为前置钩子、权限判定与审批、资源租约、实际工具、文件变更记录、后置钩子。等待审批前不会占有工具所需的重操作租约。Shell 和插件用独立进程组。取消先发 SIGTERM，1.5 秒后仍存活则发 SIGKILL。执行者失败的详细原因通过结构化结果回到指挥官。
 
-## 两层协作
+内置编辑用路径锁、纳秒级修改时间和 SHA-256 检查版本，采用同目录原子替换。已有文件需先读，单文件限 1 MiB 文本。防区是提示。Shell 和声明修改文件的插件在互斥区内比较执行前后的快照，在此期间阻止其他受管写入。默认跳过 Git 元数据、密钥文件、状态目录、符号链接和常见构建及依赖目录。扫描跳过超过 64 MiB 或不可读的文件，单次最多保存 64 MiB 文本。二进制、超限或含已知密钥的内容不支持快照回滚。
 
-[terminal.cpp](../src/terminal.cpp) 处理交互输入。[peers.cpp](../src/peers.cpp) 在 `agents/` 下用文件锁登记在线窗口，原子更新状态，通过带锁的 JSONL 信箱投递消息。普通留言不触发推理。每个问题最多引发一次自动回复会话，最多请求模型 5 次，工具仅限读文件、搜索和列目录。
+`journal` 可以按兵团含其执行者，或按单个执行者过滤。`rollback` 先校验目标轮次的所有当前版本和快照，再逐文件恢复。回滚本身也入账。多文件恢复没有文件系统级事务保证，外部写入、任意 Shell 或第三方插件不受操作系统沙箱限制。冲突后应重新读取文件，与修改者沟通，再合并和验证。
 
-[swarm.cpp](../src/swarm.cpp) 接收 Leader 的 `delegate` 请求。每批成员在 `swarms/<批次 ID>/` 下拥有独立的通信地址。各成员在同一个工作目录中用独立进程运行。没有分配文件的成员只读。成员写入需同时满足分配路径、授权和文件版本条件。Leader 等所有成员退出，接收每人的会话 ID、实际变动文件、未解决的错误和消息，再进行验收。
+## 构建与测试
 
-指定名字查询终端时，`/status ci` 和 `list_agents({"name":"ci"})` 会读取对应批次成员的最新状态。查询不需要调用对方的模型。外层终端只能通过该终端名投递消息。若成员因中断退出，Leader 会在回收进程后修正它的状态。
-
-目录锁在一个可写轮次内持有。当前目录使用排他锁，祖先目录使用共享锁，互不包含的项目可以并行运行。成员继承 Leader 的锁，并按文件分工。锁只协调本机遵守相同约定的程序。
-
-## 验证
-
-按 [README](../README.md) 构建后，在项目根目录运行以下命令。
+依赖以 CMake 为准。使用 POSIX 轮询与小型参数解析器，FTXUI 负责终端布局，cpp-httplib 提供本机控制台。静态网页资源与默认配置编译进可执行文件。与运行时无关的测试使用 Python 标准库启动真实程序、伪终端、回环模型服务和 UDS。浏览器测试单独用 Playwright。
 
 ```sh
-ctest --test-dir build --output-on-failure
-python3 tests/cli.py build/kilncode CLI.test_responses_tools_resume_and_context
-python3 tests/teams.py build/kilncode Teams.test_two_swarms_can_reuse_worker_names_without_crosstalk
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure --no-tests=error
+python3 tests/dashboard.py build/kilncode
 ```
 
-测试使用临时目录、真实 CLI、伪终端和回环 HTTP 服务，不使用真实模型密钥。完整的项目验收还需要 Node.js 24 和同级目录下的 dsh-osc。版本与命令见[验证流程](../.github/workflows/verify.yml)。
+最后一项需要 Node.js、Playwright 和 Chromium。可用 `CHROMIUM_BIN` 指向系统 Chromium。测试不使用个人密钥。离线构建可通过 `FETCHCONTENT_SOURCE_DIR_FTXUI` 和 `FETCHCONTENT_SOURCE_DIR_HTTPLIB` 提供与 [CMakeLists.txt](../CMakeLists.txt) 一致的源码目录。
+
+| 套件 | 主要验证内容 |
+| --- | --- |
+| `kernel` | 上游档位、协议互转、分段 SSE、五次停机、日志修复、压缩、文件边界 |
+| `collaboration` | 多终端、跨项目回信、审批先决、锁与竞争写入、暂停和进程回收 |
+| `swarm` | 异构并行、越权、超时、单个执行者失败、返工编号与冷归档 |
+| `extensions` | 加载与覆盖、常驻进程、钩子、模板与脚本生成 |
+| `web` | 同源验证、订阅、裁决、后台续接和关闭 |
+| `dashboard` | 实际页面操作、草稿、审批、模型及档位联动和窄屏布局 |

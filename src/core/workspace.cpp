@@ -1,0 +1,262 @@
+#include "core/types.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <fstream>
+#include <openssl/evp.h>
+#include <poll.h>
+#include <random>
+#include <sys/file.h>
+#include <sys/stat.h>
+
+namespace kilncode {
+int64_t now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+std::string env(const std::string& key, std::string fallback) {
+    auto p = std::getenv(key.c_str());
+    return p && *p ? p : fallback;
+}
+
+std::string sha256(std::string_view text) {
+    unsigned char bytes[EVP_MAX_MD_SIZE];
+    unsigned n = 0;
+    if (EVP_Digest(text.data(), text.size(), bytes, &n, EVP_sha256(), nullptr) != 1)
+        throw Error("SHA-256 failed");
+    constexpr char digits[] = "0123456789abcdef";
+    std::string hash;
+    for (unsigned i = 0; i < n; ++i) {
+        hash += digits[bytes[i] >> 4];
+        hash += digits[bytes[i] & 15];
+    }
+    return hash;
+}
+
+Paths::Paths(const fs::path& dir) {
+    root = fs::canonical(dir);
+    if (!fs::is_directory(root)) throw Error("expected a project directory");
+    for (auto p = root;; p = p.parent_path()) {
+        if (fs::exists(p / ".git")) {
+            root = p;
+            break;
+        }
+        if (p == p.root_path()) break;
+    }
+    auto base = env("KILNCODE_HOME");
+    if (base.empty()) {
+        if (env("HOME").empty()) throw Error("set HOME or KILNCODE_HOME");
+        base = env("HOME") + "/.kilncode";
+    }
+    home = fs::weakly_canonical(fs::absolute(base));
+    if (home == root || root.string().starts_with(home.string() + "/"))
+        throw Error("choose a workspace outside KILNCODE_HOME");
+    space = home / "workspaces" / sha256(root.string()).substr(0, 16);
+    run = space / "run";
+    sessions = space / "sessions";
+}
+void Paths::init() const {
+    // A pre-existing home may contain public configuration. Keep all runtime data private.
+    if (!fs::exists(home)) private_dir(home);
+    for (const auto& p :
+         {home / "workspaces", space, run, sessions, run / "leases", space / "objects"})
+        private_dir(p);
+}
+
+bool identifier(std::string_view id) {
+    return !id.empty() && id.size() <= 64 &&
+           id.find_first_not_of(
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == id.npos;
+}
+void check_id(std::string_view id) {
+    if (!identifier(id)) throw Error("invalid corps ID");
+}
+
+std::string state_name(CorpsState state) {
+    static const char* names[] = {
+        "idle", "thinking", "tool_running", "auditing", "awaiting_approval", "paused", "halted"};
+    return names[static_cast<unsigned>(state)];
+}
+
+std::string one_line(std::string_view value, size_t limit) {
+    auto s = printable(clip(trim(value), limit));
+    std::replace(s.begin(), s.end(), '\n', ' ');
+    std::replace(s.begin(), s.end(), '\t', ' ');
+    return s;
+}
+
+std::string short_label(std::string_view text) {
+    // Derive the label locally. Keep Chinese phrases intact instead of splitting by byte count.
+    if (text.starts_with("From @")) {
+        auto pos = text.find("): ");
+        if (pos != text.npos) text.remove_prefix(pos + 3);
+    }
+    for (std::string_view prefix : {"请帮我", "请为我", "帮我", "请"}) {
+        if (text.starts_with(prefix)) {
+            text.remove_prefix(prefix.size());
+            break;
+        }
+    }
+    std::string label, word;
+    int count = 0, cjk = 0;
+    auto flush = [&] {
+        if (!word.empty() && count < 4) {
+            if (count) label += '-';
+            label += word;
+            ++count;
+        }
+        word.clear();
+    };
+    for (size_t i = 0; i < text.size() && count < 4;) {
+        unsigned char c = text[i];
+        if (c >= 128) {
+            auto end = i + 1;
+            while (end < text.size() && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
+                ++end;
+            auto rune = text.substr(i, end - i);
+            if (std::string_view("，。；：、？！（）「」【】《》…").find(rune) != text.npos) {
+                if (!word.empty() || !label.empty()) break;
+            } else {
+                if (++cjk > 12) break;
+                word += rune;
+            }
+            i = end;
+        } else {
+            if (std::isalnum(c)) {
+                if (word.size() < 32) word += static_cast<char>(std::tolower(c));
+            } else if (c == '\n' && (!word.empty() || !label.empty()))
+                break;
+            else
+                flush();
+            ++i;
+        }
+    }
+    flush();
+    if (label.empty()) return "new-task";
+    if (count == 1 && !cjk) label += "-task";
+    return label;
+}
+
+void nap(int ms, const Pump& pump) {
+    auto until = Clock::now() + std::chrono::milliseconds(ms);
+    while (Clock::now() < until) {
+        if (pump) pump();
+        if (interrupted) throw Cancelled("interrupted");
+        auto left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()).count();
+        if (left >= 0) poll(nullptr, 0, static_cast<int>(std::min<int64_t>(40, left + 1)));
+    }
+}
+
+Fd lock_file(const fs::path& path, int mode, const Pump& pump) {
+    Fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (!fd) system_error("open lock " + path.string());
+    for (;;) {
+        if (flock(fd.get(), mode | LOCK_NB) == 0) return fd;
+        if (errno == EINTR) continue;
+        if (errno != EWOULDBLOCK && errno != EAGAIN) system_error("lock " + path.string());
+        if (mode & LOCK_NB) return Fd();
+        if (pump) pump();
+        if (interrupted) throw Cancelled("cancelled while waiting for lease");
+        poll(nullptr, 0, 25);
+    }
+}
+
+std::string slurp(const fs::path& file, size_t cap) {
+    Fd fd(open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (!fd) system_error("read " + file.string());
+    struct stat st{};
+    if (fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode))
+        throw Error("not a regular file: " + file.string());
+    std::string out;
+    char buf[16384];
+    for (;;) {
+        auto n = read(fd.get(), buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) system_error("read");
+        if (!n) break;
+        out.append(buf, static_cast<size_t>(n));
+        if (out.size() > cap) throw Error("file too large: " + file.string());
+    }
+    return out;
+}
+
+Json load_json(const fs::path& file, Json fallback) {
+    if (!fs::exists(file)) return fallback;
+    auto data = Json::parse(slurp(file, 8 * 1024 * 1024), nullptr, false);
+    if (!data.is_object()) throw Error("invalid JSON object in " + file.string());
+    return data;
+}
+
+void atomic_json(const fs::path& path, const Json& value) {
+    const auto tmp = path.string() + "." + std::to_string(getpid()) + ".tmp";
+    Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (!fd) system_error("write " + tmp);
+    try {
+        write_all(fd.get(), dump(value) + "\n");
+        fs::rename(tmp, path);
+    } catch (...) {
+        unlink(tmp.c_str());
+        throw;
+    }
+}
+
+void append_line(const fs::path& path, const Json& row) {
+    Fd fd(open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (!fd) system_error("append " + path.string());
+    if (flock(fd.get(), LOCK_EX) < 0) system_error("lock journal");
+    write_all(fd.get(), dump(row) + "\n");
+}
+
+Json lines(const fs::path& path, uint64_t& from, size_t limit) {
+    Json rows = Json::array();
+    if (!fs::exists(path)) return rows;
+    if (fs::is_symlink(path)) throw Error("invalid journal path");
+    std::ifstream src(path);
+    if (!src) throw Error("cannot open " + path.string());
+    src.seekg(static_cast<std::streamoff>(from));
+    std::string line;
+    while (rows.size() < limit && std::getline(src, line)) {
+        if (src.eof()) break;
+        auto item = Json::parse(line, nullptr, false);
+        if (!item.is_object())
+            throw Error("invalid record at byte " + std::to_string(from) + " in " + path.string());
+        from += line.size() + 1;
+        rows.push_back(std::move(item));
+    }
+    return rows;
+}
+Json lines(const fs::path& path) {
+    uint64_t from = 0;
+    return lines(path, from);
+}
+
+std::string next_id(const Paths& paths) {
+    static const std::vector<std::string> colors = {
+        "iron", "red",   "amber", "mist",  "blue",  "silver", "black", "snow",
+        "jade", "gold",  "lunar", "quiet", "swift", "dawn",   "onyx",  "sun",
+        "pine", "stone", "ember", "deep",  "teal",  "polar",  "solar", "north"};
+    static const std::vector<std::string> animals = {
+        "fox",   "hawk",  "ant",  "owl",   "wolf",   "stag", "otter", "bear",
+        "tiger", "tern",  "lynx", "raven", "falcon", "orca", "eagle", "panda",
+        "frog",  "crane", "jay",  "swan",  "lion",   "kite", "bee",   "seal"};
+    std::set<std::string> used;
+    for (auto& ws : fs::directory_iterator(paths.home / "workspaces")) {
+        auto dir = ws.path() / "run";
+        if (!fs::is_directory(dir)) continue;
+        for (auto& f : fs::directory_iterator(dir))
+            if (f.path().string().ends_with(".meta.json")) used.insert(f.path().stem().stem());
+    }
+    auto start = std::random_device{}() % (colors.size() * animals.size());
+    for (size_t i = 0;; ++i) {
+        size_t k = start + i;
+        auto id = colors[(k / animals.size()) % colors.size()] + "-" + animals[k % animals.size()];
+        if (i >= colors.size() * animals.size())
+            id += "-" + std::to_string(i / (colors.size() * animals.size()) + 1);
+        if (!used.contains(id)) return id;
+    }
+}
+}

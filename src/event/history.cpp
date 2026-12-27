@@ -1,0 +1,254 @@
+#include "event/log.hpp"
+#include "harness/harness.hpp"
+#include "plugin/registry.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <iostream>
+#include <sstream>
+
+namespace kilncode {
+Json session_files(const Paths& paths) {
+    Json result = Json::array();
+    if (!fs::exists(paths.sessions)) return result;
+    for (const auto& f : fs::recursive_directory_iterator(paths.sessions)) {
+        if (!f.is_regular_file() || f.is_symlink() || f.path().extension() != ".jsonl") continue;
+        uint64_t offset = 0;
+        auto headers = lines(f.path(), offset, 1);
+        if (headers.empty()) continue;
+        auto& row = headers[0];
+        if (!row.contains("actor")) continue;
+        result.push_back({{"actor", row.at("actor")},
+                          {"corps_id", row.at("corps_id")},
+                          {"start", row.at("ts_ms")},
+                          {"file", f.path().string()},
+                          {"mtime", f.last_write_time().time_since_epoch().count()}});
+    }
+    std::sort(result.begin(), result.end(),
+              [](auto& a, auto& b) { return a.at("mtime") > b.at("mtime"); });
+    return result;
+}
+namespace {
+void print(const Json& data, bool json) {
+    if (json || !data.is_array())
+        std::cout << dump(data, 2) << "\n";
+    else
+        for (auto& item : data)
+            std::cout << dump(item) << "\n";
+}
+Json resolve(const Paths& p, const std::string& actor) {
+    for (const auto& file : session_files(p)) {
+        if (file.at("actor") == actor ||
+            (actor == "last" && file.at("actor") == file.at("corps_id")))
+            return lines(file.at("file").get<std::string>());
+    }
+    throw Error("session not found in this workspace: " + actor);
+}
+void write_new(const fs::path& file, const std::string& data, mode_t mode) {
+    Fd fd(open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode));
+    if (!fd) system_error("create " + file.string());
+    write_all(fd.get(), data);
+}
+void forge(const Settings& cfg, const std::string& name, const Json& candidate) {
+    if (!identifier(name) || reserved_tool(name)) throw Error("invalid or reserved plugin name");
+    auto root = cfg.paths.home / "plugins";
+    if (!fs::exists(root)) private_dir(root);
+    auto dest = root / name;
+    if (fs::exists(dest)) throw Error("plugin already exists: " + name);
+    auto dir = root / (".forge-" + new_id());
+    private_dir(dir);
+    auto code = candidate.at("command").get<std::string>();
+    if (code.find("[REDACTED]") != code.npos) throw Error("cannot forge a redacted command");
+    std::string script = "#!/usr/bin/env python3\nimport json, subprocess, sys\n"
+                         "json.load(sys.stdin)\ncommand = " +
+                         dump(code) +
+                         "\n"
+                         "p = subprocess.run(['/bin/sh', '-c', command], stdin=subprocess.DEVNULL, "
+                         "stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n"
+                         "print(json.dumps({'exit':p.returncode,'output':p.stdout[:24576].decode("
+                         "errors='replace')}))\n"
+                         "sys.exit(0 if p.returncode == 0 else 1)\n";
+    Json plugin = {
+        {"name", name},
+        {"kind", "tool"},
+        {"exec", "./run.py"},
+        {"mode", "oneshot"},
+        {"description", "Replay reviewed workflow: " + one_line(code, 100)},
+        {"input_schema",
+         {{"type", "object"}, {"properties", Json::object()}, {"additionalProperties", false}}},
+        {"harness", {{"lease", lease_for(code)}, {"mutates_files", true}, {"timeout_sec", 120}}}};
+    write_new(dir / "run.py", script, 0700);
+    write_new(dir / "plugin.json", dump(plugin, 2) + "\n", 0600);
+    fs::rename(dir, dest);
+    std::cout << "已生成 " << dest << "，尚未执行。检查脚本后使用 /reload 加载。\n";
+}
+std::string field(const Json& row, const char* key) {
+    return row.contains(key) && row.at(key).is_string() ? row.at(key).get<std::string>() : "";
+}
+void count(Json& obj, const std::string& key, int64_t by = 1) {
+    obj[key] = obj.value(key, 0LL) + by;
+}
+}
+int history(const Settings& cfg, const Options& opt) {
+    const auto& cmd = opt.command;
+    const auto& args = opt.args;
+    auto id = args.empty() ? std::string{} : args.front();
+    if (cmd == "journal") {
+        auto rows = journal_view(cfg.paths, id, SIZE_MAX);
+        if (opt.json)
+            print(rows, true);
+        else
+            for (auto& row : rows)
+                std::cout << field(row, "actor") << "  #" << row.at("turn_id") << "  "
+                          << printable(field(row, "path")) << "\n"
+                          << printable(field(row, "patch")) << "\n";
+        return 0;
+    }
+    if (cmd == "rollback") {
+        if (id.empty() || args.size() > 2) throw Error("use kilncode rollback <actor> [turn_id]");
+        uint64_t turn = 0;
+        if (args.size() == 2) {
+            if (args[1].empty() || args[1].find_first_not_of("0123456789") != std::string::npos)
+                throw Error("invalid turn ID");
+            turn = std::stoull(args[1]);
+            if (!turn) throw Error("invalid turn ID");
+        }
+        cfg.paths.init();
+        Harness h(cfg, "operator");
+        h.turn_id = static_cast<uint64_t>(now_ms());
+        std::cout << h.rollback(id, turn).content << "\n";
+        return 0;
+    }
+    if (cmd == "show" || cmd == "context") {
+        auto events = resolve(cfg.paths, id.empty() ? "last" : id);
+        int step = 0;
+        size_t index = 0;
+        for (size_t i = 0; i < events.size(); ++i) {
+            const auto& e = events[i];
+            auto name = field(e, "type");
+            if (name == "model_request" && (!opt.step || step + 1 == opt.step)) index = i;
+            if (name == "model_request") ++step;
+            if (cmd == "context") continue;
+            if (opt.json) {
+                std::cout << dump(e) << "\n";
+                continue;
+            }
+            const auto& p = e.at("payload");
+            if (name == "session_meta" && p.value("kind", "") == "setup") continue;
+            std::cout << e.at("seq") << "  " << name << "  ";
+            if (name == "model_request")
+                std::cout << "#" << step << "  " << field(e, "profile") << " ("
+                          << field(e, "reasoning_level") << ")";
+            else if (p.contains("text"))
+                std::cout << printable(field(p, "text"));
+            else
+                std::cout << printable(dump(p));
+            std::cout << "\n";
+        }
+        if (cmd == "context") {
+            if (!index) throw Error("model request step not found");
+            std::cout << dump(compile_request(events, index), 2) << "\n";
+        }
+        return 0;
+    }
+    auto files = session_files(cfg.paths);
+    if (cmd == "sessions") {
+        if (opt.json)
+            print(files, true);
+        else
+            for (auto& file : files)
+                std::cout << field(file, "actor") << "  " << field(file, "file") << "\n";
+        return 0;
+    }
+    Json usage = Json::object(), tools = Json::object(), groups = Json::object();
+    for (auto& file : files) {
+        auto events = lines(field(file, "file"));
+        auto actor = field(file, "actor");
+        std::string prompt;
+        std::map<std::string, Json> calls;
+        int step = 0;
+        for (auto& e : events) {
+            auto type = field(e, "type");
+            auto& p = e.at("payload");
+            if (type == "user_input") prompt = field(p, "text");
+            if (type == "model_request") ++step;
+            if (type == "assistant_output") {
+                auto key = field(e, "profile") + " / " +
+                           (e.at("reasoning_level").is_null() ? "-" : field(e, "reasoning_level"));
+                if (!usage.contains(key)) usage[key] = Json::object();
+                auto& row = usage[key];
+                count(row, "responses");
+                for (auto k : {"input", "output", "reasoning", "cached"})
+                    count(row, k, e.at("token_usage").value(k, 0LL));
+            }
+            if (type == "tool_call") calls[field(p, "call_id")] = p;
+            if (type != "tool_result") continue;
+            auto name = field(p, "name"), status = field(p, "status"), call = field(p, "call_id");
+            if (!tools.contains(name)) tools[name] = Json::object();
+            count(tools[name], "total");
+            count(tools[name], status);
+            auto key = field(e, "profile") + " / " +
+                       (e.at("reasoning_level").is_null() ? "-" : field(e, "reasoning_level"));
+            if (!usage.contains(key)) usage[key] = Json::object();
+            count(usage[key], "tool_" + status);
+            if (!calls.contains(call)) continue;
+            auto& a = calls[call].at("arguments");
+            std::string code, path;
+            if (name == "shell") code = field(a, "command");
+            if (name == "edit_file") {
+                path = field(a, "path");
+                static const std::set<std::string> exts = {".sh", ".py", ".bash", ".js",  ".ts",
+                                                           ".rb", ".pl", ".lua",  ".mjs", ".ps1"};
+                if (exts.contains(fs::path(path).extension().string())) code = field(a, "new_str");
+            }
+            calls.erase(call);
+            if (code.empty()) continue;
+            auto key_id = sha256(code).substr(0, 16);
+            if (name == "shell") {
+                if (!groups.contains(key_id))
+                    groups[key_id] = {
+                        {"hash", key_id}, {"command", code}, {"example", actor}, {"step", step}};
+                count(groups[key_id], "count");
+                count(groups[key_id], status);
+            }
+            if (cmd != "scripts" ||
+                (!id.empty() && code.find(id) == code.npos && path.find(id) == path.npos &&
+                 actor.find(id) == actor.npos && prompt.find(id) == prompt.npos))
+                continue;
+            Json row = {{"actor", actor}, {"step", step}, {"tool", name}, {"status", status},
+                        {"task", prompt}, {"path", path}, {"code", code}, {"hash", key_id}};
+            if (opt.json)
+                std::cout << dump(row) << "\n";
+            else
+                std::cout << actor << " #" << step << "  " << name << "  " << status << "  "
+                          << key_id << "\n"
+                          << one_line(prompt) << "\n"
+                          << printable(code) << "\n\n";
+        }
+    }
+    if (cmd == "scripts") return 0;
+    if (cmd == "forge") {
+        if (args.size() != 2 || !groups.contains(id))
+            throw Error("use kilncode forge <command hash> <plugin name>");
+        if (groups.at(id).value("ok", 0) < 1) throw Error("no successful execution to forge");
+        forge(cfg, args[1], groups.at(id));
+        return 0;
+    }
+    Json candidates = Json::array();
+    for (auto& row : groups)
+        if (row.value("count", 0) > 1) candidates.push_back(row);
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto& a, const auto& b) { return a.at("count") > b.at("count"); });
+    if (cmd == "candidates")
+        print(candidates, opt.json);
+    else if (cmd == "stats")
+        print({{"sessions", files.size()},
+               {"profiles", usage},
+               {"tools", tools},
+               {"repeated_shell", candidates}},
+              true);
+    else
+        throw Error("unknown history command");
+    return 0;
+}
+}

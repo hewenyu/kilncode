@@ -1,0 +1,93 @@
+# 模型、思考档位与权限
+
+## 选择模型
+
+直接运行 `kilncode models`，可以同时看到两个角色当前的模型、思考档位和各自的候选池。内置模型都读取 `KILNCODE_API_KEY`。
+
+| 配置名 | 协议 | 用途 | 内置档位 |
+| --- | --- | --- | --- |
+| `flash` | OpenAI Responses | 指挥官、执行者的默认项 | `off low high max`，默认 `high` |
+| `flash-messages` | Anthropic Messages | 在任一候选池中手动选择 | `off low high max`，默认 `high` |
+| `audit` | OpenAI Responses | 独立无工具审核请求 | 不附加思考参数 |
+
+三者默认指向 `https://2api.i6dc.com` 的 `deepseek-v4.1-flash`。审核配置独立，默认使用同一个上游模型。需要不同的审核模型时，增加一个 Profile 并修改 `roles.auditor.profile`。
+
+配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`、项目 `.kilncode/config.json` 的顺序合并。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
+
+可以用 `KILNCODE_HOME` 指定独立的状态目录。`KILNCODE_BASE_URL`、`KILNCODE_MODEL` 和 `KILNCODE_PROTOCOL` 只调整内置默认值。自定义模型建议用独立 Profile，避免同时改动审核模型。支持 HTTPS，上游根地址可带 `/v1`。仅本机服务可以使用 HTTP。无鉴权的本机模型可省略 `api_key_env`。
+
+## 只给出上游实际接受的选项
+
+网关的模型目录可能只返回模型名。kilncode 按用户确认的 Profile 发送请求，既不枚举全局档位，也不靠逐档试错来猜上游能力。内置表依据 [DeepSeek 思考模式文档](https://api-docs.deepseek.com/guides/thinking_mode)编写。网关接受参数只说明请求成功，服务端实际分配多少推理预算仍由上游决定。
+
+下面的配置将 Responses 限制为 `high/max`，Messages 锁定 `high`，另有一个完全不附加思考参数的配置。示例使用相同的上游模型，便于只修改允许的选项。把它放入项目配置即可试用。
+
+```json
+{
+  "profiles": {
+    "flash": {
+      "reasoning": {
+        "default": "high",
+        "levels": [
+          {"id": "high", "label": "高", "wire": {"reasoning": {"effort": "high"}}},
+          {"id": "max", "label": "最高", "wire": {"reasoning": {"effort": "max"}}}
+        ]
+      }
+    },
+    "flash-messages": {
+      "reasoning": {
+        "default": "high",
+        "levels": [
+          {"id": "high", "label": "高", "wire": {"thinking": {"type": "enabled"}, "output_config": {"effort": "high"}}}
+        ]
+      }
+    },
+    "plain": {
+      "protocol": "openai_responses",
+      "model": "deepseek-v4.1-flash",
+      "base_url": "https://2api.i6dc.com/v1",
+      "api_key_env": "KILNCODE_API_KEY",
+      "context_limit": 131072,
+      "compact_ratio": 0.8
+    }
+  },
+  "roles": {
+    "commander": {"default": "flash", "default_reasoning": "max", "candidates": ["flash", "flash-messages", "plain"]},
+    "executor": {"default": "plain", "default_reasoning": null, "candidates": ["plain", "flash-messages"]},
+    "auditor": {"profile": "audit"}
+  }
+}
+```
+
+- `id` 是 CLI、TUI 和控制面使用的值，可以是上游自定义档位。`label` 只用于显示。`wire` 是合并到请求体里的 JSON 片段。比如上游只接收 `xhigh` 时，本地的 `max` 可以映射为 `{"reasoning":{"effort":"xhigh"}}`。
+- 无能力表表示沿用上游行为，不等于关闭推理。只有供应商明确支持关闭时，才声明 `off` 和相应的 `wire`。单档可省略 `default`，多档必须指定合法默认值。
+- 请求先合并 `extra`，再合并选定档位的 `wire`。不要用这两个字段替换会话、模型和工具定义。对于需要预算的 Messages 服务，可用 `{"thinking":{"type":"enabled","budget_tokens":8192}}`。此时强制 `max_tokens` 至少为预算加 `4096`，并去掉 `temperature` 和 `top_p`。额外输出空间可用 `extra.min_output_tokens` 调整。
+- 角色候选池是硬边界。优先级从高到低依次为单次派工、派工模板、运行中手动选择、启动参数、配置默认项。指挥官调整下一次推理，执行者调整下一波派工。已发出的请求继续按原配置解码。
+- `/effort commander` 列出档位，`/effort commander low` 只改档位。`/use commander flash max` 同时改两项。切模型不填档位时保留相同 ID，否则使用目标模型默认值。配置不合法会在本机报错。
+
+## 兵团权限
+
+`--mode full` 自动运行工具。`--mode auto` 先查白名单，未命中时用 `roles.auditor` 单独审核。审核通过就继续，拒绝、无效返回或审核不可用会请求用户裁决。审核会向配置的端点提交操作参数和任务描述。启用前先确认上游可以处理这些数据。
+
+```json
+{
+  "corps_defaults": {
+    "permission_mode": "auto",
+    "whitelist": {
+      "allowed_tools": ["read_file", "corps_list", "corps_inspect"],
+      "allowed_paths": ["src", "docs/*"],
+      "shell_prefixes": ["git status"]
+    }
+  },
+  "swarm": {
+    "max_depth": 2,
+    "max_concurrent_units": 4,
+    "default_max_turns": 25,
+    "default_timeout_sec": 300
+  }
+}
+```
+
+路径规则只约束带 `path` 参数的工具。Shell 前缀匹配适合可信的简单命令，不分析命令语义。默认前缀表为空。TUI 用 `1` 放行本次、`2` 放行并保存规则、`3 原因` 拒绝。保存范围为本兵团和该操作的精确参数，插件还绑定可执行文件及清单指纹。规则在 `run/<代号>.whitelist.json`，停用兵团后可删除该文件撤销持久放行。
+
+`auto` 不是操作系统沙箱。项目配置、钩子、可执行插件和 Shell 均能用当前用户权限工作。只在可信目录启动，避免将密钥或私密数据放在命令、插件输出和战情板中。

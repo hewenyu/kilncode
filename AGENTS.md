@@ -1,24 +1,24 @@
-# KilnCode
+# kilncode
 
-KilnCode 是一个可在终端中使用的 C++ 编程助手。先用现有工具解决任务。新增工具前，先从会话里找重复出现的操作，列出输入、输出、权限和失败条件。
+这是 C++20 编写的终端编程助手。优先让现有工具解决任务，根据真实会话中重复出现的操作提炼个人插件。保持内核小，新增工具前列出输入、输出、权限和失败条件。
 
 ## 开发约定
 
-- 每个 Agent 用一个会话循环。工具的参数、权限和实现一起注册，协议适配层只转换消息。
-- 默认写入和命令执行都要展示具体内容并得到授权。保持[蜂群的文件归属与通信边界](.agents/notes/implemented/architecture/2026-12-27-local-teams.md)，在工具执行处检查权限。
-- 用环境变量传入密钥。测试只用假凭据，提交前检查差异中是否有真实会话、请求头或个人配置。
-- 修改前搜索[决策记录](.agents/notes/README.md)。当前行为写在 README 或 docs，取舍写在对应笔记。
-- 从编译出的 CLI 验证行为，只替代外部模型接口。新增保护措施要有确实触发它的反例。
-- 先用通俗语言说明结果，再给出复现命令和限制。发现实现和约定有出入时，指出差异并用测试确认。
+- 开始时阅读[v1 验收条件](.github/acceptance-v1.json)、[实现说明](docs/architecture.md)与涉及的[决策记录](.agents/notes/README.md)。
+- 保持[兵团与蜂群的层级边界](.agents/notes/implemented/architecture/2026-12-27-corps-and-waves.md)。同一工作区直接协作，禁止建立额外工作树。执行者不能继续派工，跨项目指令由接收方按自己的策略处理。
+- 权限只有 `full` 和 `auto`。审批必须在工具申请资源租约前完成。内置文件写入和回滚都要检查版本，执行前不能只信模型自述。
+- 工具参数、权限和实现一起验证。协议适配层不能决定角色权限。模型的推理档位和上游参数从 Profile 读取。保留[可重建的规范事件](.agents/notes/implemented/architecture/2026-12-27-local-event-log.md)。
+- 密钥用环境变量传入。自动化测试只使用模拟凭据。提交差异必须排除真实会话、请求头和本机配置。
+- 用实际编译出的 CLI 验收，只模拟上游模型。保护措施要有反例。先通俗说明结果，再列出验证方式和使用限制。
 
-本项目按 [dsh-osc 的分阶段指南](https://github.com/hewenyu/dsh-osc/blob/f00104f1bf19e85db56e4f15b3e174a8cca8ddb5/skills/sustainable-engineering/references/adoption-ladder.md)初始化。[维护方式](.agents/notes/implemented/process/2026-12-27-project-checks.md)记录了采用范围。CLAUDE.md 只导入本文件。
-
-## 开发与验收
-
-开始时阅读[项目验收条件](.github/acceptance.json)和[开发指南](docs/architecture.md)。按验收条件保留失败反例和回归测试，本地构建可用下面三条命令。交付前在只含本次提交的干净工作区按[验证流程](.github/workflows/verify.yml)运行 dsh-osc 检查，比较基准为目标分支。
+## 构建与验证
 
 ```sh
-cmake -S . -B build
-cmake --build build -j 2
-ctest --test-dir build --output-on-failure
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure --no-tests=error
 ```
+
+本项目按 [dsh-osc 分阶段指南](https://github.com/hewenyu/dsh-osc/blob/f00104f1bf19e85db56e4f15b3e174a8cca8ddb5/skills/sustainable-engineering/references/adoption-ladder.md)初始化。[维护方式](.agents/notes/implemented/process/2026-12-27-project-checks.md)和[v1 验收表迁移](.agents/notes/implemented/process/2026-12-27-v1-acceptance.md)记录了取舍。`CLAUDE.md` 只导入本文件。
+
+交付前按[验证流程](.github/workflows/verify.yml)在干净检出目录运行检查，基准为实际目标提交。使用同级目录的固定版本 `dsh-osc`，执行 `node tools/verify-v1.mjs "$BASE"`。验收要求已有规则保持不变。涉及网页时同时运行 `python3 tests/dashboard.py build/kilncode`。

@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "criteria": [
+    {
+      "id": "v1-profiles",
+      "requirement": "Both protocol adapters preserve a session across role-specific model and effort switches.",
+      "command": "python3 tests/kernel.py build/kilncode -v Kernel.test_cross_protocol_replay_stream_and_exact_context",
+      "expectOutput": "test_cross_protocol_replay_stream_and_exact_context",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode models --commander-effort unknown-level",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "仅支持"
+    },
+    {
+      "id": "v1-fail-stop",
+      "requirement": "A fifth failure halts the commander and resume preserves its task.",
+      "command": "python3 tests/kernel.py build/kilncode -v Kernel.test_five_failures_halt_and_explicit_resume",
+      "expectOutput": "test_five_failures_halt_and_explicit_resume",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode context missing-corps",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "session not found in this workspace"
+    },
+    {
+      "id": "v1-corps",
+      "requirement": "Three terminals observe state without inference and exchange durable messages across projects.",
+      "command": "python3 tests/collaboration.py build/kilncode -v Collaboration.test_three_tuis_control_plane_and_durable_cross_project_mail",
+      "expectOutput": "test_three_tuis_control_plane_and_durable_cross_project_mail",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode status ../invalid",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "invalid corps ID"
+    },
+    {
+      "id": "v1-cas",
+      "requirement": "Same-directory stale writes show the current diff and the last writer.",
+      "command": "python3 tests/collaboration.py build/kilncode -v Collaboration.test_simultaneous_edits_reject_stale_read_show_actor_and_diff",
+      "expectOutput": "test_simultaneous_edits_reject_stale_read_show_actor_and_diff",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode rollback",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "use kilncode rollback"
+    },
+    {
+      "id": "v1-permission",
+      "requirement": "Approval is first-wins across the terminal and the control API and happens before acquiring a lease.",
+      "command": "python3 tests/collaboration.py build/kilncode -v Collaboration.test_approval_modal_subscribe_first_wins_no_lease_during_wait",
+      "expectOutput": "test_approval_modal_subscribe_first_wins_no_lease_during_wait",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode run --mode invalid",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "permission mode must be full or auto"
+    },
+    {
+      "id": "v1-wave",
+      "requirement": "An Anthropic leader dispatches three real parallel Responses workers whose tools enforce a two-level limit.",
+      "command": "python3 tests/swarm.py build/kilncode -v Swarm.test_three_parallel_executors_in_one_tree_and_cross_protocol",
+      "expectOutput": "test_three_parallel_executors_in_one_tree_and_cross_protocol",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode swarm --max-concurrent-units 0 test",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "expected integer 1..32"
+    },
+    {
+      "id": "v1-plugins",
+      "requirement": "A repeated shell command across a session and its worker can be turned into a plugin, then hot-reloaded.",
+      "command": "python3 tests/extensions.py build/kilncode -v Extensions.test_forge_finds_parent_and_child_history_then_reloads_and_journals",
+      "expectOutput": "test_forge_finds_parent_and_child_history_then_reloads_and_journals",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode forge missing example",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "use kilncode forge"
+    },
+    {
+      "id": "v1-dashboard",
+      "requirement": "A loopback service aggregates live approvals and controls a real terminal over its UDS.",
+      "command": "python3 tests/web.py build/kilncode -v Console.test_aggregator_physical_approval_and_live_updates",
+      "expectOutput": "test_aggregator_physical_approval_and_live_updates",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode ui --port 99999",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "expected integer 0..65535"
+    }
+  ],
+  "regressionSuite": [
+    {
+      "id": "v1-kernel-integration",
+      "round": 1,
+      "command": "python3 tests/kernel.py build/kilncode -v",
+      "expectOutput": "test_secret_redaction_across_stream_frames_and_shell"
+    },
+    {
+      "id": "v1-collaboration-integration",
+      "round": 1,
+      "command": "python3 tests/collaboration.py build/kilncode -v",
+      "expectOutput": "test_pause_resume_abort_and_discovery_after_abrupt_exit"
+    },
+    {
+      "id": "v1-swarm-integration",
+      "round": 1,
+      "command": "python3 tests/swarm.py build/kilncode -v",
+      "expectOutput": "test_child_failure_stays_local_and_rework_has_fresh_id"
+    },
+    {
+      "id": "v1-extensions-integration",
+      "round": 1,
+      "command": "python3 tests/extensions.py build/kilncode -v",
+      "expectOutput": "test_local_plugin_cannot_inherit_trust_from_global_manifest"
+    },
+    {
+      "id": "v1-web-integration",
+      "round": 1,
+      "command": "python3 tests/web.py build/kilncode -v",
+      "expectOutput": "test_resume_run_and_stop_headless"
+    },
+    {
+      "id": "v1-wave-recovery",
+      "round": 2,
+      "command": "python3 tests/swarm.py build/kilncode -v Swarm.test_resume_after_leader_halt_keeps_completed_wave Swarm.test_concurrent_swarms_with_identical_unit_names_are_isolated Swarm.test_large_unit_mail_consumes_only_complete_rows Swarm.test_parent_drains_every_mutation_and_final_report",
+      "expectOutput": "test_parent_drains_every_mutation_and_final_report"
+    },
+    {
+      "id": "v1-approval-inbox",
+      "round": 2,
+      "command": "python3 tests/collaboration.py build/kilncode -v Collaboration.test_replaced_task_never_answers_an_old_request Collaboration.test_interrupted_approval_does_not_affect_next_turn Collaboration.test_abort_idle_inbound_approval_is_durable_and_does_not_requeue",
+      "expectOutput": "test_abort_idle_inbound_approval_is_durable_and_does_not_requeue"
+    },
+    {
+      "id": "v1-context-budget",
+      "round": 2,
+      "command": "python3 tests/kernel.py build/kilncode -v Kernel.test_context_threshold_counts_provider_cache_once Kernel.test_auto_compaction_preserves_current_task_verbatim",
+      "expectOutput": "test_auto_compaction_preserves_current_task_verbatim"
+    },
+    {
+      "id": "v1-hook-isolation",
+      "round": 2,
+      "command": "python3 tests/extensions.py build/kilncode -v Extensions.test_read_only_worker_cannot_trigger_mutating_hooks Extensions.test_structured_hook_notes_follow_tool_results",
+      "expectOutput": "test_structured_hook_notes_follow_tool_results"
+    }
+  ],
+  "blockers": [],
+  "coupled": []
+}

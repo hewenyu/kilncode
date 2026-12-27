@@ -1,0 +1,7 @@
+#pragma once
+namespace kilncode::assets {
+inline constexpr char defaults[]=R"KILNASSET(@KILN_DEFAULTS@)KILNASSET";
+inline constexpr char html[]=R"KILNASSET(@KILN_HTML@)KILNASSET";
+inline constexpr char css[]=R"KILNASSET(@KILN_CSS@)KILNASSET";
+inline constexpr char js[]=R"KILNASSET(@KILN_JS@)KILNASSET";
+}

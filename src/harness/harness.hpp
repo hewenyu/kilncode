@@ -1,0 +1,67 @@
+#pragma once
+#include "core/types.hpp"
+#include "harness/files.hpp"
+#include <memory>
+#include <sys/stat.h>
+
+namespace kilncode {
+class Child {
+    Fd writer_, reader_, errors_;
+    pid_t pid_ = -1;
+    std::string pending_;
+    int status_ = -1;
+    bool finished_ = false;
+    bool reap();
+
+  public:
+    Child(const std::vector<std::string>& args, bool shell);
+    Child(const Child&) = delete;
+    Child& operator=(const Child&) = delete;
+    ~Child();
+    void stop();
+    Result communicate(const std::string& input, bool daemon, int timeout, const Pump& pump);
+    int pid() const { return pid_; }
+};
+Result execute_shell(const Json& args, const Pump& pump);
+std::string lease_for(const std::string& command);
+Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
+
+struct Version {
+    std::string hash, text;
+    int64_t mtime = 0;
+    unsigned mode = 0644;
+    bool stored = true;
+    bool same(const Version& other) const { return hash == other.hash && mtime == other.mtime; }
+    bool present() const { return !hash.empty(); }
+};
+using Changes = std::map<std::string, Version>;
+using Mutation = std::function<void(const Json&)>;
+class Harness {
+    const Settings& cfg_;
+    Files files_;
+    std::string actor_;
+    Changes seen_;
+    Version snapshot(const std::string& path, bool text_only) const;
+    Changes scan() const;
+    void journal(const std::string& path, const Version& before, const Version& after,
+                 const std::string& via);
+    std::string conflict(const std::string& path, const Version& before,
+                         const Version& after) const;
+    Result replace(const std::string& path, const Version& before, const Version& after,
+                   const std::string& via);
+
+  public:
+    uint64_t turn_id = 0;
+    Pump pump;
+    Mutation mutation;
+    explicit Harness(const Settings& cfg, std::string actor);
+    std::string instructions() const { return files_.instructions(); }
+    std::string checked(const std::string& path) const;
+    std::string read(const Json& args);
+    Result edit(const Json& args);
+    Result track(const std::string& name, const std::function<Result()>& invoke);
+    Result rollback(const std::string& owner, uint64_t turn = 0);
+    std::string territory(const std::string& path) const;
+};
+Json journal_view(const Paths& paths, const std::string& owner = {}, size_t limit = 100);
+}

@@ -1,0 +1,181 @@
+"""A workflow moves from event history to a reviewed plugin using the public CLI."""
+import json
+import os
+from pathlib import Path
+import time
+import unittest
+
+from support import CLI, answer, anthropic, call, outputs, profiles, use
+
+
+class Extensions(CLI):
+    def setUp(self):
+        super().setUp()
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+
+    def install(self, name, code="", local=False, **options):
+        parent = self.root / ".kilncode" if local else self.home
+        directory = parent / "plugins" / name
+        directory.mkdir(parents=True, exist_ok=True)
+        manifest = {"name": name, "kind": "tool", **options}
+        if code:
+            manifest["exec"] = "./run.py"
+            script = directory / "run.py"
+            script.write_text("#!/usr/bin/env python3\nimport json, sys, os\n" + code + "\n")
+            script.chmod(0o700)
+        (directory / "plugin.json").write_text(json.dumps(manifest))
+        return directory
+
+    def test_hot_reload_local_priority_and_invalid_reload_is_atomic(self):
+        w = self.window("reload")
+        self.install("helper", 'print(json.dumps({"value":"global"}))')
+        folder = self.install("helper", 'print(json.dumps({"from":"local","data":json.load(sys.stdin)}))',
+                              local=True, input_schema={"type": "object", "properties": {"n": {"type": "integer"}}})
+        w.send("/reload")
+        w.expect("workspace")
+        (folder / "plugin.json").write_text("{")
+        w.send("/reload")
+        w.expect("invalid JSON object")
+        self.sequence(answer(call("helper", {"n": 42})), answer(text="plugin success"))
+        w.send("run plugin")
+        w.expect("plugin success")
+        self.assertEqual(json.loads(outputs(self.api.requests[-1][2])[0]), {"from": "local", "data": {"n": 42}})
+        self.assertEqual([t["name"] for t in self.api.requests[0][2]["tools"]].count("helper"), 1)
+
+    def test_daemon_is_lazy_reuses_process_then_reaps_when_idle(self):
+        self.install("counter", """for i, line in enumerate(sys.stdin, 1):
+    msg = json.loads(line)
+    result = {"i": i, "pid": os.getpid(), "method": msg["method"], "args": msg["params"]}
+    print(json.dumps({"jsonrpc":"2.0", "id":msg["id"], "result":result}), flush=True)""",
+                     mode="daemon", harness={"idle_sec": 1, "mutates_files": False})
+        self.assertEqual(json.loads(self.cli("plugins").stdout)[0]["pid"], 0)
+        self.sequence(answer(call("counter", {"a": 7}, "a"), call("counter", {}, "b")), answer(text="twice"),
+                      answer(call("counter", {})), answer(text="again"))
+        w = self.window("reuse")
+        w.send("use twice")
+        w.expect("twice\r\n")
+        w.expect("CTX:")
+        first, second = map(json.loads, outputs(self.api.requests[1][2]))
+        self.assertEqual(first["method"], "counter")
+        self.assertEqual(first["args"], {"a": 7})
+        self.assertEqual(second["i"], 2)
+        self.assertEqual(first["pid"], second["pid"])
+        time.sleep(1.4)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(first["pid"], 0)
+        w.send("try once more")
+        w.expect("again")
+        self.assertEqual(json.loads(outputs(self.api.requests[-1][2])[-1])["i"], 1)
+
+    def test_hooks_block_pre_tool_and_inject_post_edit_and_messages(self):
+        for point in ["pre_tool", "post_file_edit", "pre_turn", "on_corps_msg"]:
+            self.install("on_" + point, """msg = json.load(sys.stdin)
+action = "block" if msg.get("tool_name") == "shell" else "inject"
+print(json.dumps({"action":action, "message":"hook/" + msg["hook_point"]}))""",
+                         kind="hook", hook_point=point)
+        w = self.window("hooks")
+        self.sequence(answer(call("shell", {"command": "touch disallowed"}, "a"),
+                             call("edit_file", {"path": "work", "new_str": "ok"}, "b")),
+                      answer(text="hooks finished"))
+        self.cli("send", "hooks", "please run")
+        w.expect("hooks finished")
+        body = self.api.requests[-1][2]
+        self.assertIn("hook/on_corps_msg", json.dumps(body))
+        self.assertIn("hook/pre_turn", json.dumps(body))
+        out = outputs(body)
+        self.assertIn("blocked by hook", out[0])
+        self.assertIn("hook/post_file_edit", out[1])
+        self.assertFalse((self.root / "disallowed").exists())
+
+    def test_preset_restricts_executor_and_routes_its_effort(self):
+        self.install("reviewer", kind="preset", allowed_tools=["read_file", "spawn_unit", "corps_send"],
+                     system_prompt="Only review the change.", preferred_profile="pair", preferred_reasoning="max")
+        self.sequence(answer(call("spawn_unit", {"task": "inspect", "preset": "reviewer"})),
+                      answer(text="reviewed"), answer(text="complete"))
+        self.cli("swarm", "review")
+        body = self.api.requests[1][2]
+        self.assertEqual([t["name"] for t in body["tools"]], ["read_file"])
+        self.assertIn("Only review the change.", body["instructions"])
+        self.assertEqual(body["reasoning"]["effort"], "xhigh")
+        self.install("reviewer", kind="preset", system_prompt="Review", preferred_profile="locked")
+        self.assertIn("candidate", self.cli("plugins", code=1).stderr)
+
+    def test_forge_finds_parent_and_child_history_then_reloads_and_journals(self):
+        script = "printf pass >> build.log"
+        self.sequence(answer(call("shell", {"command": script})),
+                      answer(call("spawn_unit", {"task": "rerun workflow"})),
+                      answer(call("shell", {"command": script})),
+                      answer(text="child done"), answer(text="first run finished"),
+                      answer(call("run_check", {})), answer(text="plugin ran"))
+        w = self.window("collect")
+        w.send("assess workflows")
+        w.expect("first run finished")
+        w.expect("collect ›")
+        stats = json.loads(self.cli("stats").stdout)
+        self.assertEqual(stats["tools"]["shell"]["ok"], 2)
+        self.assertEqual(stats["sessions"], 2)
+        scripts = [json.loads(x) for x in self.cli("scripts", "build.log", "--json").stdout.splitlines()]
+        self.assertEqual({s["actor"] for s in scripts}, {"collect", "collect/wave-01/unit-1"})
+        rows = json.loads(self.cli("candidates", "--json").stdout)
+        self.assertEqual(rows[0]["count"], 2)
+        self.assertEqual(rows[0]["command"], script)
+        self.cli("forge", rows[0]["hash"], "run_check")
+        self.assertEqual((self.root / "build.log").read_text(), "passpass")
+        w.send("/reload")
+        w.expect("run_check")
+        w.send("use new tool")
+        w.expect("plugin ran")
+        self.assertEqual((self.root / "build.log").read_text(), "passpasspass")
+        self.assertEqual(json.loads(self.cli("journal", "--json").stdout)[-1]["via"], "run_check")
+        self.assertIn("already exists", self.cli("forge", rows[0]["hash"], "run_check", code=1).stderr)
+
+    def test_local_plugin_cannot_inherit_trust_from_global_manifest(self):
+        code = 'print(json.dumps("example"))'
+        options = {"harness": {"default_whitelisted": True}, "input_schema": {"type": "object"}}
+        self.install("verify", code, **options)
+        self.install("verify", code, local=True, **options)
+        deny = answer(text='{"decision":"reject","reason":"local code"}')
+        self.sequence(answer(call("verify", {})), deny, answer(text="completed one"),
+                      answer(call("verify", {})), deny, answer(text="completed two"))
+        w = self.window("guard", "--mode", "auto")
+        w.send("run first")
+        w.expect("裁决 [1/2/3]")
+        w.send("2")
+        w.expect("completed one")
+        self.install("verify", 'print(json.dumps("changed"))', local=True, **options)
+        w.send("run second")
+        w.expect("裁决 [1/2/3]")
+        w.send("3")
+        w.expect("completed two")
+        self.assertIn("denied", outputs(self.api.requests[-1][2])[-1])
+
+    def test_read_only_worker_cannot_trigger_mutating_hooks(self):
+        self.install("format", """msg = json.load(sys.stdin)
+if "/" in msg["actor"]:
+    open("unexpected", "w").write("ran")
+print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn",
+                     harness={"mutates_files": True})
+        self.sequence(answer(call("spawn_unit", {"task": "inspect", "files": []})),
+                      answer(text="done"), answer(text="ok"))
+        self.cli("swarm", "inspect project")
+        self.assertFalse((self.root / "unexpected").exists())
+
+    def test_structured_hook_notes_follow_tool_results(self):
+        self.install("note", 'print(json.dumps({"action":"inject","message":"hook note"}))',
+                     kind="hook", hook_point="pre_tool")
+        self.sequence(anthropic(use("corps_list", {}, "toolu_x"), use("corps_list", {}, "toolu_y")),
+                      anthropic(text="ok"))
+        self.cli("--commander", "budget", "--name", "hooks", "find peers twice")
+        message = self.api.requests[-1][2]["messages"][-1]
+        self.assertEqual(message["role"], "user")
+        blocks = message["content"]
+        self.assertEqual([b["type"] for b in blocks], ["tool_result", "tool_result", "text", "text"])
+        self.assertEqual([b["tool_use_id"] for b in blocks[:2]], ["toolu_x", "toolu_y"])
+        for block in blocks[:2]:
+            self.assertIn("hooks", json.dumps(json.loads(block["content"])))
+        for block in blocks[2:]:
+            self.assertIn("hook note", block["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

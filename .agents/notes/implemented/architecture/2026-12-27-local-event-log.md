@@ -1,7 +1,7 @@
 # Agent Note: 用本地事件记录还原模型上下文
 
 Status: implemented
-Touches: src/agent.cpp, src/session.cpp, src/history.cpp, src/protocol.cpp, src/tools.cpp, CMakeLists.txt
+Touches: src/core/**, src/event/**, src/protocol/**, src/tools/**, CMakeLists.txt
 
 ## Problem
 

@@ -1,33 +1,68 @@
-cmake_minimum_required(VERSION 3.18)
-project(kilncode VERSION 0.1.0 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.25)
+project(kilncode VERSION 1.0.0 LANGUAGES CXX)
 
 if(NOT UNIX)
-    message(FATAL_ERROR "KilnCode uses POSIX files and processes. On Windows, build inside WSL.")
+    message(FATAL_ERROR "Kiln Code uses POSIX files and processes. On Windows, build inside WSL.")
 endif()
 
 find_package(CURL REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(Threads REQUIRED)
 find_path(JSON_INCLUDE_DIR nlohmann/json.hpp REQUIRED)
+include(FetchContent)
+find_package(ftxui 6 CONFIG QUIET)
+if(NOT TARGET ftxui::dom)
+    set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    set(FTXUI_QUIET ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(ftxui
+        URL https://codeload.github.com/ArthurSonzogni/FTXUI/tar.gz/refs/tags/v6.1.9
+        URL_HASH SHA256=45819c1e54914783d4a1ca5633885035d74146778a1f74e1213cdb7b76340e71)
+    FetchContent_MakeAvailable(ftxui)
+    set_target_properties(component PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+FetchContent_Declare(httplib
+    URL https://codeload.github.com/yhirose/cpp-httplib/tar.gz/refs/tags/v0.20.1
+    URL_HASH SHA256=b74b1c2c150be2841eba80192f64d93e9a6711985b3ae8aaa1a9cec4863d1dd9
+    SOURCE_SUBDIR header-only)
+FetchContent_MakeAvailable(httplib)
+
+add_library(kiln_common STATIC
+    src/core/common.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/harness/files.cpp src/tui/terminal.cpp)
+target_compile_features(kiln_common PUBLIC cxx_std_20)
+target_compile_definitions(kiln_common PUBLIC KILNCODE_VERSION="${PROJECT_VERSION}")
+target_include_directories(kiln_common SYSTEM PUBLIC "${JSON_INCLUDE_DIR}")
+target_include_directories(kiln_common PUBLIC src)
+target_link_libraries(kiln_common PUBLIC CURL::libcurl)
 
 add_executable(kilncode
-    src/main.cpp src/common.cpp src/agent.cpp src/protocol.cpp src/http.cpp
-    src/tools.cpp src/files.cpp src/shell.cpp src/session.cpp src/history.cpp
-    src/peers.cpp src/terminal.cpp src/swarm.cpp)
-target_compile_features(kilncode PRIVATE cxx_std_20)
-target_compile_definitions(kilncode PRIVATE KILNCODE_VERSION="${PROJECT_VERSION}")
-target_compile_options(kilncode PRIVATE -Wall -Wextra -Wpedantic)
-target_include_directories(kilncode SYSTEM PRIVATE "${JSON_INCLUDE_DIR}")
-target_link_libraries(kilncode PRIVATE CURL::libcurl)
+    src/main.cpp src/core/config.cpp src/core/effort.cpp src/core/workspace.cpp
+    src/event/jsonl_store.cpp src/event/compactor.cpp src/event/history.cpp
+    src/protocol/retry_policy.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
+    src/corps/commander.cpp src/corps/control.cpp src/corps/uds.cpp src/corps/blackboard.cpp
+    src/security/permission_gate.cpp src/swarm/wave_scheduler.cpp
+    src/plugin/registry.cpp src/tools/bootstrap_tools.cpp src/tui/app_ui.cpp src/web/server.cpp)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    config/defaults.json ui/index.html ui/style.css ui/app.js)
+file(READ config/defaults.json KILN_DEFAULTS)
+file(READ ui/index.html KILN_HTML)
+file(READ ui/style.css KILN_CSS)
+file(READ ui/app.js KILN_JS)
+configure_file(src/core/assets.hpp.in generated/assets.hpp @ONLY)
+target_include_directories(kilncode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(kilncode PRIVATE kiln_common OpenSSL::Crypto ftxui::dom Threads::Threads)
+target_include_directories(kilncode SYSTEM PRIVATE "${httplib_SOURCE_DIR}")
+foreach(target kiln_common kilncode)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+endforeach()
 
 install(TARGETS kilncode RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)
-    find_package(Python3 COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND)
-        foreach(suite cli teams)
-            add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
-            set_tests_properties(${suite} PROPERTIES TIMEOUT 90)
-        endforeach()
-    endif()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    foreach(suite kernel collaboration swarm extensions web)
+        add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
+        set_tests_properties(${suite} PROPERTIES TIMEOUT 120)
+    endforeach()
 endif()

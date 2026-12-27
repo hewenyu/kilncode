@@ -1,0 +1,358 @@
+#include "corps/commander.hpp"
+#include "tui/terminal.hpp"
+#include <algorithm>
+#include <iostream>
+#include <poll.h>
+#include <sys/file.h>
+
+namespace kilncode {
+namespace {
+std::string unit_file(const std::string& actor) {
+    auto id = actor.substr(actor.find('/') + 1);
+    std::replace(id.begin(), id.end(), '/', '-');
+    return id + ".jsonl";
+}
+}
+
+Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
+    : cfg_(std::move(cfg)), opt_(std::move(opt)), unit_(std::move(unit)),
+      ownership_(std::move(ownership)), files_(cfg_, unit_.active() ? unit_.actor : opt_.id),
+      plugins_(cfg_) {
+    actor_ = unit_.active() ? unit_.actor : opt_.id;
+    interactive_ = !unit_.active() && !opt_.headless && opt_.prompt.empty() && isatty(STDIN_FILENO);
+    auto& p = cfg_.paths;
+    auto path = unit_.active() ? p.sessions / (opt_.id + ".sub") / unit_file(actor_)
+                               : p.sessions / (opt_.id + ".jsonl");
+    if (opt_.resume)
+        meta_ = load_json(p.meta(opt_.id));
+    else
+        meta_ = Json::object();
+    plugins_.reload();
+    log_ = std::make_unique<Log>(cfg_, opt_.id, actor_, path, opt_.resume);
+    files_.pump = [this] { check(); };
+    files_.mutation = [this](const Json& change) { record_change(change); };
+    if (!unit_.active()) {
+        server_ = std::make_unique<Server>(p.socket(opt_.id));
+        wave_ = meta_.value("wave", uint64_t{});
+        board_cursor_ = meta_.value("board_cursor", uint64_t{});
+        mail_read_ = mail_cursor_ = meta_.value("mail_cursor", uint64_t{});
+        for (const auto& file : meta_.value("changes", Json::array()))
+            changes_.insert(file.get<std::string>());
+        meta_.update(
+            {{"pid", getpid()},
+             {"online", true},
+             {"corps_id", opt_.id},
+             {"root", p.root.string()},
+             {"socket", p.socket(opt_.id).string()},
+             {"permission_mode", cfg_.mode()},
+             {"max_concurrent_units", cfg_.slots},
+             {"headless", opt_.headless},
+             {"active_units", Json::array()},
+             {"pending_approvals", Json::array()},
+             {"candidates",
+              {{"commander", cfg_.choices("commander")}, {"executor", cfg_.choices("executor")}}}});
+        if (!meta_.contains("territory")) meta_["territory"] = Json::array();
+        if (!meta_.contains("label")) meta_["label"] = "";
+    }
+    log_->publish = [this](const Json& e) { emit(e); };
+    if (opt_.resume) log_->repair();
+    log_->append("session_meta", {{"kind", opt_.resume ? "resume" : "open"},
+                                  {"schema", 1},
+                                  {"root", p.root.string()},
+                                  {"permission_mode", cfg_.mode()},
+                                  {"role", unit_.active() ? "executor" : "commander"},
+                                  {"label", meta_.value("label", "")},
+                                  {"routing", cfg_.routing()}});
+    refresh(false);
+}
+
+Json Corps::turn(std::string user, bool swarm, bool continuing) {
+    if (paused_) throw Error("paused; use /resume first");
+    if (user.size() > 128 * 1024) throw Error("task exceeds 128 KiB");
+    meta_["unfinished"] = true;
+    busy_ = true;
+    swarmed_ = false;
+    opt_.swarm = swarm;
+    auto track = [&](const std::string& name, const Json& args, const std::string& status) {
+        auto path = args.is_object() && args.contains("path") ? dump(args.at("path")) : "";
+        auto key = name + " " + path;
+        if (status == "ok")
+            blocked_.erase(key);
+        else if (status == "denied" || name == "edit_file" || name == "shell")
+            blocked_.insert(key);
+        if (name == "spawn_unit") swarmed_ = status == "ok";
+    };
+    struct Done {
+        bool& value;
+        ~Done() { value = false; }
+    } done{busy_};
+    user = cfg_.clean(trim(user));
+    if (!continuing) {
+        if (user.empty()) throw Error("empty task");
+        changes_.clear();
+        blocked_.clear();
+        turn_id_ = unit_.active() ? unit_.turn_id : log_->seq() + 1;
+        meta_.update({{"task", clip(user, 800)},
+                      {"summary", ""},
+                      {"last_error", ""},
+                      {"turn_id", turn_id_},
+                      {"last_units", Json::array()},
+                      {"swarm", swarm}});
+        if (meta_.value("label", "").empty()) meta_["label"] = short_label(user);
+        log_->append("user_input", {{"text", user},
+                                    {"turn_id", turn_id_},
+                                    {"label", meta_.at("label")},
+                                    {"swarm", swarm}});
+    } else {
+        turn_id_ = meta_.value("turn_id", log_->seq());
+        // Reconstruct completed work from the log, even across compaction or a stale snapshot.
+        std::map<std::string, const Json*> args;
+        for (const auto& e : log_->events()) {
+            if (e.at("seq") < turn_id_) continue;
+            const auto& p = e.at("payload");
+            if (e.at("type") == "tool_call") args[p.at("call_id")] = &p.at("arguments");
+            if (e.at("type") == "tool_result" && args.contains(p.at("call_id").get<std::string>()))
+                track(p.at("name"), *args.at(p.at("call_id")), p.at("status"));
+        }
+    }
+    files_.turn_id = turn_id_;
+    transition(CorpsState::Thinking);
+    if (!unit_.active())
+        while (!inbox_.empty()) {
+            check();
+            receive(false);
+        }
+    for (int step = 0; step < opt_.steps; ++step) {
+        check();
+        sync_board();
+        auto note = hooks("pre_turn", {{"task", meta_.value("task", "")}, {"step", step + 1}});
+        if (!note.empty()) log_->append("context_note", {{"source", "pre_turn"}, {"text", note}});
+        log_->setup(instructions(), schemas());
+        if (log_->compact(false, true) && !unit_.active())
+            std::cerr << "  上下文已压缩，原始记录保留。\n";
+        meta_["tool"] = "";
+        transition(CorpsState::Thinking);
+        // A live model switch is for the next inference. Keep this response on its actual route.
+        auto used = cfg_.active("commander");
+        auto body = log_->request();
+        bool output = false;
+        auto delta = [&](std::string_view part) {
+            if (!unit_.active() && !opt_.swarm && !opt_.headless) {
+                std::cout << printable(part) << std::flush;
+                output = true;
+            }
+            if (!unit_.active())
+                emit({{"type", "text_delta"}, {"actor", actor_}, {"text", std::string(part)}});
+        };
+        auto retry = [&](const Json& data) {
+            log_->append("upstream_retry", data, nullptr, &used);
+            if (!unit_.active())
+                std::cerr << "\n  " << used.name << " · " << data.at("attempt") << "/5  "
+                          << one_line(data.value("reason", "")) << "\n";
+        };
+        auto reply = exchange_model(cfg_, used, body, [this] { check(); }, delta, retry);
+        if (output) std::cout << "\n" << std::flush;
+        auto msg = reply.value("text", "");
+        log_->append("assistant_output", {{"text", msg}, {"usage", reply.at("usage")}},
+                     reply.value("provider_opaque", Json(nullptr)), &used);
+        auto& calls = reply.at("calls");
+        if (calls.empty()) {
+            if (opt_.swarm && !swarmed_) throw Error("swarm did not complete a successful wave");
+            if (opt_.swarm && !opt_.headless) std::cout << printable(msg) << "\n" << std::flush;
+            meta_["summary"] = clip(msg, 2400);
+            meta_["last_error"] = "";
+            meta_["tool"] = "";
+            if (log_->compact(false) && !unit_.active())
+                std::cerr << "  上下文已压缩，原始记录保留。\n";
+            reply_pending(msg);
+            meta_["unfinished"] = false;
+            transition(CorpsState::Idle);
+            return {{"actor", actor_},     {"ok", blocked_.empty()}, {"summary", clip(msg, 4000)},
+                    {"changes", changes_}, {"risks", blocked_},      {"turn_id", turn_id_},
+                    {"session", actor_}};
+        }
+        for (auto& call : calls)
+            log_->append("tool_call",
+                         {{"call_id", call.at("id")},
+                          {"name", call.at("name")},
+                          {"arguments", call.at("arguments")}},
+                         nullptr, &used);
+        for (const auto& call : calls) {
+            check();
+            auto name = call.value("name", "");
+            const auto& args = call.at("arguments");
+            meta_["tool"] = name;
+            transition(CorpsState::ToolRunning);
+            if (!unit_.active()) {
+                std::cerr << "  → " << printable(name);
+                for (auto field : {"path", "command", "to", "corps_id"})
+                    if (args.contains(field)) std::cerr << " " << one_line(dump(args.at(field)));
+                std::cerr << "\n";
+            }
+            auto start = Clock::now();
+            auto result = tool(call);
+            result.content = clip(cfg_.clean(result.content));
+            auto elapsed =
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+            log_->append("tool_result",
+                         {{"call_id", call.at("id")},
+                          {"name", name},
+                          {"status", result.status},
+                          {"content", result.content},
+                          {"duration_ms", elapsed},
+                          {"changed", result.changed}},
+                         nullptr, &used);
+            track(name, args, result.status);
+            if (result.status != "ok" && !unit_.active())
+                std::cerr << "    " << result.status << "  " << printable(clip(result.content, 600))
+                          << "\n";
+        }
+        if (!unit_.active()) {
+            gather_mail();
+            while (!inbox_.empty()) {
+                check();
+                receive(false);
+            }
+        }
+    }
+    throw Error("max_turns reached; check the recorded results before continuing");
+}
+
+void Corps::halt(const std::string& reason) {
+    meta_["last_error"] = reason;
+    meta_["tool"] = "";
+    if (!unit_.active()) {
+        log_->append("corps_halted", {{"reason", reason}, {"attempts", cfg_.attempts}});
+        transition(CorpsState::Halted);
+        std::cerr << "\n\033[1;31m  HALTED  " << actor_ << "  " << printable(reason) << "\033[0m\n"
+                  << "  kilncode resume " << actor_ << "\n";
+    }
+}
+
+int Corps::run() {
+    if (unit_.active()) {
+        Json result;
+        try {
+            result = turn(unit_.task);
+        } catch (const std::exception& e) {
+            auto reason = cfg_.clean(e.what());
+            log_->append("unit_error", {{"reason", reason}});
+            result = {{"actor", actor_},
+                      {"ok", false},
+                      {"summary", reason},
+                      {"changes", changes_},
+                      {"risks", Json::array({reason})},
+                      {"upstream_failed", dynamic_cast<const Halted*>(&e) != nullptr}};
+        }
+        result["name"] = unit_.name;
+        result["profile"] = cfg_.commander;
+        result["reasoning_level"] = cfg_.active("commander").level();
+        log_->append("subagent_result", result);
+        return result.at("ok").get<bool>() ? 0 : 1;
+    }
+    std::unique_ptr<Terminal> terminal;
+    if (interactive_) {
+        terminal = std::make_unique<Terminal>(opt_.id);
+        render_status(meta_, true);
+    }
+    std::cerr << "  @" << opt_.id << "  " << cfg_.mode();
+    if (cfg_.permission == PermissionMode::Full)
+        std::cerr << " · 自动运行命令与写入文件，无系统沙箱";
+    std::cerr << "\n";
+    bool first = true;
+    bool retry = opt_.resume && meta_.value("unfinished", false);
+    int code = 0;
+    for (;;) {
+        if (terminating || stop_) break;
+        try {
+            interrupted = 0;
+            std::string input;
+            bool swarm = false, continuing = false;
+            if (first) {
+                first = false;
+                input = opt_.prompt;
+                swarm = opt_.swarm;
+                if (retry && input.empty()) {
+                    continuing = true;
+                    swarm = meta_.value("swarm", false);
+                }
+                if (opt_.resume) {
+                    if (!continuing) reply_pending("原协作任务已中断。");
+                    sync_board();
+                    gather_mail();
+                }
+            }
+            if (input.empty() && !continuing) {
+                pulse();
+                if (!paused_ && !inbox_.empty()) {
+                    receive(true);
+                    if (!interactive_ && !opt_.headless && inbox_.empty()) break;
+                    continue;
+                }
+                if (opt_.headless) {
+                    if (interrupted || terminating) break;
+                    poll(nullptr, 0, 40);
+                    continue;
+                }
+                if (!interactive_) break;
+                auto state = terminal->next(input, [this] {
+                    pulse();
+                    return terminating || stop_ || (!paused_ && !inbox_.empty());
+                });
+                if (state == Input::Exit) break;
+                if (state == Input::Mail || input.empty()) continue;
+                if (input == "/quit" || input == "/exit") break;
+                if (input.starts_with("/swarm ")) {
+                    input = trim(input.substr(7));
+                    swarm = true;
+                } else if (command(input))
+                    continue;
+            }
+            auto result = turn(input, swarm, continuing);
+            if (!result.at("ok").get<bool>() && !interactive_) code = 1;
+            if (!interactive_ && !opt_.headless) break;
+            if (interactive_) render_status(meta_);
+        } catch (const Halted& e) {
+            halt(cfg_.clean(e.what()));
+            code = 3;
+            break;
+        } catch (const std::exception& e) {
+            auto message = cfg_.clean(e.what());
+            bool cancelled = interrupted || terminating;
+            close_pending(actor_);
+            log_->repair();
+            reply_pending("未完成。" + message);
+            log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+            std::cerr << "kilncode: " << printable(message) << "\n";
+            meta_["last_error"] = clip(message, 600);
+            meta_["tool"] = "";
+            meta_["unfinished"] = false;
+            transition(CorpsState::Idle);
+            if (!interactive_ && !opt_.headless) {
+                code = cancelled ? 130 : 1;
+                break;
+            }
+        }
+    }
+    finish();
+    return code;
+}
+
+int start(Settings cfg, Options options) {
+    cfg.paths.init();
+    auto guard = lock_file(cfg.paths.home / "workspaces" / ".names.lock", LOCK_EX);
+    if (options.id.empty()) options.id = next_id(cfg.paths);
+    check_id(options.id);
+    if (!options.resume) {
+        for (auto& row : discover(cfg.paths)) {
+            if (row.at("corps_id") == options.id)
+                throw Error("corps ID already assigned; use kilncode resume " + options.id);
+        }
+    }
+    auto ownership = lock_file(cfg.paths.run / (options.id + ".lock"), LOCK_EX | LOCK_NB);
+    if (!ownership) throw Error("corps already online: " + options.id);
+    Corps leader(std::move(cfg), std::move(options), std::move(ownership));
+    guard = Fd();
+    return leader.run();
+}
+}

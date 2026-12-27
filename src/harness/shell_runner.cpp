@@ -1,0 +1,196 @@
+#include "harness/harness.hpp"
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <system_error>
+
+extern char** environ;
+namespace kilncode {
+namespace {
+struct Pipe {
+    Fd r, w;
+    Pipe() {
+        int fds[2];
+        if (pipe(fds) != 0) system_error("open process pipe");
+        r = Fd(fds[0]);
+        w = Fd(fds[1]);
+        for (int fd : fds)
+            if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) system_error("fcntl CLOEXEC");
+    }
+};
+void nonblock(int fd) {
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) system_error("fcntl NONBLOCK");
+}
+struct Spawn {
+    posix_spawn_file_actions_t actions{};
+    posix_spawnattr_t attrs{};
+    static void check(int e) {
+        if (e) throw std::system_error(e, std::generic_category(), "posix_spawn");
+    }
+    Spawn() {
+        check(posix_spawn_file_actions_init(&actions));
+        check(posix_spawnattr_init(&attrs));
+    }
+    ~Spawn() {
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attrs);
+    }
+};
+}
+
+Child::Child(const std::vector<std::string>& args, bool shell) {
+    if (args.empty() || args[0].empty()) throw Error("empty program name");
+    Pipe in, out, err;
+    Spawn spawn;
+    for (auto pair : {std::pair{in.r.get(), 0}, std::pair{out.w.get(), 1},
+                      std::pair{shell ? out.w.get() : err.w.get(), 2}})
+        Spawn::check(posix_spawn_file_actions_adddup2(&spawn.actions, pair.first, pair.second));
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGPIPE);
+    sigaddset(&signals, SIGINT);
+    Spawn::check(posix_spawnattr_setsigdefault(&spawn.attrs, &signals));
+    Spawn::check(
+        posix_spawnattr_setflags(&spawn.attrs, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF));
+    Spawn::check(posix_spawnattr_setpgroup(&spawn.attrs, 0));
+    std::vector<char*> argv;
+    for (auto& arg : args) {
+        if (arg.find('\0') != arg.npos) throw Error("NUL byte in process argument");
+        argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+    writer_ = std::move(in.w);
+    reader_ = std::move(out.r);
+    errors_ = std::move(err.r);
+    nonblock(writer_.get());
+    nonblock(reader_.get());
+    nonblock(errors_.get());
+    Spawn::check(posix_spawnp(&pid_, argv[0], &spawn.actions, &spawn.attrs, argv.data(), environ));
+}
+
+bool Child::reap() {
+    if (finished_ || pid_ <= 0) return true;
+    auto rc = waitpid(pid_, &status_, WNOHANG);
+    if (rc == pid_ || (rc < 0 && errno == ECHILD)) finished_ = true;
+    return finished_;
+}
+void Child::stop() {
+    if (pid_ <= 0) return;
+    writer_ = Fd();
+    kill(-pid_, SIGTERM);
+    auto end = Clock::now() + std::chrono::milliseconds(1500);
+    while (Clock::now() < end) {
+        if (reap() && kill(-pid_, 0) < 0 && errno == ESRCH) break;
+        poll(nullptr, 0, 15);
+    }
+    if (kill(-pid_, 0) == 0) kill(-pid_, SIGKILL);
+    if (!finished_)
+        while (waitpid(pid_, &status_, 0) < 0 && errno == EINTR) {
+        }
+    pid_ = -1;
+    finished_ = true;
+}
+Child::~Child() {
+    stop();
+}
+
+Result Child::communicate(const std::string& input, bool daemon, int timeout, const Pump& pump) {
+    if (timeout < 1 || timeout > 86400) throw Error("timeout must be 1..86400 seconds");
+    const auto deadline = Clock::now() + std::chrono::seconds(timeout);
+    std::string err;
+    size_t sent = 0;
+    bool clipped = false;
+    auto drain = [&](Fd& fd, std::string& output, size_t cap) {
+        std::array<char, 8192> buf;
+        for (int i = 0; fd && i < 32; ++i) {
+            auto n = ::read(fd.get(), buf.data(), buf.size());
+            if (n == 0) {
+                fd = Fd();
+                break;
+            }
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EINTR) break;
+                system_error("read child output");
+            }
+            size_t size = static_cast<size_t>(n);
+            size_t keep = std::min(size, cap - output.size());
+            output.append(buf.data(), keep);
+            if (keep < size) clipped = true;
+        }
+    };
+    for (;;) {
+        if (pump) pump();
+        if (interrupted) throw Cancelled("interrupted");
+        if (Clock::now() >= deadline) {
+            stop();
+            return {"process timed out after " + std::to_string(timeout) + " seconds\n" +
+                        clip(pending_, 1000),
+                    "error"};
+        }
+        if (writer_ && sent < input.size()) {
+            auto n = ::write(writer_.get(), input.data() + sent, input.size() - sent);
+            if (n > 0)
+                sent += static_cast<size_t>(n);
+            else if (n < 0 && errno != EAGAIN && errno != EINTR)
+                writer_ = Fd();
+        }
+        if (sent == input.size() && !daemon) writer_ = Fd();
+        drain(reader_, pending_, 1024 * 1024);
+        drain(errors_, err, 16384);
+        if (daemon) {
+            auto end = pending_.find('\n');
+            if (clipped) throw Error("daemon response too large");
+            if (end != pending_.npos) {
+                auto response = pending_.substr(0, end);
+                pending_.erase(0, end + 1);
+                return {response};
+            }
+        }
+        if (reap()) {
+            drain(reader_, pending_, 1024 * 1024);
+            drain(errors_, err, 16384);
+            stop();
+            if (daemon) return {"daemon exited before replying: " + clip(err, 600), "error"};
+            if (clipped) pending_ += "\n[truncated]";
+            if (WIFEXITED(status_) && WEXITSTATUS(status_) == 0) return {std::move(pending_)};
+            auto exit = WIFEXITED(status_) ? "exit " + std::to_string(WEXITSTATUS(status_))
+                                           : "signal " + std::to_string(WTERMSIG(status_));
+            return {exit + "\n" + pending_ + err, "error"};
+        }
+        pollfd fds[] = {{reader_.get(), POLLIN, 0},
+                        {errors_.get(), POLLIN, 0},
+                        {sent < input.size() ? writer_.get() : -1, POLLOUT, 0}};
+        poll(fds, 3, 25);
+    }
+}
+
+Result execute_shell(const Json& args, const Pump& pump) {
+    auto command = args.at("command").get<std::string>();
+    if (trim(command).empty()) throw Error("empty shell command");
+    Child proc({"/bin/sh", "-c", command}, true);
+    auto result = proc.communicate("", false, args.value("timeout_sec", 90), pump);
+    if (result.status == "ok") result.content = "exit 0\n" + result.content;
+    return result;
+}
+
+std::string lease_for(const std::string& command) {
+    auto text = " " + command + " ";
+    if (text.find(" git ") != text.npos) return "git-write";
+    for (auto token : {" apt ", " apt-get ", " npm install ", " pnpm install ", " yarn ", " pip ",
+                       " pip3 ", " brew ", " cargo install ", " vcpkg "})
+        if (text.find(token) != text.npos) return "pkg-install";
+    return "build-test";
+}
+
+Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump) {
+    if (name.empty()) return Fd();
+    if (name != "build-test" && name != "git-write" && name != "pkg-install")
+        throw Error("invalid lease: " + name);
+    return lock_file(paths.run / "leases" / (name + ".lock"), LOCK_EX, pump);
+}
+}

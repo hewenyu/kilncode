@@ -1,0 +1,20 @@
+{
+  "name": "ctest_summary",
+  "kind": "tool",
+  "description": "Run CTest in the build directory and return a small summary of failures.",
+  "exec": "./run.py",
+  "mode": "oneshot",
+  "harness": {
+    "lease": "build-test",
+    "mutates_files": true,
+    "timeout_sec": 120,
+    "default_whitelisted": false
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "regex": {"type": "string", "description": "Optional CTest name filter"}
+    },
+    "additionalProperties": false
+  }
+}
