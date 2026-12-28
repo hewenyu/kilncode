@@ -313,6 +313,9 @@ print(json.dumps("done"))""", harness={"mutates_files": False})
         self.cli("--name", "lead", "swarm", "delegate", code=1)
         report = json.loads(outputs(self.api.requests[-1][2])[0])["reports"][0]
         self.assertFalse(report["ok"])
+        worker = self.events(report["actor"])[-1]
+        self.assertEqual(worker["type"], "subagent_result")
+        self.assertEqual(report["risks"], worker["payload"]["risks"])
         self.assertTrue(any("fail_cmd" in r for r in report["risks"]))
 
     def test_daemon_ignores_notification_and_handles_large_request(self):

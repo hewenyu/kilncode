@@ -10,7 +10,8 @@ struct MenuItem {
 const std::vector<MenuItem>& slash_commands();
 int pick_option(const std::string& title, const std::vector<MenuItem>& items, size_t current,
                 const std::function<void()>& tick, bool mark_current = true,
-                const std::vector<std::string>& previous = {}, bool tab_advances = false);
+                const std::vector<std::string>& previous = {}, bool tab_advances = false,
+                size_t highlight = std::string::npos);
 std::string read_field(const std::string& title, const std::function<void()>& tick,
                        bool masked = false, std::string initial = {}, bool* back = nullptr,
                        const std::vector<std::string>& previous = {}, bool* submitted = nullptr);

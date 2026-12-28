@@ -28,6 +28,17 @@ std::string key_slot(const std::string& name, const std::string& url) {
     return "KILNCODE_LOCAL_" + sha256(name + "\n" + url).substr(0, 24);
 }
 
+// Compare the effective destination without adding private endpoint data to the worker frame.
+std::string worker_target(const ModelProfile& m) {
+    return sha256(dump(Json::array({m.name, m.provider, m.origin(), m.base_url, m.model,
+                                    m.auth.endpoint_path, m.auth.append_v1})));
+}
+
+void validate_window(uint32_t limit, double ratio) {
+    if (limit < 64 || limit > 16000000 || !std::isfinite(ratio) || ratio <= 0 || ratio > 1)
+        throw Error("上下文窗口或压缩比例超出范围。");
+}
+
 void bind_key(Json& profile, const std::string& slot) {
     profile["api_key_env"] = slot;
     if (profile.contains("auth")) {
@@ -49,8 +60,7 @@ struct UserConfig {
         lock = lock_file(paths.home / "workspaces" / ".names.lock", LOCK_EX);
         yaml = load_yaml(file);
     }
-    void check_target(const Paths& paths, const ModelProfile& profile) const {
-        Settings current(paths, {}, true);
+    static void check_target(const Settings& current, const ModelProfile& profile) {
         auto it = current.profiles.find(profile.name);
         if (it == current.profiles.end() || it->second.provider != profile.provider ||
             it->second.base_url != profile.base_url || it->second.model != profile.model ||
@@ -99,6 +109,10 @@ std::vector<std::string> discover_models(const std::string& url, const std::stri
 void Settings::expand_providers(Json& layer) {
     Json providers = layer.value("providers", Json::object());
     if (!providers.is_object()) throw Error("providers must be a mapping");
+    for (const auto& [name, provider] : providers.items()) {
+        if (!identifier(name) || !provider.is_object()) throw Error("invalid provider definition");
+        custom_providers.insert(name);
+    }
     layer.erase("providers");
     if (!layer.contains("profiles") || !layer["profiles"].is_object()) return;
     for (auto& [id, profile] : layer.at("profiles").items()) {
@@ -134,7 +148,16 @@ void Settings::expand_providers(Json& layer) {
     }
 }
 
-std::string Settings::save_provider(const ProviderSetup& setup) {
+std::string Settings::catalog_key(const ModelProfile& m) const {
+    if (!custom_providers.contains(m.provider)) throw Error("请在 YAML 中维护此高级配置。");
+    if (!missing_key(m).empty()) throw Error("请先用 /provider 更新 API 密钥。");
+    if (m.auth.kind == "none") return {};
+    if (m.auth.kind != "api_key" || m.auth.primary_env.empty() || m.auth.scheme != "auto")
+        throw Error("自定义认证方式请手动添加模型。");
+    return secrets.at(m.auth.primary_env);
+}
+
+std::string Settings::save_provider(const ProviderSetup& setup, const ModelProfile* existing) {
     UserConfig file(paths);
     Settings global(paths, {}, true);
     std::set<std::string> taken;
@@ -143,21 +166,39 @@ std::string Settings::save_provider(const ProviderSetup& setup) {
             taken.insert(m.provider);
             taken.insert(id);
         }
-    auto name = setup.name;
+    auto name = existing ? existing->provider : setup.name;
     if (name.empty()) {
         name = "custom";
-        for (int n = 2; taken.contains(name); ++n) name = "custom-" + std::to_string(n);
+        for (int n = 2; taken.contains(name) || global.custom_providers.contains(name); ++n)
+            name = "custom-" + std::to_string(n);
     }
-    if (!identifier(name) || taken.contains(name) || file.yaml["providers"].contains(name))
-        throw Error("invalid or duplicate provider name");
-    Json provider = {{"base_url", setup.base_url}, {"protocol", setup.protocol}};
-    if (!setup.key_env.empty()) provider["api_key_env"] = setup.key_env;
-    if (!setup.key.empty()) {
-        if (setup.remember_key) provider["api_key"] = setup.key;
-        else provider["require_key"] = true;
+    Json provider;
+    if (existing) {
+        file.check_target(global, *existing);
+        if (!global.custom_providers.contains(name)) throw Error("提供商已变更，请重新打开配置。");
+        for (const auto& [id, m] : global.profiles)
+            if (m.provider == name &&
+                std::find(setup.models.begin(), setup.models.end(), m.model) != setup.models.end())
+                throw Error("模型列表已在其他会话更新，请重新打开配置。");
+        provider = file.yaml.at("providers").at(name);
+        // A session key follows models from the same confirmed service. Leave
+        // the saved key (or environment variable) in the user file untouched.
+        if (key_sources_.contains(existing->name) && key_sources_.at(existing->name) == "session") {
+            provider.erase("api_key_env");
+            provider["api_key"] = catalog_key(*existing);
+        }
+    } else {
+        if (!identifier(name) || taken.contains(name) || global.custom_providers.contains(name))
+            throw Error("invalid or duplicate provider name");
+        provider = {{"base_url", setup.base_url}, {"protocol", setup.protocol}};
+        if (!setup.key_env.empty()) provider["api_key_env"] = setup.key_env;
+        if (!setup.key.empty()) {
+            if (setup.remember_key) provider["api_key"] = setup.key;
+            else provider["require_key"] = true;
+        }
+        file.yaml["providers"][name] = provider;
+        if (!setup.key.empty()) provider["api_key"] = setup.key;
     }
-    file.yaml["providers"][name] = provider;
-    if (!setup.key.empty()) provider["api_key"] = setup.key;
     Json patch = {{"providers", {{name, provider}}}};
     std::map<std::string, std::string> ids;
     auto add = [&](const std::string& model) {
@@ -190,7 +231,9 @@ std::string Settings::save_provider(const ProviderSetup& setup) {
     staged.load_profiles(patch.at("profiles"));
     for (const auto& [id, definition] : patch.at("profiles").items()) {
         staged.data["profiles"][id] = definition;
-        if (!setup.key.empty() && !setup.remember_key) staged.key_sources_[id] = "session";
+        if ((!setup.key.empty() && !setup.remember_key) ||
+            (existing && key_sources_.contains(existing->name) && key_sources_.at(existing->name) == "session"))
+            staged.key_sources_[id] = "session";
         for (auto role : {"commander", "executor"}) {
             auto& defaults = file.yaml["roles"][role];
             if (defaults.contains("candidates")) defaults["candidates"].push_back(id);
@@ -234,20 +277,20 @@ void add_provider(const Paths& paths, const std::string& name, const std::string
 void Settings::save_default(const std::string& profile, const std::string& effort, const std::string& role) {
     UserConfig file(paths);
     const auto& m = select(role, profile);
-    file.check_target(paths, m);
     const Settings current(paths, {}, true);
+    file.check_target(current, m);
     with_effort(current.select(role, profile), effort);
     set_default(file.yaml["roles"], role, profile, effort);
     file.commit();
+    set_default(data["roles"], role, profile, effort);
 }
 
 void Settings::set_context(uint32_t limit, double ratio, bool persist) {
-    if (limit < 64 || limit > 16000000 || !std::isfinite(ratio) || ratio <= 0 || ratio > 1)
-        throw Error("上下文窗口或压缩比例超出范围。");
+    validate_window(limit, ratio);
     auto& profile = profiles.at(commander);
     if (persist) {
         UserConfig file(paths);
-        file.check_target(paths, profile);
+        file.check_target(Settings(paths, {}, true), profile);
         auto& def = file.yaml["profiles"][profile.name];
         def["context_limit"] = limit;
         def["compact_ratio"] = ratio;
@@ -262,7 +305,7 @@ void Settings::update_provider_key(const ModelProfile& profile, const std::strin
     if (profile.name != commander || profile.base_url != profiles.at(commander).base_url)
         throw Error("配置已变更，请重新选择提供商。");
     UserConfig file(paths);
-    file.check_target(paths, profile);
+    file.check_target(Settings(paths, {}, true), profile);
     auto& config = file.yaml;
     const bool custom = config.contains("providers") && config.at("providers").contains(profile.provider);
     if (remember) {
@@ -285,5 +328,37 @@ void Settings::update_provider_key(const ModelProfile& profile, const std::strin
     staged.rebuild_secret_values();
     if (remember) file.commit();
     *this = std::move(staged);
+}
+
+Json Settings::worker_route(const std::string& name) const {
+    const auto& m = profiles.at(name);
+    const auto source = key_sources_.find(name);
+    return {{"target", worker_target(m)},
+            {"session_key", source != key_sources_.end() && source->second == "session"},
+            {"context_limit", m.context_limit},
+            {"compact_ratio", m.compact_ratio}};
+}
+
+void Settings::restore_worker_route(const std::string& name, const Json& route) {
+    auto it = profiles.find(name);
+    if (it == profiles.end() || route.at("target") != worker_target(it->second))
+        throw Error("执行模型配置已变更，请重新打开会话。");
+    auto& m = it->second;
+    const auto limit = route.at("context_limit").get<uint32_t>();
+    const auto ratio = route.at("compact_ratio").get<double>();
+    validate_window(limit, ratio);
+    m.context_limit = limit;
+    m.compact_ratio = ratio;
+
+    // The existing secrets frame carries the key. A freshly loaded environment-based
+    // or anonymous profile still needs its in-memory binding to that slot restored.
+    if (route.at("session_key").get<bool>()) {
+        const auto slot = key_slot(name, m.base_url);
+        if (!secrets.contains(slot) || secrets.at(slot).empty()) throw Error("缺少本次会话密钥。");
+        auto& def = data["profiles"][name];
+        bind_key(def, slot);
+        m.auth = AuthSpec::parse(name, def);
+        key_sources_[name] = "session";
+    }
 }
 } // namespace kilncode

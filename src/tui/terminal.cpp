@@ -62,6 +62,7 @@ class RawInput {
     void install_tstp() const {
         struct sigaction st{};
         st.sa_handler = handle_sigtstp;
+        st.sa_flags = SA_RESTART;
         sigemptyset(&st.sa_mask);
         sigaction(SIGTSTP, &st, nullptr);
     }
@@ -75,6 +76,9 @@ class RawInput {
         st.sa_handler = handle_sigtstp;
         sc.sa_handler = handle_sigcont;
         sw.sa_handler = handle_sigwinch;
+        // Restart blocked terminal writes. An EINTR would leave std::cerr
+        // in a failed state and suppress every subsequent redraw.
+        st.sa_flags = sc.sa_flags = sw.sa_flags = SA_RESTART;
         sigemptyset(&st.sa_mask);
         sigemptyset(&sc.sa_mask);
         sigemptyset(&sw.sa_mask);
@@ -407,11 +411,14 @@ constexpr int mail_ready = -3;
 int inline_prompt(RawInput& raw, const std::string& title, const Items& items, size_t current,
                   const std::function<bool()>& tick, bool mark_current, std::string& query,
                   bool masked = false, bool can_back = false,
-                  const std::vector<std::string>& completed = {}, bool tab_advances = false) {
+                  const std::vector<std::string>& completed = {}, bool tab_advances = false,
+                  size_t highlight = std::string::npos) {
     InlinePanel panel;
     Menu menu(items);
     menu.filter(query);
-    if (current < items.size()) menu.selected = current;
+    // Backtracking restores the pending choice, while the check mark stays on the active setting.
+    if (highlight < items.size()) menu.selected = highlight;
+    else if (current < items.size()) menu.selected = current;
     const bool picker = !items.empty();
     const std::string prefix = picker ? "筛选  " : "› ";
     size_t cursor = query.size();
@@ -448,7 +455,10 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
                 active = menu.rows(rows, size.rows - 3 - shown, size.cols, mark_current ? current : items.size());
             if (!warning.empty()) rows.push_back(warning);
             else if (!picker) {
-                if (masked) rows.emplace_back(can_back ? "Enter 下一步 · Esc 返回 · Ctrl+C 取消" : "Enter 确认 · Esc 取消");
+                if (masked && can_back)
+                    rows.emplace_back(size.cols >= 38 ? "Enter 下一步 · Esc 返回 · Ctrl+C 取消"
+                                                      : "Enter  Esc 返回  Ctrl+C 取消");
+                else if (masked) rows.emplace_back("Enter 确认 · Esc 取消");
                 else if (can_back) rows.emplace_back("Enter / Tab 下一步 · Esc 返回 · Shift+Tab 上一步 · Ctrl+C 取消");
                 else rows.emplace_back("Enter / Tab 下一步 · Esc 取消");
             } else rows.push_back(size.cols >= 34 ? "↑↓ 选择 · Enter 确认 · Esc 返回" : "↑↓ 选择 · Enter · Esc");
@@ -523,7 +533,7 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
 
 int pick_option(const std::string& title, const std::vector<MenuItem>& items, size_t current,
                 const std::function<void()>& tick, bool mark_current,
-                const std::vector<std::string>& previous, bool tab_advances) {
+                const std::vector<std::string>& previous, bool tab_advances, size_t highlight) {
     if (items.empty()) return -1;
     RawInput raw;
     std::string query;
@@ -532,7 +542,7 @@ int pick_option(const std::string& title, const std::vector<MenuItem>& items, si
         return false;
     };
     return inline_prompt(raw, title, items, current, update, mark_current, query,
-                         false, false, previous, tab_advances);
+                         false, false, previous, tab_advances, highlight);
 }
 
 std::string read_field(const std::string& title, const std::function<void()>& tick,
@@ -785,12 +795,12 @@ struct Terminal::Frame {
     std::optional<Menu> tasks;
     bool menu_paste = false;
 
-    void open_tasks(bool queued) {
+    void open_tasks(bool unsent) {
         static const Items all{{"cancel", "1. 取消任务", "停止当前任务，留在会话中"},
                                {"background", "2. 后台运行", "退出终端，任务继续运行"},
                                {"exit", "3. 退出", "停止当前任务并退出"}};
-        static const Items local{all.front(), {"exit", "2. 退出", all.back().description}};
-        tasks.emplace(queued ? local : all);
+        static const Items local{all.front(), {"exit", "2. 退出并丢弃未发消息", ""}};
+        tasks.emplace(unsent ? local : all);
         tasks->filter("");
     }
 
@@ -900,6 +910,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     auto& [pasting, overflow, paste_cr, paste_room, paste] = paste_state_;
     std::string status, query;
     auto& text = input_.text;
+    auto browsing_draft = [&] { return position_ < history_.size() && !draft_.text.empty(); };
     auto slash = [&] {
         return !running && !help && !dismissed && text.starts_with('/') &&
                text.find_first_of(" \t\n") == std::string::npos;
@@ -948,7 +959,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             if (size.rows >= 3) rows.emplace_back("任务仍在运行");
             int active = frame.tasks->rows(rows, std::max(1, size.rows - 2), size.cols);
             if (int(rows.size()) < size.rows)
-                rows.emplace_back("↑↓ 选择 · Enter 确认 · Esc 返回");
+                rows.emplace_back(size.cols >= 38 ? "↑↓ 或数字选择 · Enter 确认 · Esc 返回"
+                                                   : "↑↓/数字  Enter 确认  Esc 返回");
             panel.show(rows, size, active, 0, active);
             return;
         }
@@ -988,11 +1000,14 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         }
         if (!frame.notice.empty() && int(rows.size()) + 2 < size.rows)
             rows.push_back(frame.notice);
-        if (!displaced_.text.empty() && int(rows.size()) + 2 < size.rows)
-            rows.emplace_back("原草稿已保留 · 重新排队或发送后恢复");
+        if ((!displaced_.text.empty() || (text.empty() && browsing_draft())) &&
+            int(rows.size()) + 2 < size.rows)
+            rows.emplace_back(text.empty() ? "原草稿已保留 · Ctrl+D 恢复"
+                                           : "原草稿已保留 · 重新排队或发送后恢复");
         if (has_queued() && int(rows.size()) + 2 < size.rows) {
             auto count = std::to_string(queued_.size()) + " 条";
-            rows.push_back((queue_paused_ ? "队列已暂停 " : "已排队 ") + count + " · Shift+← 或 Alt+↑ 取回编辑");
+            rows.push_back((queue_paused_ ? "队列已暂停 " : "已排队 ") + count +
+                           (queue_paused_ ? " · 退出会丢弃" : "") + " · Shift+← 或 Alt+↑ 取回编辑");
             if (int(rows.size()) + 4 < size.rows) rows.push_back("  ↳ " + queued_.back().expand(true));
         }
         const int offset = int(rows.size());
@@ -1124,6 +1139,10 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             if (key == "\033") frame.tasks.reset();
             else if (key == "\033[A") choices.move(false);
             else if (key == "\033[B" || key == "\t") choices.move(true);
+            // The same number can mean background or exit. Only Enter commits.
+            else if (key.size() == 1 && key[0] >= '1' && key[0] <= '9' &&
+                     size_t(key[0] - '1') < choices.items.size())
+                choices.selected = size_t(key[0] - '1');
             else if (key == "\r" || key == "\n") {
                 const auto& selected = choices.items[choices.selected].value;
                 if (selected == "background") return Input::Background;
@@ -1139,13 +1158,23 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             continue;
         }
         if (running && key == "\003" && text.empty() && !pasting && !overflow) {
-            frame.open_tasks(has_queued());
+            frame.open_tasks(has_queued() || !displaced_.text.empty() || browsing_draft());
             dirty = true;
             continue;
         }
         if (running && (key == "\003" || (!pasting && key == "\033"))) {
             paste_state_ = {};
             return Input::Exit;
+        }
+        if (!pasting && !help && text.empty() && (key == "\004" || key == "\003") &&
+            (browsing_draft() || !displaced_.text.empty())) {
+            if (browsing_draft()) {
+                position_ = history_.size();
+                input_ = std::move(draft_);
+                cursor_ = draft_cursor_;
+            } else reset();
+            dirty = true;
+            continue;
         }
         if (!pasting && !help && key == "\004" && text.empty()) return Input::Exit;
         if (key == "\003") {

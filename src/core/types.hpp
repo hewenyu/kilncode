@@ -103,11 +103,15 @@ struct Settings {
     void set_permission(const std::string& name);
     std::string missing_key(const ModelProfile& profile) const;
     bool configured() const { return !commander.empty(); }
-    std::string save_provider(const ProviderSetup& setup);
+    std::set<std::string> custom_providers;
+    std::string save_provider(const ProviderSetup& setup, const ModelProfile* existing = nullptr);
+    std::string catalog_key(const ModelProfile& profile) const;
     void save_default(const std::string& profile, const std::string& effort,
                       const std::string& role = "commander");
     void set_context(uint32_t limit, double ratio, bool persist);
     void update_provider_key(const ModelProfile& profile, const std::string& key, bool remember_key);
+    Json worker_route(const std::string& name) const;
+    void restore_worker_route(const std::string& name, const Json& route);
     bool project_pins(const std::string& role) const { return project_candidates_.contains(role); }
     TransportOptions wire(const ModelProfile& profile, const Pump& pump = {}) const;
     std::string clean(std::string text) const;

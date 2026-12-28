@@ -34,13 +34,31 @@ class Foreground {
         target = child;
         struct sigaction relay{};
         sigemptyset(&relay.sa_mask);
+        sigaddset(&relay.sa_mask, SIGCHLD);
         relay.sa_handler = [](int sig) {
             int saved = errno;
             if (target > 0) kill(target, sig == SIGINT ? SIGUSR1 : sig);
             errno = saved;
         };
-        for (auto sig : {SIGINT, SIGTERM, SIGHUP, SIGWINCH, SIGCONT})
+        for (auto sig : {SIGINT, SIGTERM, SIGHUP, SIGWINCH, SIGTSTP, SIGCONT})
             sigaction(sig, &relay, nullptr);
+        // The shell waits on this PID. Let the editor restore the terminal
+        // before reporting a stop, for both Ctrl+Z and a direct SIGTSTP.
+        struct sigaction stopped{};
+        sigfillset(&stopped.sa_mask);
+        stopped.sa_handler = [](int) {
+            // Darwin's siginfo.si_status can be zero for a tty stop. Inspect
+            // the job status directly, without waiting or replaying SIGSTOP.
+            int saved = errno, status;
+            pid_t pid = target;
+            if (pid > 0 && waitpid(pid, &status, WNOHANG | WUNTRACED) == pid) {
+                if (!WIFSTOPPED(status))
+                    _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+                if (WSTOPSIG(status) == SIGTSTP) kill(getpid(), SIGSTOP);
+            }
+            errno = saved;
+        };
+        sigaction(SIGCHLD, &stopped, nullptr);
         pthread_sigmask(SIG_SETMASK, &mask, nullptr);
         char request;
         while ((request = receive(fd)) == 'S') send(fd, 'S');
@@ -70,7 +88,7 @@ class Foreground {
         // watchdog inherits this mask and never consumes UI signals.
         sigset_t blocked, mask;
         sigemptyset(&blocked);
-        for (auto sig : {SIGINT, SIGUSR1, SIGTERM, SIGHUP, SIGWINCH, SIGCONT, SIGTSTP})
+        for (auto sig : {SIGINT, SIGUSR1, SIGTERM, SIGHUP, SIGWINCH, SIGCONT, SIGTSTP, SIGCHLD})
             sigaddset(&blocked, sig);
         if (pthread_sigmask(SIG_BLOCK, &blocked, &mask) != 0) return;
         pid_t pid = fork();
@@ -877,7 +895,7 @@ int Corps::run() {
     }
     finish();
     if (interactive_ && !terminating && !code)
-        std::cerr << "  已退出 · 继续会话请运行 kilncode resume " << opt_.id << "\n";
+        std::cerr << "  已退出 · 继续会话请运行\n  kilncode resume " << opt_.id << "\n";
     return code;
 }
 

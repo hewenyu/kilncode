@@ -130,11 +130,10 @@ bool read_proc_info(pid_t pid, ProcInfo& out) {
 #endif
 }
 
-bool is_descendant(pid_t ancestor, pid_t target, bool allow_target_zombie) {
+// Use the same snapshot for PGID and parentage. A short-lived shell may be
+// reaped between two lookups, even while its group_closed frame is in flight.
+bool is_descendant(pid_t ancestor, pid_t target, const ProcInfo& first) {
     if (ancestor <= 1 || target <= 1 || target == ancestor) return false;
-    ProcInfo first{};
-    if (!read_proc_info(target, first)) return false;
-    if (!allow_target_zombie && first.zombie) return false;
     pid_t cur = first.ppid;
     for (int depth = 0; depth < 64 && cur > 1; ++depth) {
         if (cur == ancestor) return true;
@@ -151,7 +150,7 @@ bool verified_group_target(pid_t worker_pid, pid_t group, uint64_t expected_star
     ProcInfo info{};
     if (!read_proc_info(group, info) || info.zombie) return false;
     if (info.pgid != group || info.start_us != expected_start) return false;
-    if (worker_pid > 0) return is_descendant(worker_pid, group, false);
+    if (worker_pid > 0) return is_descendant(worker_pid, group, info);
     // Worker already exited and was reaped; matching the exact start timestamp and PGID
     // verifies this is the same process instance already validated as worker's descendant.
     return true;
@@ -440,6 +439,7 @@ int run_wave_worker(int fd) {
         child.timeout = u.value("timeout", cfg.timeout);
         child.channel = fd;
 
+        cfg.restore_worker_route(child.profile, u.at("route"));
         cfg.assign("commander", commander, commander_effort);
         cfg.assign("executor", child.profile, child.effort);
 
@@ -610,7 +610,7 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                     if (job.pid <= 0) continue;
                     ProcInfo info{};
                     if (read_proc_info(group, info)) {
-                        if (info.pgid != group || !is_descendant(job.pid, group, true)) {
+                        if (info.pgid != group || !is_descendant(job.pid, group, info)) {
                             job.link = Fd();
                             if (!cleanup) job.cancel("invalid executor process group");
                             break;
@@ -768,6 +768,7 @@ void WaveScheduler::spawn_wave_jobs(WaveContext& ctx) {
         Json unit_json = {{"name", u.name},
                           {"actor", u.actor},
                           {"profile", u.profile},
+                          {"route", cfg.worker_route(u.profile)},
                           {"effort", u.effort},
                           {"task", u.task},
                           {"system", u.system},

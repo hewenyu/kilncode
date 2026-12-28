@@ -117,11 +117,11 @@ Type `/` to open the command list and keep typing to filter. Use ↑↓ to selec
 
 | Action | Keys and commands |
 | --- | --- |
-| Configure your session | `/provider` manages connections and keys. `/model` selects a model and effort by role. `/window` sets the context window and compaction threshold. Apply changes to this session or save defaults. |
+| Configure your session | `/provider` manages connections and keys. Select a provider to refresh its models or add an ID manually. `/model` selects a model and effort by role. `/window` sets the context window and compaction threshold. Apply changes to this session or save defaults. |
 | Mention files or peers | Type `@` and part of a name. Use ←→ to filter, ↑↓ to select and Tab or Enter to insert. Files insert a relative path. A line starting with `@name instruction` sends work to that peer. |
 | Edit a draft | Press `?` on an empty prompt or Ctrl+G while editing for shortcuts. Alt+Enter inserts a line. Long pastes collapse to a line count. Ctrl+R searches history, Ctrl+W cuts a word and Ctrl+Y restores it. |
 | Queue a follow-up | Type during a response and press Tab to queue. Shift+← or Alt+↑ recalls the most recent item for editing. Cancellation, failure or a route change pauses automatic sending. |
-| Manage a running request | Esc interrupts it. Ctrl+C with an empty prompt opens a menu to cancel, continue in the background or exit. Backgrounding is unavailable while messages are queued. Ctrl+C with a draft interrupts the request and keeps the draft. |
+| Manage a running request | Esc interrupts it. Ctrl+C with an empty prompt opens a menu to cancel, continue in the background or exit. Numbers move the selection. Press Enter to confirm. Queued messages and saved drafts keep the task in the foreground. Ctrl+C with a draft interrupts the request and keeps the draft. |
 | Leave an idle session | **Press Ctrl+C twice**, or press Ctrl+D on an empty prompt. With a draft, the first Ctrl+C clears it. Exact lines `/exit`, `/quit`, `exit`, `quit`, `exit()` and `quit()` also exit locally. |
 
 Use `kilncode ls --all` to inspect sessions. Once `dev` is offline, run `kilncode resume dev` to continue. See [terminal controls](docs/control.md) for more.
