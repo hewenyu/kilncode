@@ -66,9 +66,14 @@ function resolveBinary() {
 }
 
 const binPath = resolveBinary();
-const child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
+let child = null;
+const earlySignals = [];
 
 const forward = (sig) => () => {
+  if (!child) {
+    earlySignals.push(sig);
+    return;
+  }
   if (child.exitCode === null && child.signalCode === null) {
     try {
       child.kill(sig);
@@ -83,6 +88,8 @@ const onHup = forward("SIGHUP");
 process.on("SIGINT", onInt);
 process.on("SIGTERM", onTerm);
 process.on("SIGHUP", onHup);
+
+child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
 
 child.on("error", (err) => {
   console.error(`kilncode: failed to launch ${binPath}: ${err.message}`);
@@ -106,3 +113,8 @@ child.on("exit", (code, signal) => {
   }
   process.exit(code ?? 1);
 });
+
+for (const sig of earlySignals) {
+  forward(sig)();
+}
+earlySignals.length = 0;
