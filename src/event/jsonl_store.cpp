@@ -25,24 +25,7 @@ Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& pa
                 throw Error("inconsistent canonical event sequence");
             account(row);
         }
-        // Preserve an incomplete crash tail before repairing the append boundary.
-        if (fs::file_size(path) > offset) {
-            std::string tail;
-            char bytes[16384];
-            for (;;) {
-                auto got = pread(fd_.get(), bytes, sizeof(bytes), off_t(offset + tail.size()));
-                if (got < 0) system_error("read incomplete event");
-                if (!got) break;
-                tail.append(bytes, static_cast<size_t>(got));
-            }
-            Fd saved(open((path.string() + "." + new_id() + ".partial").c_str(),
-                          O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
-            if (!saved) system_error("save crash tail");
-            write_all(saved.get(), tail);
-            fsync(saved.get());
-            if (ftruncate(fd_.get(), static_cast<off_t>(offset)) != 0)
-                system_error("repair incomplete final event");
-        }
+        if (fs::file_size(path) > offset) preserve_line_tail(fd_.get(), path, offset);
         committed_offset_ = offset;
     }
 }

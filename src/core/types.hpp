@@ -120,8 +120,10 @@ bool identifier(std::string_view id);
 void check_id(std::string_view id);
 std::string state_name(CorpsState state);
 Json load_json(const fs::path& path, Json fallback = Json::object(), bool follow_symlink = false);
-void atomic_json(const fs::path& path, const Json& data);
-void append_line(const fs::path& path, const Json& row);
+void atomic_json(const fs::path& path, const Json& data, bool sync = false);
+uint64_t complete_lines_size(const fs::path& path);
+void preserve_line_tail(int fd, const fs::path& path, off_t offset);
+void append_line(const fs::path& path, const Json& row, bool sync = false);
 Fd lock_file(const fs::path& path, int mode, const Pump& pump = {});
 std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,
                                                           size_t limit = SIZE_MAX);
