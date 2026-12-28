@@ -23,10 +23,12 @@ class Child {
     bool alive();
     void detach_in_fork() noexcept;
     void stop();
-    Result communicate(const std::string& input, bool daemon, int timeout, const Pump& pump);
+    Result communicate(const std::string& input, bool daemon, int timeout, const Pump& pump,
+                       const std::function<std::string(std::string)>& clean = {});
     int pid() const { return pid_; }
 };
-Result execute_shell(const Json& args, const Pump& pump, int unit_channel);
+Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
+                     const std::function<std::string(std::string)>& clean = {});
 std::string lease_for(const std::string& command);
 Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
 
@@ -70,6 +72,7 @@ class Harness {
     Harness(const Settings& cfg, std::string actor, std::string session = {});
     std::string instructions() const { return files_.instructions(); }
     std::string checked(const std::string& path) const;
+    fs::path checked_read_target(const Json& raw) const;
     std::string read(const Json& args);
     Result edit(const Json& args);
     Result track(const std::string& name, const std::function<Result()>& invoke);

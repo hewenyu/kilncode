@@ -75,7 +75,7 @@ struct Settings {
     PermissionMode permission = PermissionMode::Full;
     int slots = 4, unit_turns = 25, timeout = 300, attempts = 5, base_delay = 1000,
         max_delay = 16000;
-    explicit Settings(Paths p);
+    explicit Settings(Paths p, std::string cli_permission = {});
     const ModelProfile& select(const std::string& role, const std::string& name) const;
     void assign(const std::string& role, const std::string& name, std::string effort = {});
     void choose(const std::string& role, const std::string& name, std::string effort = {});

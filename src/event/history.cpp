@@ -39,10 +39,15 @@ void print(const Json& data, bool json) {
             std::cout << dump(item) << "\n";
 }
 Json resolve(const Paths& p, const std::string& actor) {
-    for (const auto& file : session_files(p)) {
-        if (file.at("actor") == actor ||
-            (actor == "last" && file.at("actor") == file.at("corps_id")))
-            return lines(file.at("file").get<std::string>());
+    auto files = session_files(p);
+    for (const auto& file : files) {
+        if (file.at("actor") == actor) return lines(file.at("file").get<std::string>());
+    }
+    if (actor == "last") {
+        for (const auto& file : files) {
+            if (file.at("actor") == file.at("corps_id"))
+                return lines(file.at("file").get<std::string>());
+        }
     }
     throw Error("session not found in this workspace: " + actor);
 }

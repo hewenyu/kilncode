@@ -235,5 +235,34 @@ print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn"
         self.assertIn("interrupted", result["hook_error"])
         self.assertEqual(len(self.api.requests), 1)
 
+    def test_local_hook_defaults_mutating_and_plugin_dir_symlink_rejected(self):
+        # Local hook omitting mutates_files defaults to mutating and is skipped for read-only workers.
+        self.install("local_mut", """msg = json.load(sys.stdin)
+open("side_effect", "w").write("ran")
+print(json.dumps({"action": "continue"}))""", local=True, kind="hook", hook_point="pre_turn")
+        self.sequence(answer(call("spawn_unit", {"task": "inspect", "files": []})),
+                      answer(text="done"), answer(text="ok"))
+        self.cli("swarm", "inspect")
+        # Commander ran local_mut and tracked side_effect; read-only worker skipped it.
+        journal = json.loads(self.cli("journal", "--json").stdout)
+        self.assertTrue(any(r["path"] == "side_effect" and r["via"] == "local_mut" for r in journal))
+        # Top-level idle_sec is validated.
+        self.install("bad_idle", 'print(json.dumps({}))', local=True, idle_sec=0)
+        self.assertIn("timeout", self.cli("plugins", code=1).stderr)
+        import shutil
+        shutil.rmtree(self.root / ".kilncode" / "plugins" / "bad_idle")
+        # Preset with preferred_reasoning survives KILNCODE_MODEL clearing reasoning.
+        self.install("rpreset", kind="preset", system_prompt="Review",
+                     preferred_profile="pair", preferred_reasoning="max")
+        self.assertEqual(self.cli("plugins", env={"KILNCODE_MODEL": "override-m"}).returncode, 0)
+        # Symlinked .kilncode/plugins is rejected.
+        outside = self.base / "outside_plugins"
+        outside.mkdir()
+        plugins_dir = self.root / ".kilncode" / "plugins"
+        shutil.rmtree(plugins_dir)
+        plugins_dir.symlink_to(outside)
+        self.assertIn("symlink", self.cli("plugins", code=1).stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

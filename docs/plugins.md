@@ -50,7 +50,7 @@ printf '%s\n' '{"regex":"^kernel$"}' | examples/plugins/ctest_summary/run.py
 
 - 标准输出用来传递 JSON，限 1 MiB。诊断信息写到标准错误，超过 16 KiB 时工具事件带 `stderr_truncated=true`，不会截断有效的协议响应。
 - `harness.timeout_sec` 控制单次运行时间。常驻插件首次调用时启动，`harness.idle_sec` 默认为 60 秒。超时、协议错误、重载和所属兵团退出都会清理相应进程。
-- `harness.lease` 可为 `git-write`、`pkg-install`、`build-test`。修改文件的插件要声明 `mutates_files: true`。工具默认扫描改动，钩子默认不扫描。全局安装的工具可声明 `default_whitelisted: true`。项目覆盖不会自动继承全局放行。
+- `harness.lease` 可为 `git-write`、`pkg-install`、`build-test`。修改文件的插件要声明 `mutates_files: true`。工具与工作区本地钩子默认扫描改动，全局钩子默认不扫描。全局安装的工具可声明 `default_whitelisted: true`。项目覆盖不会自动继承全局放行。
 - `hook_point` 可为 `pre_turn`、`pre_tool`、`post_file_edit` 或 `on_corps_msg`。前置钩子可以阻止后续操作。后置钩子作用于已经完成的改动，失败不会抹掉已写入的文件。工具结果保留 `changed=true`、原操作状态 `operation_status`、路径列表 `changes` 和后置错误 `hook_error`。先检查后处理，避免重复编辑。
 - 可写的 `on_corps_msg` 钩子按每条消息单独记账。可用 `corps_msg_in.operation_id` 对照账本中的 `turn_id`，再按该编号回滚。由指令触发的新任务有自己的轮次。
 - 执行者只在指定的候选池内选择模型。传入 `files` 后移除 Shell 和可能改文件的插件，同时跳过声明 `mutates_files: true` 的钩子。只读插件还需要由模板明确允许。`allowed_tools` 不能给执行者增加递归派工或跨兵团发令权限。

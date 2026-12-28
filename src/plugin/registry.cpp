@@ -12,8 +12,22 @@ bool reserved_tool(std::string_view name) {
 void Registry::reload() {
     std::map<std::string, Plugin> merged;
     for (bool local : {false, true}) {
-        auto dir = (local ? cfg_.paths.root / ".kilncode" : cfg_.paths.home) / "plugins";
-        if (!fs::exists(dir)) continue;
+        auto base = local ? cfg_.paths.root / ".kilncode" : cfg_.paths.home;
+        if (local) {
+            std::error_code ec;
+            auto st = fs::symlink_status(base, ec);
+            if (!ec && fs::is_symlink(st))
+                throw Error("workspace .kilncode directory must not be a symlink");
+        }
+        auto dir = base / "plugins";
+        {
+            std::error_code ec;
+            auto st = fs::symlink_status(dir, ec);
+            if (ec) continue;
+            if (local && fs::is_symlink(st))
+                throw Error("workspace plugins directory must not be a symlink");
+            if (!fs::is_directory(st)) continue;
+        }
         std::set<std::string> in_layer;
         for (auto& entry : fs::directory_iterator(dir)) {
             if (entry.is_symlink() || !entry.is_directory() ||
@@ -37,7 +51,8 @@ void Registry::reload() {
                     m.at("allowed_tools").get<std::vector<std::string>>();
                 if (m.contains("preferred_profile")) {
                     const auto& p = cfg_.select("executor", m.at("preferred_profile"));
-                    with_effort(p, m.value("preferred_reasoning", ""));
+                    auto pref = m.value("preferred_reasoning", "");
+                    if (!pref.empty() && p.reasoning.supported()) with_effort(p, pref);
                 }
             } else {
                 if (kind == "hook") {
@@ -61,7 +76,8 @@ void Registry::reload() {
                 plugin.executable = exe;
                 auto h = m.value("harness", Json::object());
                 auto timeout = h.value("timeout_sec", 60);
-                if (timeout < 1 || timeout > 86400 || h.value("idle_sec", 60) < 1)
+                auto idle = h.value("idle_sec", m.value("idle_sec", 60));
+                if (timeout < 1 || timeout > 86400 || idle < 1 || idle > 86400)
                     throw Error("invalid plugin timeout");
                 auto lease = h.value("lease", "");
                 if (!lease.empty() && lease != "git-write" && lease != "pkg-install" &&
@@ -98,6 +114,18 @@ std::string Registry::fingerprint(const std::string& name) const {
     // A local override or changed executable must not inherit an earlier approval.
     return sha256(p.executable.string() + "\n" + dump(p.manifest) + "\n" +
                   sha256(slurp(p.executable, 64 * 1024 * 1024)));
+}
+
+std::string Registry::executable_preview(const std::string& name) const {
+    auto it = items_.find(name);
+    if (it == items_.end() || it->second.executable.empty()) return {};
+    try {
+        auto text = slurp(it->second.executable, 65536, false);
+        if (text.find('\0') != std::string::npos) return "(binary executable)";
+        return clip(text, 4000);
+    } catch (const std::exception&) {
+        return "(binary or unreadable executable)";
+    }
 }
 
 Json Registry::list() const {
@@ -160,7 +188,8 @@ Result Registry::invoke(const std::string& name, const Json& args, const Pump& p
     if (!item.daemon) item.daemon = std::make_unique<Child>(argv, false, unit_channel_);
     item.busy = true;
     try {
-        auto result = item.daemon->communicate(dump(input) + "\n", rpc, timeout, pump);
+        auto clean = [this](std::string s) { return cfg_.clean(std::move(s)); };
+        auto result = item.daemon->communicate(dump(input) + "\n", rpc, timeout, pump, clean);
         item.busy = false;
         item.last = Clock::now();
         if (!rpc || result.status != "ok") item.daemon.reset();

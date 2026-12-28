@@ -16,7 +16,8 @@ int64_t mtime(const struct stat& st) {
 #endif
     return int64_t(t.tv_sec) * 1000000000LL + t.tv_nsec;
 }
-std::string patch(const std::string& name, const Version& a, const Version& b) {
+std::string patch(const std::string& name, const Version& a, const Version& b,
+                  const std::function<std::string(std::string)>& clean = {}) {
     std::string out = "--- " + (a.present() ? "a/" + name : "/dev/null") + "\n+++ " +
                       (b.present() ? "b/" + name : "/dev/null") + "\n";
     if (a.hash == "unknown" || b.hash == "unknown") return out + "[file version unavailable]";
@@ -35,8 +36,9 @@ std::string patch(const std::string& name, const Version& a, const Version& b) {
     while (suffix && suffix < a.text.size() && a.text[a.text.size() - suffix - 1] != '\n')
         --suffix;
     auto add = [&](const std::string& s, char mark) {
-        std::istringstream input(
-            clip(std::string_view(s).substr(start, s.size() - start - suffix), 3500));
+        std::string slice = s.substr(start, s.size() - start - suffix);
+        if (clean) slice = clean(std::move(slice));
+        std::istringstream input(clip(slice, 3500));
         std::string l;
         while (std::getline(input, l))
             out += mark + l + "\n";
@@ -184,6 +186,13 @@ std::string Harness::checked(const std::string& path) const {
     return rel;
 }
 
+fs::path Harness::checked_read_target(const Json& raw) const {
+    if (!raw.is_string()) throw Error("expected a relative file path");
+    auto s = raw.get<std::string>();
+    if (s.find_first_of("\r\n") != s.npos) throw Error("expected a relative file path");
+    return files_.checked(s);
+}
+
 Version Harness::snapshot(const std::string& path, bool text_only) const {
     auto file = cfg_.paths.root / path;
     struct stat st{};
@@ -264,8 +273,9 @@ std::string Harness::conflict(const std::string& path, const Version& a, const V
         if (it->at("after_hash") == b.hash) who = it->at("actor");
         break;
     }
+    auto clean = [this](std::string s) { return cfg_.clean(std::move(s)); };
     return "CAS conflict: " + path + "; last_actor=" + who + "; re-read before editing\n" +
-           cfg_.clean(patch(path, a, b));
+           cfg_.clean(patch(path, a, b, clean));
 }
 
 Json Harness::prepare(const std::string& path, const Version& a, const Version& b,
@@ -276,6 +286,7 @@ Json Harness::prepare(const std::string& path, const Version& a, const Version& 
         keep(cfg_.paths.space / "objects", a);
         keep(cfg_.paths.space / "objects", b);
     }
+    auto clean = [this](std::string s) { return cfg_.clean(std::move(s)); };
     Json row = {{"actor", actor_},
                 {"session_id", session_id},
                 {"turn_id", turn_id},
@@ -286,7 +297,7 @@ Json Harness::prepare(const std::string& path, const Version& a, const Version& 
                 {"after_hash", b.hash},
                 {"before_mode", a.mode},
                 {"after_mode", b.mode},
-                {"patch", cfg_.clean(patch(path, a, b))},
+                {"patch", cfg_.clean(patch(path, a, b, clean))},
                 {"reversible", can_undo}};
     cfg_.scrub(row);
     return row;

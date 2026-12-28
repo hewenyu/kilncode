@@ -6,7 +6,7 @@
   "mode": "oneshot",
   "harness": {
     "lease": "build-test",
-    "mutates_files": true,
+    "mutates_files": false,
     "timeout_sec": 120,
     "default_whitelisted": false
   },
