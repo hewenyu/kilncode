@@ -19,6 +19,7 @@ int64_t mtime(const struct stat& st) {
 std::string patch(const std::string& name, const Version& a, const Version& b) {
     std::string out = "--- " + (a.present() ? "a/" + name : "/dev/null") + "\n+++ " +
                       (b.present() ? "b/" + name : "/dev/null") + "\n";
+    if (a.hash == "unknown" || b.hash == "unknown") return out + "[file version unavailable]";
     if (!a.stored || !b.stored) return out + "[binary or oversized change]";
     size_t start = 0;
     while (start < std::min(a.text.size(), b.text.size()) && a.text[start] == b.text[start])
@@ -317,9 +318,11 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
     }
     auto offset = complete_lines_size(journal);
     atomic_json(pending, {{"offset", offset}, {"change", row}}, true);
+    std::error_code cleanup;
     try {
         if (after.present())
-            files_.write_checked(path, before.present() ? &before.text : nullptr, after.text);
+            cleanup = files_.write_checked(path, before.present() ? &before.text : nullptr,
+                                           after.text);
         else
             files_.remove_checked(path, before.text);
     } catch (...) {
@@ -347,7 +350,17 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
     } catch (const std::exception& e) {
         return {"File changed, journal pending for " + path + ": " + e.what(), "error", true};
     }
-    if (mutation) mutation(row);
+    try {
+        if (mutation) mutation(row);
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const std::exception& e) {
+        return {"File journaled, session update failed for " + path + ": " + e.what(),
+                "error", true};
+    }
+    if (cleanup)
+        return {"Created " + path + ", temporary link cleanup failed: " + cleanup.message(),
+                "error", true};
     return {std::string(after.present() ? "Updated " : "Deleted ") + path, "ok", true};
 }
 

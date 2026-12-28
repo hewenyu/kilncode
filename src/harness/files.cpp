@@ -103,13 +103,13 @@ void Files::remove_checked(const fs::path& path, const std::string& before) {
     if (unlinkat(dir.get(), relative.filename().c_str(), 0) < 0) system_error("delete file");
 }
 
-void Files::write_checked(const fs::path& path, const std::string* expected,
-                          const std::string& after) {
+std::error_code Files::write_checked(const fs::path& path, const std::string* expected,
+                                     const std::string& after) {
     auto name = path.filename();
     bool exists = expected != nullptr;
     if (after.size() > file_limit || after.find('\0') != after.npos)
         throw Error("expected text up to 1 MiB");
-    if (exists && *expected == after) return;
+    if (exists && *expected == after) return {};
     auto dir = directory(root_, path.parent_path(), !exists);
     const auto tmp = ".kiln-write-" + std::to_string(std::random_device{}());
     Fd file(openat(dir.get(), tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644));
@@ -128,11 +128,12 @@ void Files::write_checked(const fs::path& path, const std::string* expected,
         } else {
             if (linkat(dir.get(), tmp.c_str(), dir.get(), name.c_str(), 0) < 0)
                 system_error("create file");
-            if (unlinkat(dir.get(), tmp.c_str(), 0) < 0) system_error("remove temporary link");
+            if (unlinkat(dir.get(), tmp.c_str(), 0) < 0) return {errno, std::generic_category()};
         }
     } catch (...) {
         unlinkat(dir.get(), tmp.c_str(), 0);
         throw;
     }
+    return {};
 }
 }
