@@ -76,6 +76,11 @@ class Harness {
     std::string instructions() const { return files_.instructions(); }
     std::string checked(const std::string& path) const;
     fs::path checked_read_target(const Json& raw) const;
+    void forget_reads() {
+        seen_pos_.clear();
+        seen_order_.clear();
+        seen_.clear();
+    }
     Result read(const Json& args);
     Result edit(const Json& args);
     Result track(const std::string& name, const std::function<Result()>& invoke);

@@ -1,6 +1,7 @@
 #include "corps/commander.hpp"
 #include "protocol/protocol.hpp"
 #include "tui/terminal.hpp"
+#include "tui/screen.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
@@ -14,6 +15,7 @@ const std::vector<MenuItem>& slash_commands() {
         {"/model", "/model [模型] [强度]", "选择主力与执行模型、推理强度"},
         {"/provider", "/provider [提供商]", "选择提供商、添加地址或更新密钥"},
         {"/window", "/window [角色]", "设置上下文窗口与自动压缩比例"},
+        {"/clear", "/clear", "清屏并开始新对话，保留历史和文件"},
         {"/help", "/help", "查看命令与用法"},
         {"/exit", "/exit", "退出会话"},
         {"/effort", "/effort [强度]", "调整推理强度"},
@@ -188,7 +190,8 @@ Json Corps::switch_route(const Json& req, bool announce) {
                     {"adjusted", adjusted}};
     log_->append("model_switch", payload, nullptr, &after);
     if (announce)
-        std::cerr << "\n  " << role << "  " << after.name << " (" << after.reasoning_level.value_or("-")
+        std::cerr << "\n  " << (role == "commander" ? "主力模型" : "执行模型")
+                  << "  " << after.name << " (" << after.reasoning_level.value_or("-")
                   << ") · 仅本次会话" << (adjusted ? " · 已自动对齐新模型的思考等级" : "") << "\n";
     if (announce && interactive_ && role == "commander") {
         if (auto key = cfg_.missing_key(after); !key.empty())
@@ -282,6 +285,7 @@ void Corps::pulse() {
             }
         }
     }
+    if (terminal_) terminal_->refresh_screen();
 }
 
 void Corps::check() {
@@ -505,6 +509,11 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
     ProviderSetup setup;
     enum class Step { Address, Key, Model, Manual, Effort, Executor, Limits, Confirm };
     Step step = Step::Address;
+    using Stage = SessionScreen::Setup;
+    struct Guide {
+        SessionScreen* view = SessionScreen::current();
+        ~Guide() { if (view) view->setup = Stage::None; }
+    } guide;
     bool separate = false, worker = false, back_to_ratio = false;
     const std::vector<MenuItem> protocols = {{"responses", "OpenAI Responses", "/responses"},
                                              {"messages", "Anthropic Messages", "/messages"}};
@@ -513,6 +522,12 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
                                          {"medium", "medium", "平衡速度与推理"},
                                          {"high", "high", "深入推理"}};
     for (;;) {
+        if (guide.view) {
+            guide.view->setup = step == Step::Address || step == Step::Key ? Stage::Service
+                              : step == Step::Limits ? Stage::Limits
+                              : step == Step::Confirm ? Stage::Confirm
+                              : step == Step::Executor || worker ? Stage::Worker : Stage::Main;
+        }
         auto& model = worker ? setup.executor_model : setup.model;
         auto& effort = worker ? setup.executor_effort : setup.effort;
         const std::string role = worker ? "执行模型" : "主力模型";
@@ -976,8 +991,23 @@ void Corps::pick_route(const std::string& command, const std::string& target_rol
     }
 }
 
+void Corps::reset_conversation() {
+    // Keep the workspace, routing, mailbox cursors and wave numbering. No old
+    // model observations, including read-before-edit records, carry over.
+    turn_id_ = 0;
+    files_.turn_id = 0;
+    files_.forget_reads();
+    changes_.clear();
+    cache_rate_.clear();
+    cache_profile_.clear();
+    meta_.erase("turn_id");
+    meta_.update({{"task", ""}, {"label", ""}, {"summary", ""}, {"last_error", ""},
+                  {"tool", ""}, {"swarm", false}, {"unfinished", false},
+                  {"changes", Json::array()}, {"last_units", Json::array()}});
+}
+
 bool Corps::command(const std::string& line) {
-    if (!line.starts_with('/') && !line.starts_with('@')) return false;
+    if (line != "clear" && !line.starts_with('/') && !line.starts_with('@')) return false;
     std::istringstream input(line);
     auto cmd = next_word(input);
     if (cmd == "/help") {
@@ -1036,13 +1066,30 @@ bool Corps::command(const std::string& line) {
         if (auto level = next_word(input); !level.empty()) req["reasoning_level"] = level;
         if (!next_word(input).empty()) throw Error("unexpected routing argument");
         switch_route(req);
+    } else if (cmd == "/clear" || cmd == "clear") {
+        if (!next_word(input).empty()) throw Error("用法 /clear");
+        if (terminal_->has_queued())
+            throw Error("请先取回排队消息 · Shift+← 或 Alt+↑");
+        auto pending = log_->clear_context();
+        reset_conversation();
+        refresh();
+        std::string notice = "已开始新对话";
+        if (pending) notice += " · 已保留 " + std::to_string(pending) + " 条待发送的协作消息";
+        terminal_->clear_screen(notice + " · /show 可查看历史");
     } else if (cmd == "/compact") {
         std::cerr << (log_->compact(true) ? "已追加压缩锚点。" : "还没有可压缩的对话。") << "\n";
         refresh();
         render_status(meta_);
     } else if (cmd == "/reload" || cmd == "/plugins") {
         if (cmd == "/reload") plugins_.reload();
-        std::cerr << "插件  " << printable(dump(plugins_.list())) << "\n";
+        const auto plugins = plugins_.list();
+        std::cerr << "插件 · " << plugins.size() << " 个\n";
+        for (const auto& item : plugins) {
+            std::cerr << "  " << one_line(item.value("name", "")) << "  " << item.at("source").get<std::string>()
+                      << " · " << one_line(item.value("kind", "")) << " · " << one_line(item.value("mode", ""));
+            if (item.at("pid") != 0) std::cerr << "  PID " << item.at("pid");
+            std::cerr << "\n";
+        }
     } else if (cmd == "/corps" || cmd == "/board") {
         if (cmd == "/corps") show_status(discover(cfg_.paths, next_word(input) == "--all"), false);
         auto board = lines(cfg_.paths.space / "blackboard.jsonl");

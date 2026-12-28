@@ -1,5 +1,6 @@
 """Resume, inbox and startup boundaries exercised through real CLI processes."""
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -14,6 +15,171 @@ class Sessions(CLI):
     def setUp(self):
         super().setUp()
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+
+    def test_clear_starts_fresh_without_losing_files_routes_or_replay(self):
+        w = self.window("fresh", "--commander-effort", "max")
+        self.sequence(answer(call("edit_file", {"path": "note", "new_str": "saved"})),
+                      answer(text="first reply"), answer(text="second reply"),
+                      answer(text="last reply"))
+        w.send("first task")
+        w.expect("first reply")
+        w.expect("fresh ›")
+        w.send("/compact")
+        w.expect("已追加压缩")
+        before = self.rpc("fresh")
+        os.write(w.master, b"/")
+        self.assertIn("/clear", w.expect("↑↓ 选择 · Tab 补全 · Esc 收起"))
+        w.send("clear")
+        w.expect("已开始新对话")
+        w.expect("Ctrl+C ×2 退出")
+        os.write(w.master, b"\033[5~")
+        self.assertNotIn("first reply", w.expect("Ctrl+C ×2 退出"))
+        after = self.rpc("fresh")
+        for field in ("session_id", "routing", "permission_mode"):
+            self.assertEqual(before[field], after[field])
+        self.assertLess(after["context"]["used"], before["context"]["used"])
+        cleared = ("task", "label", "summary", "last_error", "unfinished", "changes")
+        self.assertFalse(any(after[key] for key in cleared))
+        self.assertEqual(self.rpc("fresh", "tail_turns")["turns"], [])
+        self.assertEqual((self.root / "note").read_text(), "saved")
+        self.assertEqual(len(self.api.requests), 2)
+        w.send("second task")
+        w.expect("second reply")
+        w.expect("fresh ›")
+        self.assertEqual(self.api.requests[2][2]["input"], [{"role": "user", "content": "second task"}])
+        self.assertEqual(self.api.requests[2][2]["reasoning"]["effort"], "xhigh")
+        w.send("/compact")
+        w.expect("已追加压缩")
+        w.exit()
+        self.cli("resume", "fresh", "last task")
+        sent = json.dumps(self.api.requests[-1][2]["input"])
+        self.assertIn("second reply", sent)
+        self.assertNotIn("Prior:", sent)
+        self.assertNotIn("first", sent)
+        self.assertEqual(len(self.api.requests), 4)
+        for i, (_, _, body) in enumerate(self.api.requests, 1):
+            self.assertEqual(self.context("fresh", i), body)
+        self.cli("rollback", "fresh")
+        self.assertFalse((self.root / "note").exists())
+
+    def test_clear_forgets_previous_read_before_edit(self):
+        path = self.root / "note"
+        path.write_text("before")
+        self.sequence(answer(call("read_file", {"path": "note"})), answer(text="read done"),
+                      answer(call("edit_file", {"path": "note", "new_str": "after",
+                                                "replace_all": True})), answer(text="checked"))
+        w = self.window("reads")
+        w.send("read it")
+        w.expect("read done")
+        w.expect("reads ›")
+        w.send("clear")
+        w.expect("已开始新对话")
+        w.send("edit it")
+        w.expect("checked")
+        self.assertIn("read_file required", str(self.api.requests[-1][2]["input"]))
+        self.assertEqual(path.read_text(), "before")
+
+    def test_clear_does_not_carry_hooks_from_failed_request_across_compaction(self):
+        extensions.Extensions.install(self, "inject", """
+task = json.load(sys.stdin)["task"]
+print(json.dumps({"action":"inject", "message":"hook-" + task}))
+""", kind="hook", hook_point="pre_turn")
+        w = self.window("inject")
+        self.sequence((400, {"message": "cannot start"}), answer(text="fresh turn"))
+        w.send("rejected")
+        w.expect("HTTP 400")
+        w.expect("inject ›")
+        w.send("/compact")
+        w.expect("已追加压缩")
+        w.send("/clear")
+        w.expect("已开始新对话")
+        w.send("accepted")
+        w.expect("fresh turn")
+        old, new = [str(body["input"]) for _, _, body in self.api.requests]
+        self.assertIn("hook-rejected", old)
+        self.assertIn("hook-accepted", new)
+        self.assertNotIn("rejected", new)
+
+    def test_clear_recovery_beats_stale_snapshot_and_keeps_pending_mail_once(self):
+        w = self.window("mail")
+        w.send("previous conversation")
+        w.expect("成功")
+        self.rpc("mail", "send_msg", **{"from": "operator", "kind": "note", "content": "kept-note"})
+        self.wait(lambda: any(e["type"] == "context_note" for e in self.events("mail")))
+        w.send("/compact")
+        w.expect("已追加压缩")
+        stale = self.rpc("mail")
+        for command in ("/clear", "clear"):
+            w.send(command)
+            w.expect("已开始新对话")
+            w.expect("待发送")
+        w.exit()
+        stale.update(online=False, pid=0)
+        next(self.home.rglob("mail.meta.json")).write_text(json.dumps(stale))
+        resumed = self.window("mail", resume=True)
+        state = self.rpc("mail")
+        self.assertFalse(state["summary"] or state["task"] or state["label"])
+        self.assertEqual(self.rpc("mail", "tail_turns")["turns"], [])
+        resumed.send("/context")
+        self.assertNotIn("previous conversation", resumed.expect("本次对话尚未发送请求"))
+        resumed.send("/context 1")
+        resumed.expect("previous conversation")
+        resumed.expect("PgDn")
+        resumed.send("next")
+        resumed.expect("成功")
+        self.assertEqual(len(self.api.requests), 2)
+        sent = self.api.requests[-1][2]
+        self.assertEqual(json.dumps(sent["input"]).count("kept-note"), 1)
+        self.assertNotIn("previous conversation", json.dumps(sent))
+        self.assertEqual(self.context("mail", 2), sent)
+        resumed.expect("Ctrl+C ×2 退出")
+        resumed.send("/clear")
+        self.assertNotIn("待发送", resumed.expect("/show 可查看历史"))
+        resumed.send("after delivery")
+        resumed.expect("成功")
+        self.assertEqual(self.api.requests[-1][2]["input"],
+                         [{"role": "user", "content": "after delivery"}])
+
+    def test_clear_is_local_and_exact_even_before_setup(self):
+        self.config({})
+        w = self.window("blank")
+        for command in ("clear", "/clear"):
+            w.send(command)
+            w.expect("已开始新对话")
+        w.send("/clear history")
+        w.expect("用法 /clear")
+        self.assertFalse(self.api.requests)
+        self.assertFalse(any(e["type"] == "user_input" for e in self.events("blank")))
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+        other = self.window("plain")
+        other.send("clear the warnings")
+        other.expect("成功")
+        self.assertEqual(self.api.requests[0][2]["input"][0]["content"], "clear the warnings")
+
+    def test_clear_does_not_discard_paused_queue(self):
+        w = self.window("queue")
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def respond(_):
+            release.wait(10)
+            return answer(text="finished")
+
+        self.api.respond = respond
+        w.send("running")
+        self.wait(lambda: self.api.requests)
+        os.write(w.master, b"pending\t")
+        w.expect("已排队 1 条")
+        self.rpc("queue", "switch_model", role="commander", profile="fast")
+        release.set()
+        w.expect("队列已暂停")
+        w.send("/clear")
+        w.expect("请先取回排队消息")
+        os.write(w.master, b"\033[1;3A")
+        w.expect("queue › pending")
+        os.write(w.master, b"\025")
+        self.assertEqual(self.rpc("queue")["task"], "running")
+        self.assertEqual(len(self.api.requests), 1)
 
     def test_session_read_lock_is_independent_of_corps_name(self):
         for name in ("blackboard", "file_journal"):

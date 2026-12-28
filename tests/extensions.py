@@ -91,7 +91,7 @@ class Extensions(CLI):
                       answer(call("counter", {})), answer(text="again"))
         w = self.window("reuse")
         w.send("use twice")
-        w.expect("twice\r\n")
+        w.expect("• twice")
         w.expect("reuse ›")
         first, second = map(json.loads, outputs(self.api.requests[1][2]))
         self.assertEqual(first["method"], "counter")

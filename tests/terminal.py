@@ -1,4 +1,4 @@
-"""Exercise the inline composer and pickers through a real terminal."""
+"""Exercise the terminal composer and pickers through a real terminal."""
 import fcntl
 import os
 import re
@@ -23,6 +23,55 @@ class Terminal(CLI):
 
     def tasks(self):
         return [e["payload"]["text"] for e in self.events("term") if e["type"] == "user_input"]
+
+    def test_workspace_frames_the_session_and_keeps_drafts_across_scrollback(self):
+        w = Window(self.env, self.root, "pages", dimensions=(24, 80))
+        self.addCleanup(w.exit)
+        header = w.expect("pages ›")
+        self.assertIn("╭", header)
+        self.assertIn("KilnCode", header)
+        self.assertIn("无系统沙箱", header)
+        self.assertIn("主力模型", header)
+        self.assertIn("执行模型", header)
+        w.expect("╯", timeout=2)
+        rows = ["记录-%03d" % n for n in range(70)]
+        self.sequence(answer(text="\n".join(rows)))
+        w.send("list")
+        w.expect(rows[-1])
+        w.expect("Ctrl+C ×2 退出")
+        os.write(w.master, "草稿".encode())
+        w.expect("Ctrl+C 清空")
+        os.write(w.master, b"\033[5~")
+        older = w.expect("pages › 草稿", timeout=2)
+        self.assertIn("回看", older)
+        self.assertRegex(older, r"记录-0[34]\d")
+        self.assertNotIn(rows[-1], older)
+        os.write(w.master, b"\033[6~")
+        w.expect(rows[-1], timeout=2)
+        os.write(w.master, b"\033[5~")
+        w.expect("回看")
+        os.write(w.master, b"\033[F")
+        w.expect(rows[-1], timeout=2)
+        w.expect("pages › 草稿")
+        self.assertEqual(len(self.api.requests), 1)
+        os.write(w.master, b"\025")
+
+    def test_ctrl_l_only_clears_view_without_losing_prompt_or_context(self):
+        self.sequence(answer(text="先前的答复"), answer(text="后续答复"))
+        self.w.send("先前的任务")
+        self.w.expect("先前的答复")
+        self.w.expect("Ctrl+C ×2 退出")
+        self.type("未发草稿\014")
+        before = self.w.expect("已清屏", timeout=2)
+        self.assertNotIn("先前的任务", before)
+        self.w.expect("term › 未发草稿")
+        self.type("\033[5~")
+        self.assertNotIn("先前的答复", self.w.expect("term › 未发草稿"))
+        self.assertEqual(len(self.api.requests), 1)
+        self.type("\r")
+        self.w.expect("后续答复")
+        self.assertIn("先前的答复", str(self.api.requests[-1][2]["input"]))
+        self.assertEqual(self.tasks(), ["先前的任务", "未发草稿"])
 
     def test_file_mentions_filter_insert_only_the_path_and_keep_folded_pastes(self):
         (self.root / "src").mkdir()
@@ -312,7 +361,7 @@ class Terminal(CLI):
 
     def test_queue_rejects_local_and_peer_commands_without_discarding_input(self):
         release = self.begin_busy()
-        for command in ("/exit", "@peer test", "exit()"):
+        for command in ("/exit", "@peer test", "exit()", "clear", "/clear"):
             self.type(command + "\t")
             self.w.expect("不能排队", timeout=2)
             self.type("\025")
@@ -365,7 +414,7 @@ class Terminal(CLI):
                 for i in range(pos - 1, pos + 2):
                     self.assertRegex(rows[i], r"\033\[[\d;]*48;5;\d+")
                     if i != pos:
-                        self.assertFalse(re.sub(r"\033\[[\d;]*[mK]", "", rows[i]).strip())
+                        self.assertNotIn("输入任务", rows[i])
                 colors.append(re.search(r"48;5;(\d+)", rows[pos])[1])
         self.assertEqual(len(set(colors)), 2)
 
@@ -394,9 +443,9 @@ class Terminal(CLI):
         fcntl.ioctl(win.master, termios.TIOCSWINSZ, struct.pack("hhhh", 24, 36, 0, 0))
         win.p.send_signal(signal.SIGWINCH)
         before = win.expect("reflow ›")
-        # xterm reflows the 87-cell footer to three rows and the draft to two.
-        # Together with one top margin, the old anchor is four rows up.
-        self.assertIn("\r\033[4A\033[J", before)
+        # Repaint from the new origin. Relative erasure is unsafe after a resize.
+        self.assertIn("\033[2J", before)
+        self.assertIn("╭", before)
         self.assertNotIn(" " * 87, frame)
         self.assertIn("\033[K", frame)
         win.expect("排序。")
@@ -427,9 +476,8 @@ class Terminal(CLI):
         fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", 8, 36, 0, 0))
         self.w.p.send_signal(signal.SIGWINCH)
         frame = self.w.expect("term › 当前草稿")
-        # xterm trims the footer below the cursor before reflowing at 36
-        # columns. Only the top input margin remains above this short draft.
-        self.assertEqual(re.findall(r"\r\x1b\[(\d+)A\x1b\[J", frame), ["1"])
+        self.assertIn("成功", frame)
+        self.assertNotIn("\033[?1049l", frame)
         self.type("\025")
 
     def test_resizing_preserves_cache_percentage_model_and_exit_action(self):
@@ -581,10 +629,12 @@ class Terminal(CLI):
         self.w.expect("term › /hel")
         self.w.send("p")
         self.w.expect("/corps")
+        self.w.expect("PgDn")
         self.assertEqual(self.api.requests, [])
 
     def test_prefix_enter_cannot_issue_destructive_commands(self):
-        for prefix, command in (("/cle", "/clean"), ("/roll", "/rollback"), ("/ex", "/exit")):
+        for prefix, command in (("/cle", "/clear"), ("/cle\033[B", "/clean"),
+                                ("/roll", "/rollback"), ("/ex", "/exit")):
             with self.subTest(prefix=prefix):
                 self.type("\025" + prefix + "\r")
                 self.w.expect("term › " + command + " ", timeout=2)

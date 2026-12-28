@@ -119,7 +119,7 @@ add_executable(kilncode
     src/corps/commander.cpp src/corps/control.cpp src/corps/uds.cpp src/corps/blackboard.cpp
     src/security/approval_broker.cpp src/security/permission_gate.cpp
     src/swarm/wave_scheduler.cpp src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
-    src/tui/terminal.cpp src/tui/app_ui.cpp src/web/server.cpp)
+    src/tui/terminal.cpp src/tui/screen.cpp src/tui/app_ui.cpp src/web/server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     config/defaults.json ui/index.html ui/style.css ui/app.js)
 file(READ config/defaults.json KILN_DEFAULTS)

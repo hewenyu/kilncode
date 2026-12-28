@@ -15,6 +15,7 @@ class Log {
     bool poisoned_ = false;
     Json events_ = Json::array();
     Json setup_;
+    Json pending_mail_ = Json::array();
     size_t first_event_ = 0, last_anchor_ = 0;
     std::deque<uint64_t> turn_offsets_;
     size_t setup_tokens_ = 0, estimated_tokens_ = 0, reported_tokens_ = 0;
@@ -37,8 +38,13 @@ class Log {
     void setup(const std::string& instructions, const Json& tools);
     Json request();
     size_t tokens() const;
+    size_t clear_context();
     bool compact(bool manual, bool preparing_request = false);
 };
+
+inline bool clears_context(const Json& event) {
+    return event.at("type") == "compaction" && event.at("payload").value("trigger", "") == "clear";
+}
 
 Json compile_request(const Json& events, size_t index);
 std::string encode_wave_report(Json& report);

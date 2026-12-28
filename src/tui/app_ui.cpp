@@ -1,4 +1,5 @@
 #include "corps/commander.hpp"
+#include "tui/screen.hpp"
 #include <algorithm>
 #include <cmath>
 #include <csignal>
@@ -36,7 +37,8 @@ struct sigaction g_alt_prev_tstp{};
 struct sigaction g_alt_prev_cont{};
 
 void handle_alt_sigtstp(int) {
-    if (g_alt_screen) {
+    if (g_alt_screen == 2) suspend_screen();
+    else if (g_alt_screen) {
         static constexpr char kLeaveAlt[] = "\033[?1049l";
         auto n = ::write(STDERR_FILENO, kLeaveAlt, sizeof(kLeaveAlt) - 1);
         (void)n;
@@ -46,6 +48,7 @@ void handle_alt_sigtstp(int) {
 }
 
 void handle_alt_sigcont(int) {
+    resume_screen();
     if (g_alt_screen) g_alt_resumed = 1;
 }
 
@@ -66,7 +69,7 @@ void enter_alt_screen_guard() {
     sigemptyset(&sc.sa_mask);
     sigaction(SIGTSTP, &st, &g_alt_prev_tstp);
     sigaction(SIGCONT, &sc, &g_alt_prev_cont);
-    g_alt_screen = 1;
+    g_alt_screen = SessionScreen::current() ? 2 : 1;
 }
 
 void leave_alt_screen_guard() {
@@ -82,10 +85,10 @@ int width() {
     ioctl(STDERR_FILENO, TIOCGWINSZ, &size);
     return std::clamp(size.ws_col ? int(size.ws_col) - 1 : 79, 1, 130);
 }
-void draw_frame(Element e) {
+void draw_frame(Element e, std::ostream& out = std::cerr) {
     auto screen = Screen::Create(Dimension::Fixed(width()), Dimension::Fit(e));
     Render(screen, e);
-    std::cerr << screen.ToString() << "\n" << std::flush;
+    out << screen.ToString() << "\n" << std::flush;
 }
 std::string context_summary(const Json& context) {
     const auto limit = context.at("limit").get<uint64_t>();
@@ -102,22 +105,26 @@ std::string route(const Json& spec) {
 }
 
 void render_approval(const Json& req) {
+    auto& out = SessionScreen::display();
     auto reason = printable(clip(req.value("audit_reason", ""), 800));
     auto args = printable(clip(dump(req.at("arguments"), 2), 1600));
     auto task = printable(one_line(req.value("task", ""), 200));
     if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
-    if (isatty(STDERR_FILENO)) {
+    auto term = std::getenv("TERM");
+    if (isatty(STDERR_FILENO) && (!term || std::string_view(term) != "dumb")) {
         enter_alt_screen_guard();
-        std::cerr << "\033[?1049h\033[H";
+        if (auto* view = SessionScreen::current()) view->overlay(true);
+        else out << "\033[?1049h\033[H";
     }
-    if (std::getenv("NO_COLOR")) {
-        std::cerr << "需要裁决 · " << printable(req.value("actor", "")) << " ("
+    if (std::getenv("NO_COLOR") || !g_alt_screen || width() < 56) {
+        out << "需要裁决 · " << printable(req.value("actor", "")) << " ("
                   << printable(req.value("approval_id", "")) << ")\n";
-        if (!task.empty()) std::cerr << "任务: " << task << "\n";
-        std::cerr << "原因: " << reason << "\n";
-        std::cerr << "工具: " << printable(req.value("tool_name", "")) << "\n" << args << "\n";
-        std::cerr << "1 放行一次 | 2 放行并加入白名单 | 3 拒绝，可在数字后补充原因\n";
-        std::cerr << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+        if (!task.empty()) out << "任务: " << task << "\n";
+        out << "原因: " << reason << "\n";
+        out << "工具: " << printable(req.value("tool_name", "")) << "\n" << args << "\n";
+        out << "1 放行一次 | 2 放行并加入白名单\n"
+               "3 拒绝，可在数字后补充原因\n";
+        out << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
         return;
     }
     Elements body = {text(" 需要裁决  ·  " + printable(req.value("actor", ""))) | bold | color(accent),
@@ -131,13 +138,14 @@ void render_approval(const Json& req) {
     body.push_back(separator());
     body.push_back(text(" 1  放行一次     2  放行并加入白名单") | color(teal));
     body.push_back(text(" 3  拒绝，可在数字后补充原因"));
-    draw_frame(vbox(std::move(body)) | borderRounded);
-    std::cerr << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+    draw_frame(vbox(std::move(body)) | borderRounded, out);
+    out << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
 }
 
 void leave_approval_screen() {
     if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
-    if (isatty(STDERR_FILENO)) std::cerr << "\033[?1049l" << std::flush;
+    if (auto* view = SessionScreen::current()) view->overlay(false);
+    else if (g_alt_screen) std::cerr << "\033[?1049l" << std::flush;
     leave_alt_screen_guard();
 }
 } // namespace
@@ -278,7 +286,7 @@ ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
                  raw_action == "reject")
             action = "reject";
         else {
-            std::cerr << "\r\033[2K请输入 1、2 或 3 › " << std::flush;
+            SessionScreen::display() << "\r\033[2K请输入 1、2 或 3 › " << std::flush;
             return false;
         }
         return true;
@@ -287,7 +295,8 @@ ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
 }
 
 void render_units(const Json& units) {
-    if (std::getenv("NO_COLOR")) {
+    // The workspace already frames and wraps the transcript.
+    if (SessionScreen::current() || std::getenv("NO_COLOR")) {
         std::cerr << "蜂群 · " << units.size() << " 名执行者\n";
         for (auto& unit : units) {
             std::string id = printable(unit.value("name", ""));

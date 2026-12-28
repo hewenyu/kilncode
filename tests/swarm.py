@@ -53,11 +53,15 @@ class Swarm(CLI):
             return answer(text="finished " + member)
 
         self.api.respond = respond
+        self.env.pop("NO_COLOR", None)
         w = self.window("leader", "--commander", "budget", "--max-concurrent-units", "3")
         w.send("/swarm unrelated L1 detail")
         self.wait(lambda: len(self.api.requests) == 4)
         snap = self.rpc("leader")
         self.assertEqual(len(snap["active_units"]), 3)
+        w.expect("蜂群", timeout=3)
+        for member in members:
+            w.expect(member, timeout=2)
         self.assertEqual(snap["routing"]["commander"]["protocol"], "anthropic_messages")
         self.assertTrue(all(u["protocol"] == "openai_responses" for u in snap["active_units"]))
         release.set()

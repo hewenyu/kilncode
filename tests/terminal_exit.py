@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from support import BIN, CLI, Handler, answer, call, stream
+from support import BIN, CLI, Handler, Window, answer, call, stream
 
 
 class TerminalExit(CLI):
@@ -22,6 +22,64 @@ class TerminalExit(CLI):
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
         super().setUp()
         self.env["NO_COLOR"] = "1"
+
+    def test_fullscreen_owns_the_terminal_until_exit_even_without_color(self):
+        # NO_COLOR is a palette choice. It must not expose the shell scrollback.
+        for name, keys in (("twice", b"\003\003"), ("local", b"exit\r"), ("term", None)):
+            with self.subTest(name=name):
+                w = Window(self.env, self.root, name, dimensions=(24, 80))
+                self.addCleanup(w.exit)
+                before = w.expect("KilnCode")
+                start = w.expect(name + " ›")
+                if keys is None:
+                    w.p.terminate()
+                else:
+                    os.write(w.master, keys)
+                self.assertEqual(w.p.wait(timeout=3), 0)
+                end = w.expect("\033[?1049l", timeout=2)
+                shell = w.expect("kilncode resume " + name, timeout=2) if keys else ""
+                self.assertIn("\033[?1049h", before)
+                self.assertEqual(before.count("\033[?1049"), 1)
+                self.assertNotIn("\033[?1049", start + end + shell)
+                self.assertNotIn("\033[3J", before + start + end + shell)
+        self.assertFalse(self.api.requests)
+
+    def test_dumb_terminal_approval_stays_inline(self):
+        self.sequence(answer(call("shell", {"command": "printf hello"})),
+                      answer(text='{"decision":"reject","reason":"review"}'),
+                      answer(text="request finished"))
+        win = Window(dict(self.env, TERM="dumb"), self.root, "plain", "--mode", "auto")
+        self.addCleanup(win.exit)
+        output = win.expect("plain ›")
+        win.send("request")
+        output += win.expect("裁决 [1/2/3]")
+        win.send("3")
+        output += win.expect("request finished")
+        output += win.expect("plain ›")
+        win.send("exit")
+        output += win.expect("kilncode resume plain")
+        self.assertEqual(win.p.wait(timeout=3), 0)
+        self.assertNotIn("\033[?1049", output)
+
+    def test_dumb_terminal_clear_does_not_erase_shell_output(self):
+        win = Window(dict(self.env, TERM="dumb"), self.root, "plain")
+        self.addCleanup(win.exit)
+        output = win.expect("plain ›")
+        os.write(win.master, b"\014")
+        win.send("/clear")
+        output += win.expect("已开始新对话")
+        win.send("exit")
+        output += win.expect("kilncode resume plain")
+        self.assertEqual(win.p.wait(timeout=3), 0)
+        self.assertNotIn("\033[?1049", output)
+        self.assertNotIn("\033[2J", output)
+
+    def test_pipes_do_not_switch_screens(self):
+        for term in ("xterm-256color", "dumb"):
+            with self.subTest(term=term):
+                result = self.cli("--name", term, env={"TERM": term}, input="hello\n")
+                self.assertIn("成功", result.stdout)
+                self.assertNotIn("\033[?1049", result.stdout + result.stderr)
 
     def test_empty_ctrl_c_and_ctrl_d_without_foreground_group(self):
         for name, key in (("interrupt", b"\003"), ("eof", b"\004")):
@@ -239,7 +297,7 @@ class TerminalExit(CLI):
         w.send("request a change")
         self.wait(lambda: self.api.requests)
         os.write(w.master, b"\003\033[B\r")
-        w.expect("kilncode resume gated", timeout=3)
+        handoff = w.expect("kilncode resume gated", timeout=3)
         self.assertEqual(w.p.wait(timeout=3), 0)
         release.set()
         try:
@@ -252,6 +310,7 @@ class TerminalExit(CLI):
             self.wait(lambda: not self.rows("gated")[0]["online"])
         self.assertFalse((self.root / "should-not-run").exists())
         self.assertEqual(len(self.api.requests), 2)
+        self.assertIn("\033[?1049l", handoff.partition("后台运行中")[0])
 
     def test_request_can_complete_with_its_menu_open(self):
         w, release = self.active_request()
@@ -411,10 +470,12 @@ sys.exit(os.waitstatus_to_exitcode(status))
                         os.kill(pid, signal.SIGTSTP)
                     else:
                         os.write(w.master, b"\032")
-                    w.expect("shell restored True", timeout=3)
-                    w.expect(name + " › draft", timeout=3)
+                    before = w.expect("shell restored True", timeout=3)
+                    after = w.expect(name + " › draft", timeout=3)
                     os.write(w.master, b"\003\003")
                     self.assertEqual(w.p.wait(timeout=3), 0)
+                    self.assertIn("\033[?1049l", before)
+                    self.assertIn("\033[?1049h", after)
                 finally:
                     if w.p.poll() is None:
                         try:

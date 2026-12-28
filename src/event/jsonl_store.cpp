@@ -10,7 +10,10 @@ namespace kilncode {
 namespace {
 constexpr size_t kMaxEventLine = 8 * 1024 * 1024;
 
-void remember_turn(std::deque<uint64_t>& starts, uint64_t offset) {
+void index_turn(std::deque<uint64_t>& starts, const Json& event, uint64_t offset) {
+    // Don't read discarded conversations back from disk for the live tail.
+    if (clears_context(event)) starts.clear();
+    if (event.at("type") != "user_input") return;
     starts.push_back(offset);
     if (starts.size() > 50) starts.pop_front(); // tail_turns RPC limit
 }
@@ -42,7 +45,7 @@ Json read_lines_from_fd(int fd, const fs::path& path, uint64_t end, uint64_t& fr
             if (!item.is_object())
                 throw Error("invalid record at byte " + std::to_string(from) + " in " +
                             path.string());
-            if (starts && item.at("type") == "user_input") remember_turn(*starts, from);
+            if (starts) index_turn(*starts, item, from);
             from += (nl - start) + 1;
             rows.push_back(std::move(item));
             start = nl + 1;
@@ -158,7 +161,7 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
         if (rc < 0) poisoned_ = true;
         throw;
     }
-    if (type == "user_input") remember_turn(turn_offsets_, committed_offset_ - bytes.size());
+    index_turn(turn_offsets_, row, committed_offset_ - bytes.size());
     events_.push_back(std::move(row));
     account(events_.back());
     if (type == "compaction") discard_compacted();

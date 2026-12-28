@@ -137,7 +137,13 @@ void Log::account(const Json& event) {
         return;
     auto cost = estimate(dump(payload)) + 4;
     if (type == "user_input") pending_input_tokens_ = cost;
+    // Only undelivered collaboration survives a new conversation. Keep its origin
+    // across compaction, which otherwise flattens hooks and mail into plain notes.
+    if (type == "context_note" &&
+        (payload.value("source", "") == "inbox" || payload.value("source", "") == "blackboard"))
+        pending_mail_.push_back(payload.at("text"));
     if (type == "assistant_output") {
+        pending_mail_.clear();
         pending_input_tokens_ = 0;
         const auto& usage = event.at("token_usage");
         const auto input = std::max(0LL, usage.value("input", 0LL));
@@ -160,6 +166,18 @@ void Log::account(const Json& event) {
 
 size_t Log::tokens() const {
     return reported_tokens_ ? reported_tokens_ : setup_tokens_ + estimated_tokens_;
+}
+
+size_t Log::clear_context() {
+    // A summary-free anchor shares compaction's durable replay and accounting
+    // boundary. The setup and all historical request steps remain addressable.
+    append("compaction", {{"trigger", "clear"},
+                          {"through_seq", seq()},
+                          {"input_tokens", tokens()},
+                          {"summary", ""},
+                          {"active_task", ""},
+                          {"notes", pending_mail_}});
+    return pending_mail_.size();
 }
 
 bool Log::compact(bool manual, bool preparing_request) {
@@ -268,6 +286,7 @@ bool Log::compact(bool manual, bool preparing_request) {
         if ((!goal_completed && i == goal_index) ||
             (type == "context_note" && i >= protected_from))
             continue;
+        if (clears_context(entry)) break;
         auto line = abstract(entry);
         if (line.empty()) continue;
         if (type == "compaction") {
@@ -309,6 +328,7 @@ Json tail_turns(const Json& events, int count) {
     Json turns = Json::array();
     for (auto it = events.rbegin(); it != events.rend() && count > 0; ++it) {
         auto& e = *it;
+        if (clears_context(e)) break;
         if (e.at("type") != "user_input") continue;
         auto task_raw = e.at("payload").value("text", "");
         Json row = {{"seq", e.at("seq")},

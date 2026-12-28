@@ -113,10 +113,15 @@ For Anthropic Messages, use `--protocol messages`. If the model supports it, add
 
 ### Work in the terminal
 
+In a supported terminal, KilnCode fills a separate screen and restores your shell on exit, suspend or background handoff. The startup logo accepts input immediately. Set `REDUCE_MOTION=1` to skip its animation, or `NO_COLOR=1` to use monochrome. Pipes, redirected output and `TERM=dumb` skip the full-screen layout.
+
 Type `/` to open the command list and keep typing to filter. Use ↑↓ to select, Tab to complete, Enter to confirm and Esc to go back. The footer shows your model, reasoning effort, directory, estimated context remaining and the last response’s input cache hit rate. A cache value of `--` means no measurement is available for this profile. Narrow terminals show fewer fields.
 
 | Action | Keys and commands |
 | --- | --- |
+| Clear the view | Ctrl+L hides the transcript while idle. Your draft and the model's context stay intact. |
+| Start a new conversation | Send `/clear` or `clear` on its own. Keep the session ID, configuration, files and previous records. Use `/show` for history. `/clean` removes offline session history. |
+| Read earlier output | PgUp and PgDn scroll inside KilnCode. End returns to the latest line. |
 | Configure your session | `/provider` manages connections and keys. Select a provider to refresh its models or add an ID manually. `/model` selects a model and effort by role. `/window` sets the context window and compaction threshold for either role. Shared profiles use the same settings. Apply changes to this session or save defaults. |
 | Mention files or peers | Type `@` and part of a name. Use ←→ to filter, ↑↓ to select and Tab or Enter to insert. Files insert a relative path. A line starting with `@name instruction` sends work to that peer. |
 | Edit a draft | Press `?` on an empty prompt or Ctrl+G while editing for shortcuts. Alt+Enter inserts a line. Long pastes collapse to a line count. Ctrl+R searches history, Ctrl+W cuts a word and Ctrl+Y restores it. |
