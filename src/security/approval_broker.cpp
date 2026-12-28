@@ -71,10 +71,14 @@ bool ApprovalBroker::decide(const std::string& id, const std::string& decision,
         auto file = cfg_.paths.run / (corps_id_ + ".whitelist.json");
         auto guard = lock_file(cfg_.paths.run / (corps_id_ + ".policy.lock"), LOCK_EX);
         auto permanent = load_json(file);
-        permanent[whitelist_hash(request.at("tool_name"), request.at("arguments"),
-                                 request.value("fingerprint", ""))] = {
-            {"name", request.at("tool_name")}, {"granted_ms", now_ms()}};
-        atomic_json(file, permanent);
+        const std::string hash =
+            (request.contains("whitelist_hash") && request.at("whitelist_hash").is_string() &&
+             !request.at("whitelist_hash").get<std::string>().empty())
+                ? request.at("whitelist_hash").get<std::string>()
+                : whitelist_hash(request.at("tool_name"), request.at("arguments"),
+                                 request.value("fingerprint", ""));
+        permanent[hash] = {{"name", request.at("tool_name")}, {"granted_ms", now_ms()}};
+        atomic_json(file, permanent, true);
     }
     Json result = {{"approval_id", id},
                    {"actor", request.at("actor")},
@@ -131,30 +135,56 @@ Json ApprovalBroker::wait_for_decision(const Json& request, Log& log, const Pump
                                        const std::function<void()>& on_await) {
     auto id = request.at("approval_id").get<std::string>();
     const bool in_unit = unit_channel_ >= 0;
-    if (!in_unit) pending_[id] = request;
-    log.append("approval_requested", request);
-    if (on_await) on_await();
-    while (!decisions_.contains(id)) {
-        check();
-        if (in_unit) {
-            for (;;) {
-                auto input = read_frame(unit_channel_, child_input_);
-                if (input.empty()) break;
-                auto decision = Json::parse(input);
-                if (decision.is_object() && decision.contains("approval_id") &&
-                    decision.at("approval_id").is_string())
-                    decisions_[decision.at("approval_id").get<std::string>()] = decision;
+    bool completed = false;
+    bool cancelled = false;
+    struct CleanupGuard {
+        ApprovalBroker& broker;
+        const std::string& id;
+        bool in_unit;
+        bool& completed;
+        bool& cancelled;
+        ~CleanupGuard() {
+            if (completed || cancelled) return;
+            if (!in_unit) broker.pending_.erase(id);
+            broker.decisions_.erase(id);
+            if (broker.active_console_id_ == id) {
+                try {
+                    broker.clear_console();
+                } catch (...) {
+                }
             }
-            if (decisions_.contains(id)) break;
-            pollfd fd{unit_channel_, POLLIN, 0};
-            poll(&fd, 1, 25);
-        } else {
-            poll(nullptr, 0, 20);
         }
+    } guard{*this, id, in_unit, completed, cancelled};
+    try {
+        if (!in_unit) pending_[id] = request;
+        log.append("approval_requested", request);
+        if (on_await) on_await();
+        while (!decisions_.contains(id)) {
+            check();
+            if (in_unit) {
+                for (;;) {
+                    auto input = read_frame(unit_channel_, child_input_);
+                    if (input.empty()) break;
+                    auto decision = Json::parse(input);
+                    if (decision.is_object() && decision.contains("approval_id") &&
+                        decision.at("approval_id").is_string())
+                        decisions_[decision.at("approval_id").get<std::string>()] = decision;
+                }
+                if (decisions_.contains(id)) break;
+                pollfd fd{unit_channel_, POLLIN, 0};
+                poll(&fd, 1, 25);
+            } else {
+                poll(nullptr, 0, 20);
+            }
+        }
+        auto result = decisions_.at(id);
+        decisions_.erase(id);
+        log.append("approval_resolved", result);
+        completed = true;
+        return result;
+    } catch (const Cancelled&) {
+        cancelled = true;
+        throw;
     }
-    auto result = decisions_.at(id);
-    decisions_.erase(id);
-    log.append("approval_resolved", result);
-    return result;
 }
 } // namespace kilncode

@@ -67,7 +67,9 @@ int cli(int argc, char** argv) {
     }
     Options opt;
     fs::path root = ".";
-    bool literal = false, all = false, urgent = false;
+    std::string cli_permission, cli_commander, cli_executor, cli_commander_effort,
+        cli_executor_effort;
+    bool literal = false, all = false, urgent = false, port_set = false, steps_set = false;
     int slots = 0;
     static const std::set<std::string> commands = {
         "status",  "ls",       "resume",  "run",   "swarm",   "models",     "ui",
@@ -91,19 +93,21 @@ int cli(int argc, char** argv) {
             return 0;
         } else if (arg == "-C")
             root = value();
-        else if (arg == "--mode")
-            opt.permission = value();
-        else if (arg == "--name") {
+        else if (arg == "--mode") {
+            cli_permission = value();
+            if (cli_permission != "full" && cli_permission != "auto")
+                throw Error("permission mode must be full or auto");
+        } else if (arg == "--name") {
             opt.id = value();
             check_id(opt.id);
         } else if (arg == "--commander")
-            opt.commander = value();
+            cli_commander = value();
         else if (arg == "--executor")
-            opt.executor = value();
+            cli_executor = value();
         else if (arg == "--commander-effort")
-            opt.commander_effort = value();
+            cli_commander_effort = value();
         else if (arg == "--executor-effort")
-            opt.executor_effort = value();
+            cli_executor_effort = value();
         else if (arg == "--headless")
             opt.headless = true;
         else if (arg == "--json")
@@ -112,13 +116,15 @@ int cli(int argc, char** argv) {
             all = true;
         else if (arg == "--urgent")
             urgent = true;
-        else if (arg == "--port")
+        else if (arg == "--port") {
             opt.port = number(value(), 0, 65535);
-        else if (arg == "--step")
+            port_set = true;
+        } else if (arg == "--step")
             opt.step = number(value(), 1, 10000000);
-        else if (arg == "--max-steps")
+        else if (arg == "--max-steps") {
             opt.steps = number(value(), 1, 200);
-        else if (arg == "--max-concurrent-units")
+            steps_set = true;
+        } else if (arg == "--max-concurrent-units")
             slots = number(value(), 1, 32);
         else if (arg.starts_with('-'))
             throw Error("unknown option: " + arg);
@@ -128,13 +134,25 @@ int cli(int argc, char** argv) {
             opt.args.push_back(arg);
     }
     install_signals();
-    Paths paths(root);
     auto& a = opt.args;
     auto cmd = opt.command;
+    const bool run_cmd = cmd.empty() || cmd == "run" || cmd == "swarm" || cmd == "resume";
     if (opt.step && cmd != "context") throw Error("--step requires context");
     if (all && cmd != "status" && cmd != "ls") throw Error("--all requires status or ls");
     if (urgent && cmd != "send") throw Error("--urgent requires send");
-    if (opt.port && cmd != "ui") throw Error("--port requires ui");
+    if (port_set && cmd != "ui") throw Error("--port requires ui");
+    if (opt.headless && !run_cmd) throw Error("--headless requires run, swarm, or resume");
+    if (steps_set && !run_cmd) throw Error("--max-steps requires run, swarm, or resume");
+    if (slots && !run_cmd) throw Error("--max-concurrent-units requires run, swarm, or resume");
+    if (!cli_permission.empty() && !run_cmd) throw Error("--mode requires run, swarm, or resume");
+    if (!opt.id.empty() && !run_cmd && cmd != "send")
+        throw Error("--name requires run, swarm, or send");
+    if ((!cli_commander.empty() || !cli_executor.empty() || !cli_commander_effort.empty() ||
+         !cli_executor_effort.empty()) &&
+        !run_cmd && cmd != "models")
+        throw Error("model selection flags require run, swarm, resume, or models");
+    if (opt.json && cmd == "ui") throw Error("--json is not supported with ui");
+    Paths paths(root);
     if (cmd == "status" || cmd == "ls") {
         if (a.size() > 1) throw Error("expected at most one corps ID");
         auto rows = a.empty() ? discover(paths, all) : Json::array({find_corps(paths, a.front())});
@@ -163,6 +181,7 @@ int cli(int argc, char** argv) {
         return 0;
     }
     Json saved;
+    std::string saved_mode;
     if (cmd == "resume") {
         if (a.empty() || !opt.id.empty()) throw Error("use kilncode resume <corps_id>");
         opt.id = a.front();
@@ -171,41 +190,62 @@ int cli(int argc, char** argv) {
         if (saved.at("online")) throw Error("corps is already online: " + opt.id);
         paths = Paths(saved.at("root").get<std::string>());
         opt.session_id = saved.value("session_id", "");
+        if (saved.contains("permission_mode") && !saved.at("permission_mode").is_null()) {
+            if (!saved.at("permission_mode").is_string())
+                throw Error("invalid saved permission_mode");
+            saved_mode = saved.at("permission_mode").get<std::string>();
+            if (saved_mode != "full" && saved_mode != "auto")
+                throw Error("invalid saved permission_mode");
+        }
         opt.resume = true;
     }
     const std::string effective_cli_mode =
-        !opt.permission.empty() ? opt.permission
-                                : (opt.resume ? saved.value("permission_mode", std::string{})
-                                              : std::string{});
+        !cli_permission.empty() ? cli_permission : (saved_mode == "auto" ? "auto" : std::string{});
     Settings cfg(paths, effective_cli_mode);
     fs::current_path(paths.root);
     if (cmd == "ui") return web(std::move(cfg), opt, program_path());
     for (const auto& [var, key] : cfg.secrets)
         unsetenv(var.c_str());
     if (opt.resume) {
-        if (opt.permission.empty()) opt.permission = saved.value("permission_mode", cfg.mode());
-        auto routes = saved.value("routing", Json::object());
-        for (auto role : {"commander", "executor"}) {
-            bool lead = std::string_view(role) == "commander";
-            if (!routes.contains(role) || !(lead ? opt.commander : opt.executor).empty()) continue;
-            auto& r = routes.at(role);
-            auto level = r.value("reasoning_level", Json(nullptr));
-            auto override = lead ? opt.commander_effort : opt.executor_effort;
-            cfg.assign(role, r.at("profile"),
-                       !override.empty()   ? override
-                       : level.is_string() ? level.get<std::string>()
-                                           : "");
+        if (saved.contains("routing") && !saved.at("routing").is_null()) {
+            if (!saved.at("routing").is_object()) throw Error("invalid saved routing");
+            const auto& routes = saved.at("routing");
+            for (auto role : {"commander", "executor"}) {
+                bool lead = std::string_view(role) == "commander";
+                if (!routes.contains(role) || !(lead ? cli_commander : cli_executor).empty())
+                    continue;
+                const auto& r = routes.at(role);
+                if (!r.is_object() || !r.contains("profile") || !r.at("profile").is_string())
+                    throw Error("invalid saved routing for " + std::string(role));
+                auto level = r.value("reasoning_level", Json(nullptr));
+                if (!level.is_null() && !level.is_string())
+                    throw Error("invalid saved reasoning_level for " + std::string(role));
+                auto override = lead ? cli_commander_effort : cli_executor_effort;
+                cfg.assign(role, r.at("profile").get<std::string>(),
+                           !override.empty()   ? override
+                           : level.is_string() ? level.get<std::string>()
+                                               : "");
+            }
         }
-        if (!slots) slots = saved.value("max_concurrent_units", cfg.slots);
+        if (!slots && saved.contains("max_concurrent_units") &&
+            !saved.at("max_concurrent_units").is_null()) {
+            const auto& raw = saved.at("max_concurrent_units");
+            if (!raw.is_number_integer() || raw.get<int>() < 1 || raw.get<int>() > 32)
+                throw Error("invalid saved max_concurrent_units; expected integer 1..32");
+            slots = raw.get<int>();
+        }
     }
     if (slots) cfg.slots = slots;
-    if (!opt.permission.empty()) cfg.set_permission(opt.permission);
-    if (!opt.commander.empty() || !opt.commander_effort.empty())
-        cfg.assign("commander", opt.commander.empty() ? cfg.commander : opt.commander,
-                   opt.commander_effort);
-    if (!opt.executor.empty() || !opt.executor_effort.empty())
-        cfg.assign("executor", opt.executor.empty() ? cfg.executor : opt.executor,
-                   opt.executor_effort);
+    if (!cli_permission.empty())
+        cfg.set_permission(cli_permission);
+    else if (opt.resume && saved_mode == "auto")
+        cfg.set_permission("auto");
+    if (!cli_commander.empty() || !cli_commander_effort.empty())
+        cfg.assign("commander", cli_commander.empty() ? cfg.commander : cli_commander,
+                   cli_commander_effort);
+    if (!cli_executor.empty() || !cli_executor_effort.empty())
+        cfg.assign("executor", cli_executor.empty() ? cfg.executor : cli_executor,
+                   cli_executor_effort);
     if (cmd == "models") {
         Json result = {
             {"routing", cfg.routing()},

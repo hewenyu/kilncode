@@ -92,7 +92,8 @@ Paths::Paths(const fs::path& dir) {
     root = fs::canonical(dir);
     if (!fs::is_directory(root)) throw Error("expected a project directory");
     for (auto p = root;; p = p.parent_path()) {
-        if (fs::exists(p / ".git")) {
+        std::error_code git_ec;
+        if (fs::exists(p / ".git", git_ec) && !git_ec) {
             root = p;
             break;
         }
@@ -105,7 +106,12 @@ Paths::Paths(const fs::path& dir) {
     }
     home = fs::weakly_canonical(fs::absolute(base)).lexically_normal();
     if (home.filename().empty() && home != home.root_path()) home = home.parent_path();
-    bool inside_home = home == root || root.string().starts_with(home.string() + "/");
+    auto is_inside = [](const std::string& h, const std::string& r) {
+        if (h == r) return true;
+        if (h == "/") return r.starts_with("/");
+        return r.starts_with(h + "/");
+    };
+    bool inside_home = is_inside(home.string(), root.string());
 #ifdef __APPLE__
     auto fold = [](std::string s) {
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
@@ -113,10 +119,7 @@ Paths::Paths(const fs::path& dir) {
         });
         return s;
     };
-    auto folded_home = fold(home.string());
-    auto folded_root = fold(root.string());
-    inside_home =
-        inside_home || folded_home == folded_root || folded_root.starts_with(folded_home + "/");
+    inside_home = inside_home || is_inside(fold(home.string()), fold(root.string()));
 #endif
     if (inside_home) throw Error("choose a workspace outside KILNCODE_HOME");
     space = home / "workspaces" / sha256(root.string()).substr(0, 16);
@@ -134,7 +137,8 @@ Paths Paths::from_space(const fs::path& home, const fs::path& space, const fs::p
 }
 void Paths::init() const {
     // A pre-existing home may contain public configuration. Keep all runtime data private.
-    if (!fs::exists(home)) private_dir(home);
+    std::error_code home_ec;
+    if (!fs::exists(home, home_ec)) private_dir(home);
     for (const auto& p :
          {home / "workspaces", space, run, sessions, run / "leases", space / "objects"})
         private_dir(p);
@@ -142,6 +146,7 @@ void Paths::init() const {
 
 bool identifier(std::string_view id) {
     return !id.empty() && id.size() <= 64 &&
+           std::isalnum(static_cast<unsigned char>(id.front())) &&
            id.find_first_not_of(
                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == id.npos;
 }
@@ -239,18 +244,16 @@ Fd lock_file(const fs::path& path, int mode, const Pump& pump) {
     }
 }
 
-std::string slurp(const fs::path& file, size_t cap, bool follow_symlink) {
-    int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (follow_symlink ? 0 : O_NOFOLLOW);
-    Fd fd(open(file.c_str(), flags));
-    if (!fd) system_error("read " + file.string());
+namespace {
+std::string read_regular_fd(int fd, const fs::path& file, size_t cap) {
     struct stat st{};
-    if (fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode))
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode))
         throw Error("not a regular file: " + file.string());
     if (st.st_size > static_cast<off_t>(cap)) throw Error("file too large: " + file.string());
     std::string out;
     char buf[16384];
     for (;;) {
-        auto n = read(fd.get(), buf, sizeof(buf));
+        auto n = read(fd, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) system_error("read");
         if (!n) break;
@@ -260,9 +263,45 @@ std::string slurp(const fs::path& file, size_t cap, bool follow_symlink) {
     return out;
 }
 
+void flock_interruptible(int fd, int mode, const char* action) {
+    for (;;) {
+        if (flock(fd, mode | LOCK_NB) == 0) return;
+        if (errno == EINTR) {
+            if (interrupted || terminating) throw Cancelled("interrupted");
+            continue;
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN) system_error(action);
+        if (interrupted || terminating) throw Cancelled("interrupted");
+        poll(nullptr, 0, 15);
+    }
+}
+} // namespace
+
+std::string slurp(const fs::path& file, size_t cap, bool follow_symlink) {
+    int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (follow_symlink ? 0 : O_NOFOLLOW);
+    Fd fd(open(file.c_str(), flags));
+    if (!fd) system_error("read " + file.string());
+    return read_regular_fd(fd.get(), file, cap);
+}
+
 Json load_json(const fs::path& file, Json fallback, bool follow_symlink) {
-    if (!fs::exists(file)) return fallback;
-    auto data = Json::parse(slurp(file, 8 * 1024 * 1024, follow_symlink), nullptr, false);
+    int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (follow_symlink ? 0 : O_NOFOLLOW);
+    Fd fd(open(file.c_str(), flags));
+    if (!fd) {
+        int saved_errno = errno;
+        if (saved_errno == ENOENT) {
+            if (follow_symlink) {
+                std::error_code ec;
+                auto st = fs::symlink_status(file, ec);
+                if (!ec && fs::is_symlink(st))
+                    throw Error("dangling symlink: " + file.string());
+            }
+            return fallback;
+        }
+        errno = saved_errno;
+        system_error("read " + file.string());
+    }
+    auto data = Json::parse(read_regular_fd(fd.get(), file, 8 * 1024 * 1024), nullptr, false);
     if (!data.is_object()) throw Error("invalid JSON object in " + file.string());
     return data;
 }
@@ -271,11 +310,16 @@ void atomic_json(const fs::path& path, const Json& value, bool sync) {
     static std::atomic<uint64_t> seq{0};
     const auto tmp = path.string() + "." + std::to_string(getpid()) + "." +
                      std::to_string(++seq) + ".tmp";
-    Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600));
+    Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (!fd) system_error("write " + tmp);
     try {
         write_all(fd.get(), dump(value) + "\n");
-        if (sync && fsync(fd.get()) < 0) system_error("sync " + tmp);
+        if (sync) {
+            while (fsync(fd.get()) < 0) {
+                if (errno == EINTR) continue;
+                system_error("sync " + tmp);
+            }
+        }
         fs::rename(tmp, path);
         if (sync) sync_parent(path);
     } catch (...) {
@@ -313,6 +357,7 @@ uint64_t complete_lines_size(const fs::path& path) {
     Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     if (!fd && errno == ENOENT) return 0;
     if (!fd) system_error("open " + path.string());
+    flock_interruptible(fd.get(), LOCK_SH, "lock journal for size");
     return line_boundary(fd.get(), journal_size(fd.get(), path));
 }
 
@@ -342,20 +387,36 @@ void preserve_line_tail(int fd, const fs::path& path, off_t offset) {
 
 void append_line(const fs::path& path, const Json& row, bool sync) {
     auto bytes = dump(row) + "\n";
-    Fd fd(open(path.c_str(), O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
-    if (!fd) system_error("append " + path.string());
-    while (flock(fd.get(), LOCK_EX) < 0) {
-        if (errno == EINTR) continue;
-        system_error("lock journal");
+    bool created = false;
+    Fd fd;
+    for (;;) {
+        fd = Fd(open(path.c_str(), O_RDWR | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                     0600));
+        if (fd) {
+            created = true;
+            break;
+        }
+        if (errno != EEXIST) system_error("append " + path.string());
+        fd = Fd(open(path.c_str(), O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600));
+        if (fd) break;
+        if (errno == ENOENT) continue;
+        system_error("append " + path.string());
     }
+    flock_interruptible(fd.get(), LOCK_EX, "lock journal");
     auto end = journal_size(fd.get(), path);
     auto offset = line_boundary(fd.get(), end);
     if (offset < end) preserve_line_tail(fd.get(), path, offset);
     try {
         write_all(fd.get(), bytes);
-        if (sync && fsync(fd.get()) < 0) system_error("sync journal");
+        if (sync) {
+            while (fsync(fd.get()) < 0) {
+                if (errno == EINTR) continue;
+                system_error("sync journal");
+            }
+            if (created || offset == 0) sync_parent(path);
+        }
     } catch (...) {
-        if (ftruncate(fd.get(), offset) < 0) system_error("rewind failed journal append");
+        while (ftruncate(fd.get(), offset) < 0 && errno == EINTR) {}
         throw;
     }
 }
@@ -364,7 +425,7 @@ std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, 
                                                           size_t limit) {
     constexpr size_t kMaxLine = 8 * 1024 * 1024;
     std::vector<std::pair<Json, uint64_t>> rows;
-    Fd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    Fd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (!fd) {
         if (errno == ENOENT) return rows;
         if (errno == ELOOP) throw Error("invalid journal path");
@@ -374,10 +435,7 @@ std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, 
     const bool shared_jsonl = fname.ends_with(".inbox.jsonl") || fname == "blackboard.jsonl" ||
                               fname == "file_journal.jsonl";
     if (shared_jsonl) {
-        while (flock(fd.get(), LOCK_SH) < 0) {
-            if (errno == EINTR) continue;
-            system_error("lock journal for reading");
-        }
+        flock_interruptible(fd.get(), LOCK_SH, "lock journal for reading");
     }
     const auto end = static_cast<uint64_t>(journal_size(fd.get(), path));
     if (from > end) from = static_cast<uint64_t>(line_boundary(fd.get(), static_cast<off_t>(end)));
@@ -439,16 +497,27 @@ std::string next_id(const Paths& paths) {
         "tiger", "tern",  "lynx", "raven", "falcon", "orca", "eagle", "panda",
         "frog",  "crane", "jay",  "swan",  "lion",   "kite", "bee",   "seal"};
     std::set<std::string> used;
-    for (auto& ws : fs::directory_iterator(paths.home / "workspaces")) {
-        auto dir = ws.path() / "run";
-        if (fs::is_directory(dir)) {
-            for (auto& f : fs::directory_iterator(dir))
-                if (f.path().string().ends_with(".meta.json")) used.insert(f.path().stem().stem());
+    std::error_code ws_ec;
+    for (auto it = fs::directory_iterator(paths.home / "workspaces", ws_ec);
+         !ws_ec && it != fs::directory_iterator(); it.increment(ws_ec)) {
+        auto ws_path = it->path();
+        std::error_code dir_ec;
+        auto dir = ws_path / "run";
+        if (fs::is_directory(dir, dir_ec) && !dir_ec) {
+            for (auto fit = fs::directory_iterator(dir, dir_ec);
+                 !dir_ec && fit != fs::directory_iterator(); fit.increment(dir_ec)) {
+                auto p = fit->path();
+                if (p.string().ends_with(".meta.json")) used.insert(p.stem().stem().string());
+            }
         }
-        auto sdir = ws.path() / "sessions";
-        if (fs::is_directory(sdir)) {
-            for (auto& f : fs::directory_iterator(sdir))
-                if (f.path().extension() == ".jsonl") used.insert(f.path().stem().string());
+        std::error_code sdir_ec;
+        auto sdir = ws_path / "sessions";
+        if (fs::is_directory(sdir, sdir_ec) && !sdir_ec) {
+            for (auto fit = fs::directory_iterator(sdir, sdir_ec);
+                 !sdir_ec && fit != fs::directory_iterator(); fit.increment(sdir_ec)) {
+                auto p = fit->path();
+                if (p.extension() == ".jsonl") used.insert(p.stem().string());
+            }
         }
     }
     auto start = std::random_device{}() % (colors.size() * animals.size());
