@@ -34,7 +34,7 @@ kilncode rpc ci '{"op":"control","action":"pause"}'
 kilncode rpc ci '{"op":"control","action":"resume"}'
 ```
 
-- `snapshot` 含 `routing`、`candidates`、`context`、`territory`、`active_units`、`last_units`、`changes` 和 `pending_approvals`。非法档位的 UDS 错误对象包含 `available_levels`，且经 `kilncode rpc` 与图形控制台 `POST /api/corps/<代号>` 透传保留，便于调用方与前端展示合法档位列表。
+- `snapshot` 含 `routing`、`candidates`、`context`、`territory`、`active_units`、`last_units`、`changes` 和 `pending_approvals`。非法档位的 UDS 错误对象包含 `available_levels`，客户端 `rpc()` 抛出的 `RpcRejected` 亦完整保留该字段（直接 UDS 客户端可据此展示合法档位列表）。
 - 同一 `session_id` 内按 `revision` 比较快照新旧。每次刷新都会递增，即使日志序号和毫秒时间戳都未变化。控制台用列表确认代号对应的会话，丢弃较旧的状态和上一会话迟到的推送。
 - `subscribe` 除日志事件外还会推送 `state`、`offline`、`unit_state`、`urgent` 和 `blackboard` 控制事件。`text_delta` 含 `turn_id` 与从 1 开始的 `attempt`；收到指挥官的 `upstream_retry` 后丢弃本次显示的草稿，再从下一次尝试接收片段。
 - `control` 支持 `pause`、`resume`、`abort_tool`。`shutdown` 只适用于后台兵团。已关闭的兵团需要 `kilncode resume <代号>`。关闭后仍可以 `send` 投递离线消息。交互终端支持 `/quit` 与 `/exit` 退出。
