@@ -22,13 +22,30 @@ struct Job {
     Json result;
     Clock::time_point deadline{};
     bool stopping = false;
+    std::set<pid_t> groups;
+
+    void kill_groups() {
+        for (auto group : groups) kill(-group, SIGKILL);
+        groups.clear();
+    }
 
     void cancel(const std::string& reason) {
         if (pid <= 0 || stopping) return;
         stop_reason = reason;
         stopping = true;
+        // Shell and plugins each have their own group. Give all of them a
+        // single grace period while the executor runs its normal waitpid cleanup.
+        for (auto group : groups) kill(-group, SIGTERM);
         signal_group(pid, SIGTERM);
-        deadline = Clock::now() + std::chrono::milliseconds(2200);
+        deadline = Clock::now() + std::chrono::milliseconds(1500);
+    }
+
+    void check_timeout() {
+        auto now = Clock::now();
+        if (now < deadline) return;
+        if (!stopping) return cancel("executor timed out");
+        kill_groups();
+        if (now >= deadline + std::chrono::milliseconds(700)) signal_group(pid, SIGKILL);
     }
 };
 std::string folded(std::string s) {
@@ -48,7 +65,7 @@ void send_decision(int fd, const Json& data) {
 }
 } // namespace
 
-Result WaveScheduler::spawn(const Json& args) {
+Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
     auto& cfg = corps_.cfg_;
     auto& opt = corps_.opt_;
     auto& unit_ctx = corps_.unit_;
@@ -130,6 +147,8 @@ Result WaveScheduler::spawn(const Json& args) {
         u.peers = mailboxes;
         auto route = with_effort(cfg.profiles.at(u.profile), u.effort);
         Json row = {{"actor", u.actor},
+                    {"call_id", call_id},
+                    {"wave_index", corps_.wave_},
                     {"name", u.name},
                     {"task", clip(u.task, 500)},
                     {"files", u.files},
@@ -153,7 +172,7 @@ Result WaveScheduler::spawn(const Json& args) {
             unlink((dir / (name + ".inbox.jsonl")).c_str());
         rmdir(dir.c_str());
     };
-    auto consume = [&](Job& job, Json& row) {
+    auto consume = [&](Job& job, Json& row, bool cleanup = false) {
         if (!job.link) return;
         // Once waitpid has reaped the unit this is the last chance to read its report.
         bool dirty = false;
@@ -168,6 +187,17 @@ Result WaveScheduler::spawn(const Json& args) {
             if (line.empty()) break;
             auto event = Json::parse(line);
             auto type = event.at("type").get<std::string>();
+            if (type == "group_open" || type == "group_closed") {
+                auto group = event.at("pid").get<pid_t>();
+                if (group <= 0) throw Error("invalid executor process group");
+                if (type == "group_open") {
+                    job.groups.insert(group);
+                    if (job.stopping) kill(-group, SIGTERM);
+                } else
+                    job.groups.erase(group);
+                continue;
+            }
+            if (cleanup) continue;
             if (type == "unit_state") {
                 row["status"] = event.at("status");
                 row["context_tokens"] = event.at("context_tokens");
@@ -254,12 +284,7 @@ Result WaveScheduler::spawn(const Json& args) {
                 consume(job, row);
                 if (interrupted || terminating || corps_.paused_)
                     job.cancel(corps_.paused_ ? "paused" : "interrupted");
-                if (Clock::now() >= job.deadline) {
-                    if (job.stopping)
-                        signal_group(job.pid, SIGKILL);
-                    else
-                        job.cancel("executor timed out");
-                }
+                job.check_timeout();
                 if (job.link && !job.stopping) {
                     for (const auto& decision : approvals.take_decisions_for(job.unit.actor))
                         send_decision(job.link.get(), decision);
@@ -271,9 +296,11 @@ Result WaveScheduler::spawn(const Json& args) {
                 job.pid = -1;
                 --remaining;
                 consume(job, row);
+                job.kill_groups(); // Abnormal executor exit, no group_closed frame.
                 corps_.close_pending(job.unit.actor);
-                const bool ok = job.result.is_object() && job.result.value("ok", false) &&
-                                WIFEXITED(status) && WEXITSTATUS(status) == 0 && !job.stopping;
+                const bool process_ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                const bool ok = process_ok && job.result.is_object() &&
+                                job.result.value("ok", false) && !job.stopping;
                 if (!job.result.is_object())
                     job.result = {{"actor", job.unit.actor},
                                   {"summary", "executor exited without a report"},
@@ -281,6 +308,7 @@ Result WaveScheduler::spawn(const Json& args) {
                 auto& report = job.result;
                 report["name"] = job.unit.name;
                 report["ok"] = ok;
+                report["process_ok"] = process_ok;
                 if (job.stopping) report["summary"] = job.stop_reason;
                 if (!report.contains("changes")) report["changes"] = row.at("changes");
                 row["status"] = ok ? "done" : job.stopping ? "interrupted" : "error";
@@ -298,13 +326,20 @@ Result WaveScheduler::spawn(const Json& args) {
     } catch (...) {
         for (auto& job : jobs)
             job.cancel("cancelled");
-        for (auto& job : jobs) {
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            auto& job = jobs[i];
             if (job.pid > 0) {
-                while (waitpid(job.pid, nullptr, WNOHANG) == 0) {
-                    if (Clock::now() >= job.deadline) signal_group(job.pid, SIGKILL);
+                for (;;) {
+                    auto done = waitpid(job.pid, nullptr, WNOHANG);
+                    if (done == job.pid || (done < 0 && errno != EINTR)) break;
+                    consume(job, meta["active_units"][i], true);
+                    job.check_timeout();
                     poll(nullptr, 0, 20);
                 }
+                job.pid = -1;
+                consume(job, meta["active_units"][i], true);
             }
+            job.kill_groups();
             corps_.close_pending(job.unit.actor);
         }
         finalize();
@@ -326,15 +361,6 @@ Result WaveScheduler::spawn(const Json& args) {
     }
     finalize();
     corps_.check();
-    if (dump(report).size() > output_limit) {
-        for (auto& entry : report["reports"]) {
-            entry = {{"ok", entry.at("ok")},
-                     {"actor", entry.at("actor")},
-                     {"summary", clip(entry.value("summary", ""), 300)}};
-        }
-        report["messages"] = Json::array();
-        report["compact"] = true;
-    }
-    return {dump(report), ok ? "ok" : "error"};
+    return {encode_wave_report(report), ok ? "ok" : "error"};
 }
 } // namespace kilncode

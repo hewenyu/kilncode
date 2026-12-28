@@ -82,23 +82,76 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
     if (publish) publish(events_.back());
 }
 
-void Log::repair() {
-    std::map<std::string, std::string> open;
-    for (auto it = events_.rbegin(); it != events_.rend(); ++it) {
-        if (it->at("type") == "assistant_output" || it->at("type") == "compaction") break;
-        const auto& p = it->at("payload");
-        if (it->at("type") == "tool_call") open.try_emplace(p.at("call_id"), p.at("name"));
-        if (it->at("type") == "tool_result") open.emplace(p.at("call_id"), "");
+std::string encode_wave_report(Json& report) {
+    auto text = dump(report);
+    if (text.size() <= output_limit) return text;
+    for (auto& entry : report["reports"]) {
+        entry = {{"ok", entry.at("ok")},
+                 {"actor", entry.at("actor")},
+                 {"summary", clip(entry.value("summary", ""), 300)}};
     }
-    for (const auto& [id, name] : open)
-        if (!name.empty())
-            append("tool_result",
-                   {{"call_id", id},
-                    {"name", name},
-                    {"status", "unknown"},
-                    {"content",
-                     "Interrupted before a result was recorded. Check state before retrying."},
-                    {"synthetic", true}});
+    report["messages"] = Json::array();
+    report["compact"] = true;
+    return dump(report);
+}
+
+void Log::repair() {
+    size_t start = events_.size();
+    while (start && events_[start - 1].at("type") != "assistant_output" &&
+           events_[start - 1].at("type") != "compaction")
+        --start;
+    std::map<std::string, size_t> open;
+    std::map<std::string, const Json*> reports;
+    std::map<std::string, std::string> waves;
+    size_t dispatches = 0;
+    for (size_t i = start; i < events_.size(); ++i) {
+        const auto& e = events_[i];
+        const auto& p = e.at("payload");
+        if (e.at("type") == "tool_call") {
+            open[p.at("call_id")] = i;
+            if (p.at("name") == "spawn_unit") ++dispatches;
+        } else if (e.at("type") == "tool_result")
+            open.erase(p.at("call_id").get<std::string>());
+        else if (e.at("type") == "subagent_spawn") {
+            // Actor IDs in all schema versions have the form lead/wave-01/unit-2.
+            auto actor = p.at("actor").get<std::string>();
+            auto begin = actor.find('/') + 1;
+            waves[p.value("call_id", "")] = actor.substr(begin, actor.rfind('/') - begin);
+        } else if (e.at("type") == "subagent_result")
+            reports[p.at("actor")] = &p;
+    }
+    // Assemble repairs before appending: appending can invalidate event references.
+    Json repairs = Json::array();
+    for (const auto& [id, index] : open) {
+        const auto& call = events_[index].at("payload");
+        Json row = {{"call_id", id}, {"name", call.at("name")}, {"status", "unknown"},
+                    {"content", "Interrupted before a result was recorded. Check state before retrying."},
+                    {"synthetic", true}};
+        auto wave = waves.find(id);
+        // A batch with a single dispatch is unambiguous even in pre-call_id logs.
+        if (wave == waves.end() && dispatches == 1) wave = waves.find("");
+        if (call.at("name") == "spawn_unit" && wave != waves.end()) {
+            const auto& args = call.at("arguments");
+            size_t count = args.contains("units") ? args.at("units").size() : 1;
+            Json report = {{"wave", wave->second}, {"reports", Json::array()},
+                           {"messages", Json::array()}, {"missing", Json::array()}};
+            bool ok = true;
+            for (size_t i = 1; i <= count; ++i) {
+                auto actor = corps_ + "/" + wave->second + "/unit-" + std::to_string(i);
+                auto found = reports.find(actor);
+                if (found == reports.end()) {
+                    report["missing"].push_back(actor);
+                } else {
+                    report["reports"].push_back(*found->second);
+                    ok = ok && found->second->at("ok").get<bool>();
+                }
+            }
+            if (report["missing"].empty()) row["status"] = ok ? "ok" : "error";
+            row["content"] = encode_wave_report(report);
+        }
+        repairs.push_back(std::move(row));
+    }
+    for (auto& row : repairs) append("tool_result", std::move(row));
 }
 
 void Log::setup(const std::string& instructions, const Json& tools) {

@@ -35,12 +35,12 @@ class Corps {
     ToolDispatcher tools_;
     WaveScheduler scheduler_;
     Json meta_;
-    std::set<std::string> changes_, blocked_;
+    std::set<std::string> changes_;
     std::deque<MailItem> inbox_;
     uint64_t board_cursor_ = 0, mail_cursor_ = 0, mail_read_ = 0;
     uint64_t turn_id_ = 0, wave_ = 0, unit_mail_ = 0;
     bool paused_ = false, busy_ = false, watching_ = false, swarmed_ = false, stop_ = false;
-    bool interactive_ = false;
+    bool interactive_ = false, incomplete_wave_ = false;
     Clock::time_point next_check_{};
     CorpsState state_ = CorpsState::Idle;
 

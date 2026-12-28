@@ -43,7 +43,8 @@ struct Spawn {
 };
 }
 
-Child::Child(const std::vector<std::string>& args, bool shell) {
+Child::Child(const std::vector<std::string>& args, bool shell, int unit_channel)
+    : unit_channel_(unit_channel) {
     if (args.empty() || args[0].empty()) throw Error("empty program name");
     Pipe in, out, err;
     Spawn spawn;
@@ -71,6 +72,15 @@ Child::Child(const std::vector<std::string>& args, bool shell) {
     nonblock(reader_.get());
     nonblock(errors_.get());
     Spawn::check(posix_spawnp(&pid_, argv[0], &spawn.actions, &spawn.attrs, argv.data(), environ));
+    if (unit_channel_ >= 0) {
+        try {
+            write_all(unit_channel_, dump({{"type", "group_open"}, {"pid", pid_}}) + "\n");
+        } catch (...) {
+            unit_channel_ = -1;
+            stop();
+            throw;
+        }
+    }
 }
 
 bool Child::reap() {
@@ -102,6 +112,13 @@ void Child::stop() {
     if (!finished_)
         while (waitpid(pid_, &status_, 0) < 0 && errno == EINTR) {
         }
+    if (unit_channel_ >= 0) {
+        try {
+            write_all(unit_channel_, dump({{"type", "group_closed"}, {"pid", pid_}}) + "\n");
+        } catch (...) {
+            // The commander may have disconnected while this executor was exiting.
+        }
+    }
     pid_ = -1;
     finished_ = true;
 }
@@ -114,8 +131,14 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
     const auto deadline = Clock::now() + std::chrono::seconds(timeout);
     std::string err;
     size_t sent = 0;
-    bool clipped = false;
-    auto drain = [&](Fd& fd, std::string& output, size_t cap, bool to_eof = false) {
+    bool stdout_clipped = false, stderr_clipped = false;
+    auto complete = [&](std::string text, std::string status = "ok") {
+        Result result{std::move(text), std::move(status)};
+        if (stderr_clipped) result.details["stderr_truncated"] = true;
+        if (stdout_clipped) result.details["stdout_truncated"] = true;
+        return result;
+    };
+    auto drain = [&](Fd& fd, std::string& output, size_t cap, bool& clipped, bool to_eof = false) {
         std::array<char, 8192> buf;
         for (int i = 0; fd && (to_eof || i < 32); ++i) {
             auto n = ::read(fd.get(), buf.data(), buf.size());
@@ -156,27 +179,27 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
                 writer_ = Fd();
         }
         if (sent == input.size() && !daemon) writer_ = Fd();
-        drain(reader_, pending_, 1024 * 1024);
-        drain(errors_, err, 16384);
+        drain(reader_, pending_, 1024 * 1024, stdout_clipped);
+        drain(errors_, err, 16384, stderr_clipped);
         if (daemon) {
             auto end = pending_.find('\n');
-            if (clipped) throw Error("daemon response too large");
+            if (stdout_clipped) throw Error("daemon response too large");
             if (end != pending_.npos) {
                 auto response = pending_.substr(0, end);
                 pending_.erase(0, end + 1);
-                return {response};
+                return complete(std::move(response));
             }
         }
         if (reap()) {
-            drain(reader_, pending_, 1024 * 1024, true);
-            drain(errors_, err, 16384, true);
+            drain(reader_, pending_, 1024 * 1024, stdout_clipped, true);
+            drain(errors_, err, 16384, stderr_clipped, true);
             stop();
-            if (daemon) return {"daemon exited before replying: " + clip(err, 600), "error"};
-            if (clipped) pending_ += "\n[truncated]";
-            if (WIFEXITED(status_) && WEXITSTATUS(status_) == 0) return {std::move(pending_)};
+            if (daemon) return complete("daemon exited before replying: " + clip(err, 600), "error");
+            if (stdout_clipped) pending_ += "\n[truncated]";
+            if (WIFEXITED(status_) && WEXITSTATUS(status_) == 0) return complete(std::move(pending_));
             auto exit = WIFEXITED(status_) ? "exit " + std::to_string(WEXITSTATUS(status_))
                                            : "signal " + std::to_string(WTERMSIG(status_));
-            return {exit + "\n" + pending_ + err, "error"};
+            return complete(exit + "\n" + pending_ + err, "error");
         }
         pollfd fds[] = {{reader_.get(), POLLIN, 0},
                         {errors_.get(), POLLIN, 0},
@@ -185,10 +208,10 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
     }
 }
 
-Result execute_shell(const Json& args, const Pump& pump) {
+Result execute_shell(const Json& args, const Pump& pump, int unit_channel) {
     auto command = args.at("command").get<std::string>();
     if (trim(command).empty()) throw Error("empty shell command");
-    Child proc({"/bin/sh", "-c", command}, true);
+    Child proc({"/bin/sh", "-c", command}, true, unit_channel);
     auto result = proc.communicate("", false, args.value("timeout_sec", 90), pump);
     if (result.status == "ok") result.content = "exit 0\n" + result.content;
     return result;

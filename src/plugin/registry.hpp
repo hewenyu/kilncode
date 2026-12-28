@@ -12,11 +12,12 @@ struct Plugin {
 };
 class Registry {
     const Settings& cfg_;
+    int unit_channel_;
     std::map<std::string, Plugin> items_;
     int serial_ = 0;
 
   public:
-    explicit Registry(const Settings& cfg) : cfg_(cfg) {}
+    explicit Registry(const Settings& cfg, int channel = -1) : cfg_(cfg), unit_channel_(channel) {}
     void reload();
     void reap();
     void detach_in_child() noexcept;

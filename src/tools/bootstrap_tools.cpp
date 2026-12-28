@@ -205,7 +205,10 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
         text += "\nInstalled presets: ";
         for (auto& item : corps_.plugins_.list())
             if (item.at("kind") == "preset") text += item.value("name", "") + " ";
-        if (corps_.opt_.swarm && corps_.swarmed_)
+        if (corps_.opt_.swarm && corps_.incomplete_wave_)
+            text += "\nA worker wave was interrupted. Verify missing results and any side effects "
+                    "before planning further work. Do not repeat completed assignments.";
+        else if (corps_.opt_.swarm && corps_.swarmed_)
             text += "\nA worker wave has completed successfully for this goal. Review the results "
                     "and verify the changes. Do not repeat completed work.";
         else if (corps_.opt_.swarm)
@@ -248,7 +251,7 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
     return note;
 }
 
-Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
+Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std::string& call_id) {
     auto& cfg = corps_.cfg_;
     auto& unit = corps_.unit_;
     auto& files = corps_.files_;
@@ -268,7 +271,9 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
     if (name == "shell") {
         auto lease = acquire_lease(cfg.paths, a.value("lease", lease_for(a.at("command"))),
                                    [this] { corps_.check(); });
-        return files.track(name, [&] { return execute_shell(a, [this] { corps_.check(); }); });
+        return files.track(name, [&] {
+            return execute_shell(a, [this] { corps_.check(); }, unit.channel);
+        });
     }
     if (name == "unit_send") {
         auto to = a.at("to").get<std::string>();
@@ -364,7 +369,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
         corps_.post_board(a.at("content"), a.value("kind", "notice"));
         return {"posted"};
     }
-    if (name == "spawn_unit") return corps_.scheduler_.spawn(a);
+    if (name == "spawn_unit") return corps_.scheduler_.spawn(a, call_id);
     auto* plugin = plugins.find(name);
     if (!plugin) throw Error("unknown tool: " + name);
     auto h = plugin->value("harness", Json::object());
@@ -391,7 +396,7 @@ Result ToolDispatcher::dispatch(const Json& call) {
                     "denied"};
         corps_.check();
         auto before = corps_.log_->seq();
-        auto result = invoke(name, args);
+        auto result = invoke(name, args, call.at("id"));
         auto changed = Json::array();
         for (auto i = before; i < corps_.log_->seq(); ++i) {
             auto& event = corps_.log_->events().at(i);

@@ -34,6 +34,7 @@ class Log {
 };
 
 Json compile_request(const Json& events, size_t index);
+std::string encode_wave_report(Json& report);
 Json tail_turns(const Json& events, int count);
 Json session_files(const Paths& paths);
 int history(const Settings& cfg, const Options& opt);
