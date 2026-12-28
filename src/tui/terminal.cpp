@@ -3,7 +3,7 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
-#include <ftxui/screen/string.hpp>
+#include "tui/screen.hpp"
 #include <iostream>
 #include <optional>
 #include <poll.h>
@@ -24,11 +24,13 @@ void handle_sigtstp(int) {
         auto n = ::write(STDERR_FILENO, kLeave, sizeof(kLeave) - 1);
         (void)n;
     }
+    suspend_screen();
     signal(SIGTSTP, SIG_DFL);
     raise(SIGTSTP);
 }
 
 void handle_sigcont(int) {
+    resume_screen();
     g_resumed = 1;
 }
 
@@ -57,7 +59,7 @@ class RawInput {
         raw.c_cc[VMIN] = 1;
         raw.c_cc[VTIME] = 0;
         if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) system_error("set terminal mode");
-        std::cerr << "\033[?2004h" << std::flush;
+        SessionScreen::display() << "\033[?2004h" << std::flush;
     }
     void install_tstp() const {
         struct sigaction st{};
@@ -94,7 +96,7 @@ class RawInput {
         sigaction(SIGCONT, &prev_cont_, nullptr);
         sigaction(SIGWINCH, &prev_winch_, nullptr);
         tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
-        std::cerr << "\033[?2004l" << std::flush;
+        SessionScreen::display() << "\033[?2004l" << std::flush;
     }
 };
 
@@ -112,48 +114,12 @@ size_t following(std::string_view s, size_t pos) {
     return pos;
 }
 
-struct Screen {
-    int cols, rows;
-    Screen() {
-        winsize ws{};
-        ioctl(STDERR_FILENO, TIOCGWINSZ, &ws);
-        // Keep the last column free so the terminal never wraps a frame row.
-        cols = std::max(1, (ws.ws_col ? ws.ws_col : 80) - 1);
-        rows = ws.ws_row ? ws.ws_row : 24;
-    }
-};
-
-int width(std::string_view s) {
-    return ftxui::string_width(std::string(s));
-}
-size_t fit(std::string_view s, int cells) {
-    if (cells <= 0) return 0;
-    size_t pos = 0;
-    while (pos < s.size()) {
-        auto next = following(s, pos);
-        cells -= width(s.substr(pos, next - pos));
-        if (cells < 0) break;
-        pos = next;
-    }
-    return pos;
-}
-
-std::string line(std::string_view s, int cols) {
-    if (cols <= 0) return {};
-    auto text = printable(s);
-    for (auto& c : text)
-        if (c == '\n' || c == '\t') c = ' ';
-    auto end = fit(text, cols);
-    if (end == text.size()) return text;
-    return text.substr(0, fit(text, cols - 1)) + "…";
-}
-
 // Keep percentages intact. On narrow screens the cache reading and active
 // key take precedence over the directory and optional shortcut hint.
 std::string footer(std::string text, int cols, const std::string& action) {
-    int room = cols - width(action) - 2;
-    if (room < 4) return cols >= width(action) ? action : "Ctrl+C";
-    if (width(text) > room) {
+    int room = cols - cells(action) - 2;
+    if (room < 4) return cols >= cells(action) ? action : "Ctrl+C";
+    if (cells(text) > room) {
         constexpr std::string_view sep = "  │  ";
         std::vector<std::string> fields;
         size_t start = 0;
@@ -165,43 +131,36 @@ std::string footer(std::string text, int cols, const std::string& action) {
         }
         text = fields.front();
         for (size_t i = 1; i < fields.size(); ++i) text += "  " + fields[i];
-        if (width(text) > room && fields.size() == 5) {
+        if (cells(text) > room && fields.size() == 5) {
             auto& model = fields[0];
             auto& cache = fields[3];
             auto detail = fields[2] + "  " + cache;
-            int folder_room = room - width(model) - width(detail) - 4;
+            int folder_room = room - cells(model) - cells(detail) - 4;
             if (folder_room >= 4)
                 text = model + "  " + line(fields[1], folder_room) + "  " + detail;
-            else if (width(model) + 2 + width(detail) <= room)
+            else if (cells(model) + 2 + cells(detail) <= room)
                 text = model + "  " + detail;
             else {
-                int available = room - width(cache) - 2;
-                if (width(model) > available && model.find(" · ") != model.npos)
+                int available = room - cells(cache) - 2;
+                if (cells(model) > available && model.find(" · ") != model.npos)
                     model.resize(model.find(" · "));
                 if (available > 1) text = line(model, available) + "  " + cache;
-                else text = width(cache) <= room + 1 ? cache : line(model, room);
+                else text = cells(cache) <= room + 1 ? cache : line(model, room);
             }
-        } else if (width(text) > room) text = line(fields.front(), room);
+        } else if (cells(text) > room) text = line(fields.front(), room);
     }
-    return text + std::string(cols - width(text) - width(action), ' ') + action;
-}
-
-bool light_background() {
-    const char* colors = std::getenv("COLORFGBG");
-    if (!colors) return false;
-    std::string_view value(colors);
-    auto bg = value.substr(value.rfind(';') + 1);
-    return bg == "7" || bg == "15" || bg == "255";
+    return text + std::string(cols - cells(text) - cells(action), ' ') + action;
 }
 
 // Repaint only the rows belonging to this prompt. Leave transcript scrollback
 // and the approval screen alone. Coordinates are display cells, not bytes.
-struct InlinePanel {
+struct Panel {
+    std::string title = "输入";
     int above = -1, previous_cols = 0, previous_rows = 0;
     bool color = !std::getenv("NO_COLOR"), light = light_background();
     std::vector<std::string> previous;
 
-    std::string erase(Screen size) const {
+    std::string erase(TerminalSize size) const {
         if (above < 0) return {};
         int up = above;
         if (size.cols < previous_cols) {
@@ -229,13 +188,19 @@ struct InlinePanel {
         return out + "\033[J";
     }
     void clear() {
-        if (above >= 0) std::cerr << erase(Screen{});
+        if (auto* view = SessionScreen::current()) view->editing(false);
+        if (above >= 0) std::cerr << erase(TerminalSize{});
         above = -1;
     }
-    ~InlinePanel() { clear(); }
+    ~Panel() { clear(); }
 
-    void show(const std::vector<std::string>& rows, Screen size, int row, int col, int active = -1,
+    void show(const std::vector<std::string>& rows, TerminalSize size, int row, int col, int active = -1,
               int band = 0, bool placeholder = false, int offset = 0) {
+        if (auto* view = SessionScreen::current()) {
+            view->editing(true);
+            view->show(size, rows, row, col, active, band, placeholder, offset, title);
+            return;
+        }
         std::string out = erase(size);
         int cols = size.cols;
         previous_cols = cols;
@@ -276,13 +241,13 @@ size_t visible_start(const std::string& text, size_t begin, size_t caret, int ro
 // IDs from a shared namespace often differ only in their final component.
 // Fit both ends in display cells. The underlying value is never shortened.
 std::string menu_text(const std::string& text, int cols) {
-    if (width(text) <= cols) return text;
+    if (cells(text) <= cols) return text;
     if (cols < 5 || text.find("://") != text.npos) return line(text, cols);
     int tail;
     auto start = visible_start(text, 0, text.size(), cols * 3 / 5, tail);
     if (auto slash = text.find('/', start); slash != text.npos) {
         start = slash;
-        tail = width(text.substr(start));
+        tail = cells(text.substr(start));
     }
     return text.substr(0, fit(text, cols - tail - 1)) + "…" + text.substr(start);
 }
@@ -324,7 +289,7 @@ struct Menu {
         auto first = std::min(matches.size() - count, selected > count / 2 ? selected - count / 2 : 0);
         int column = 0;
         for (auto i : matches)
-            column = std::max(column, std::min(cols / 2, width(items[i].label) + 2));
+            column = std::max(column, std::min(cols / 2, cells(items[i].label) + 2));
         int active = -1;
         for (size_t j = first; j < first + count; ++j) {
             if (j == selected) active = int(out.size());
@@ -332,14 +297,14 @@ struct Menu {
             const auto& item = items[index];
             std::string label = item.label;
             int room = cols - (index == current ? 10 : 2);
-            if (width(label) > room) {
+            if (cells(label) > room) {
                 auto alias = " · " + item.value;
                 if (!item.value.empty() && label.ends_with(alias)) label.resize(label.size() - alias.size());
                 label = menu_text(label, room);
             }
             if (index == current) label += " (当前)";
-            if (!item.description.empty() && width(label) + 7 < cols)
-                label += std::string(std::max(2, column - width(label)), ' ') + item.description;
+            if (!item.description.empty() && cells(label) + 7 < cols)
+                label += std::string(std::max(2, column - cells(label)), ' ') + item.description;
             out.push_back((j == selected ? "› " : "  ") + label);
         }
         return active;
@@ -378,7 +343,8 @@ std::string read_key() {
 }
 
 bool redraw(RawInput& raw) {
-    if (!g_resumed && !g_resized) return false;
+    if (!g_resumed && !g_resized)
+        return SessionScreen::current() && SessionScreen::current()->changed();
     if (g_resumed) {
         raw.install_tstp();
         raw.apply_raw();
@@ -420,7 +386,7 @@ size_t visible_start(const std::string& text, size_t begin, size_t caret, int ro
     col = 0;
     while (caret > begin) {
         auto prev = previous(text, caret);
-        int w = width(std::string_view(text).substr(prev, caret - prev));
+        int w = cells(std::string_view(text).substr(prev, caret - prev));
         if (col + w > room) break;
         caret = prev;
         col += w;
@@ -436,13 +402,14 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
                   bool masked = false, bool can_back = false,
                   const std::vector<std::string>& completed = {}, bool tab_advances = false,
                   size_t highlight = std::string::npos) {
-    InlinePanel panel;
+    Panel panel;
     Menu menu(items);
     menu.filter(query);
     // Backtracking restores the pending choice, while the check mark stays on the active setting.
     const size_t initial = highlight < items.size() ? highlight : current;
     if (initial < items.size()) menu.selected = initial;
     const bool picker = !items.empty();
+    panel.title = picker ? "选择" : masked ? "密钥 · 隐藏输入" : "填写";
     const std::string prefix = picker ? "筛选  " : "› ";
     size_t cursor = query.size();
     bool dirty = true, pasting = false;
@@ -452,8 +419,8 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
         if (terminating || interrupted) return -2;
         if (tick && tick_due(pasting, next_tick) && tick() && !pasting) return mail_ready;
         if (redraw(raw) || dirty) {
-            Screen size;
-            int col = 0, room = std::max(0, size.cols - width(prefix));
+            TerminalSize size;
+            int col = 0, room = std::max(0, size.cols - cells(prefix));
             // Mask before measuring or clipping. No partial secret ever reaches the frame.
             std::string mask;
             size_t caret = cursor;
@@ -492,7 +459,7 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
                 rows.push_back("↑↓ " + std::to_string(menu.selected + 1) + "/" +
                                std::to_string(menu.matches.size()) + "  Enter 确认  Esc 返回");
             } else rows.push_back(size.cols >= 34 ? "↑↓ 选择 · Enter 确认 · Esc 返回" : "↑↓ 选择 · Enter · Esc");
-            panel.show(rows, size, shown + 1, width(prefix) + col, active);
+            panel.show(rows, size, shown + 1, cells(prefix) + col, active);
             dirty = false;
         }
         if (!readable(60)) continue;
@@ -632,7 +599,7 @@ struct Wrapped {
                 label = paste_label(blocks[block++]);
                 glyph = label;
             }
-            auto w = width(glyph);
+            auto w = cells(glyph);
             if (w && !rows.back().positions.empty() && int(rows.back().positions.size()) + w > room)
                 rows.emplace_back();
             auto& line = rows.back();
@@ -730,7 +697,7 @@ bool Terminal::take_queued(std::string& prompt) {
 namespace {
 bool local_input(std::string_view value) {
     return value.starts_with('/') || value.starts_with('@') || value == "exit" || value == "exit()" ||
-           value == "quit" || value == "quit()";
+           value == "quit" || value == "quit()" || value == "clear";
 }
 
 // Build a bounded list of names only, once per @ token. Never read file
@@ -820,7 +787,7 @@ struct Mentions {
 
 struct Terminal::Frame {
     RawInput raw;
-    InlinePanel panel;
+    Panel panel;
     using Clock = std::chrono::steady_clock;
     Clock::time_point started = Clock::now(), repaint{};
     bool running = false, streaming = false;
@@ -845,7 +812,7 @@ struct Terminal::Frame {
         s += streaming ? " 正在回复  " : " 正在思考  ";
         s += std::to_string(ms / 1000) + "s";
         std::string keys = draft ? "Esc / Ctrl+C 中止 · Tab 排队" : "Esc 中止 · Ctrl+C 任务菜单";
-        if (width(s + "  ·  " + keys) > cols) return keys;
+        if (cells(s + "  ·  " + keys) > cols) return keys;
         return s + "  ·  " + keys;
     }
 };
@@ -893,10 +860,16 @@ void Terminal::Request::poll() {
     throw Cancelled("interrupted");
 }
 
-// Completed lines go to normal scrollback. Only the uncommitted line is
+// Completed lines go to the transcript. Only the uncommitted line is
 // repainted above the editor, so partial chunks never overwrite a draft.
 void Terminal::Request::append(std::string_view text) {
     if (!frame_ || text.empty()) return;
+    if (SessionScreen::current()) {
+        if (!frame_->streaming) std::cout << "  • ";
+        std::cout << printable(text);
+        frame_->streaming = true;
+        return;
+    }
     if (!frame_->streaming) frame_->partial = "  • ";
     frame_->streaming = true;
     auto chunk = printable(text);
@@ -915,6 +888,7 @@ void Terminal::Request::append(std::string_view text) {
 void Terminal::Request::flush() {
     if (!frame_) return;
     frame_->panel.clear();
+    if (frame_->streaming && SessionScreen::current()) std::cout << "\n";
     if (!frame_->partial.empty()) std::cout << frame_->partial << "\n" << std::flush;
     frame_->partial.clear();
     frame_->streaming = false;
@@ -928,6 +902,15 @@ void Terminal::Request::finish() {
     frame_.reset();
 }
 
+void Terminal::refresh_screen() {
+    if (auto* screen = SessionScreen::current()) screen->refresh();
+}
+
+void Terminal::clear_screen(const std::string& notice) {
+    if (auto* screen = SessionScreen::current()) screen->clear(notice);
+    else std::cerr << notice << "\n";
+}
+
 Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
     Frame frame;
     return edit(frame, prompt, tick);
@@ -939,7 +922,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     const bool running = frame.running;
     auto& mentions = frame.mentions;
     Menu menu(slash_commands());
-    bool help = false, dismissed = running;
+    bool help = false, dismissed = running, cleared = false;
     Frame::Clock::time_point quit_until{};
     auto& [pasting, overflow, paste_cr, paste_room, paste] = paste_state_;
     std::string status, query;
@@ -964,8 +947,13 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     };
     auto clear_input = [&] {
         reset();
-        panel.clear();
-        std::cerr << "^C\n";
+        if (SessionScreen::current()) {
+            // A cancelled draft is editor state, not a transcript entry.
+            cleared = true;
+        } else {
+            panel.clear();
+            std::cerr << "^C\n";
+        }
     };
 
     auto cut = [&](size_t start, size_t end) {
@@ -984,10 +972,12 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     bool onboarding = false;
     auto prefix = [&](int cols) {
         auto label = running ? std::string("  › ") : prefix_ + " › ";
-        return width(label) + 4 <= cols ? label : "› ";
+        return cells(label) + 4 <= cols ? label : "› ";
     };
     auto draw = [&] {
-        Screen size;
+        TerminalSize size;
+        panel.title = cleared ? "^C  已清空草稿" : frame.tasks ? "任务" : running ? "回复" : help ? "快捷键" :
+                      onboarding ? "首次连接" : slash() ? "命令" : mentions.visible ? "引用" : "输入";
         if (frame.tasks) {
             std::vector<std::string> rows;
             if (size.rows >= 3) rows.emplace_back("任务仍在运行");
@@ -999,7 +989,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             return;
         }
         auto label = prefix(size.cols);
-        int indent = width(label);
+        int indent = cells(label);
         std::string preview;
         std::string_view view(text);
         auto caret = cursor_;
@@ -1032,6 +1022,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 rest.remove_prefix(n);
             }
         }
+        if (cleared && !size.framed && size.rows > 2) rows.emplace_back("^C  已清空草稿");
         if (!frame.notice.empty() && int(rows.size()) + 2 < size.rows)
             rows.push_back(frame.notice);
         if ((!displaced_.text.empty() || (text.empty() && browsing_draft())) &&
@@ -1058,9 +1049,9 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 int room = size.cols - indent;
                 if (running)
                     content += room >= 36 ? "可先写下一条，回复结束后按 Enter 发送" : "可先写下一条";
-                else if (room >= width("输入任务，或按 / 查看命令")) content += "输入任务，或按 / 查看命令";
-                else if (room >= width("输入任务，/ 查看命令")) content += "输入任务，/ 查看命令";
-                else content += room >= width("/ 查看命令") ? "/ 查看命令" : "/";
+                else if (room >= cells("输入任务，或按 / 查看命令")) content += "输入任务，或按 / 查看命令";
+                else if (room >= cells("输入任务，/ 查看命令")) content += "输入任务，/ 查看命令";
+                else content += room >= cells("/ 查看命令") ? "/ 查看命令" : "/";
             }
             rows.push_back(std::move(content));
         }
@@ -1071,6 +1062,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         if (help && available > 0) {
             const char* shortcuts[] = {"快捷键  ·  Esc 收起", "  /model  模型   /provider  提供商",
                                        "  /effort  推理强度   /window  上下文窗口",
+                                       "  /clear  新对话   Ctrl+L  只清屏",
+                                       "  PgUp / PgDn  翻页   End  回到底部",
                                        "  @  引用文件或协作者   ←→  切换分类",
                                        "  Tab  回复时排队   Shift+← 或 Alt+↑  取回",
                                        "  ↑↓  移动光标或浏览历史   Ctrl+R  搜索历史",
@@ -1086,7 +1079,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             active = mentions.draw(rows, available, size.cols);
         } else if ((onboarding || slash()) && available > 0) {
             if (onboarding && available >= 5) {
-                rows.emplace_back("连接模型服务 · 准备好 Base URL 和 API 密钥");
+                rows.emplace_back(size.cols >= 42 ? "连接模型服务 · 准备好 Base URL 和 API 密钥"
+                                                   : "连接模型服务 · Base URL 和 API 密钥");
                 --available;
             }
             auto& choices = onboarding ? setup : menu;
@@ -1115,6 +1109,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         if (terminating || (running && interrupted)) return Input::Exit;
         if (quit_until != Frame::Clock::time_point{} && Frame::Clock::now() >= quit_until) {
             quit_until = {};
+            cleared = false;
             dirty = true;
         }
         if (interrupted) {
@@ -1151,7 +1146,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         if (!pasting && !frame.tasks) mentions.update(text, cursor_, root_, peers_);
         if (!slash()) query.clear();
         else if (query != text) menu.filter(query = text, true);
-        if (dirty) draw();
+        // Handle a second buffered Ctrl+C before writing more to a slow PTY.
+        if (dirty && (quit_until == Frame::Clock::time_point{} || !readable(0))) draw();
         dirty = false;
         if (running) {
             if (!budget-- || !readable(0)) return Input::Pending;
@@ -1224,6 +1220,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             continue;
         }
         quit_until = {};
+        cleared = false;
         if (pasting) {
             if (key == "\033[201~") {
                 pasting = false;
@@ -1244,6 +1241,15 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             if (key == "\n" || key == "\r" || key == "\t") continue;
         }
         frame.notice.clear();
+        if (key == "\014" && !running) {
+            clear_screen("已清屏 · 保留当前对话和草稿");
+            dirty = true;
+            continue;
+        }
+        if (!help && SessionScreen::current() && SessionScreen::current()->scroll(key)) {
+            dirty = true;
+            continue;
+        }
         if (!help && mentions.visible) {
             auto& choices = mentions.menu;
             if (key == "\033[A" || key == "\033[B") {
@@ -1350,8 +1356,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 setup.move(down);
                 continue;
             }
-            Screen size;
-            Wrapped layout(text, input_.blocks, cursor_, size.cols - width(prefix(size.cols)));
+            TerminalSize size;
+            Wrapped layout(text, input_.blocks, cursor_, size.cols - cells(prefix(size.cols)));
             int target = layout.row + (down ? 1 : -1);
             if (target >= 0 && target < int(layout.rows.size())) {
                 cursor_ = layout.position(target);
@@ -1379,7 +1385,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             if (key == "\t" || item.value != text) {
                 // Never execute a destructive or argument-taking command by prefix.
                 bool complete = key == "\t" || item.value == "/exit" || item.value == "/quit" ||
-                                item.value == "/rollback" || item.value == "/clean" ||
+                                item.value == "/rollback" || item.value == "/clean" || item.value == "/clear" ||
                                 item.label.find('<') != std::string::npos;
                 input_ = {item.value + (complete ? " " : ""), {}};
                 cursor_ = text.size();
@@ -1395,6 +1401,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             bool hidden = login_argument(text);
             prompt = hidden ? "/login ***" : trim(input_.expand(false));
             panel.clear();
+            if (auto* view = SessionScreen::current()) view->follow(prompt);
             std::cerr << prefix_ << " › " << (hidden ? prompt : printable(input_.expand(true))) << "\n";
             if (!hidden) remember(std::move(input_), prompt);
             reset();

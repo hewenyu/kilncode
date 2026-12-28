@@ -1,6 +1,7 @@
 """The CLI and interactive routing share a validated profile selection."""
 import json
 import os
+import re
 import unittest
 
 from support import CLI, answer, profiles
@@ -207,7 +208,11 @@ class Routing(CLI):
         self.key_menu(win)
         output = win.expect("输入 API 密钥", timeout=2)
         path = "/v1/gateway/" + "target" * 12 + "/respond"
-        self.assertIn(self.env["KILNCODE_BASE_URL"] + path, output)
+        # A long destination wraps inside the frame. Both segments must
+        # remain visible in order before the password prompt.
+        rendered = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", output)
+        rendered = re.sub(r"│?\r*\n│ ?", "", rendered)
+        self.assertIn(self.env["KILNCODE_BASE_URL"] + path, rendered)
         self.assertNotIn("access_key=", output)
         self.assertNotIn(self.env["KILNCODE_API_KEY"], output)
         self.assertFalse(self.api.requests)
@@ -588,6 +593,21 @@ class Routing(CLI):
         self.assertEqual(self.rpc("empty")["routing"], {})
         self.assertFalse(self.api.requests)
 
+    def test_provider_progress_follows_the_user_on_back_and_cancel(self):
+        (self.home / "config.yaml").write_text("{}")
+        win = self.window("guide")
+        win.send("")
+        win.expect("1/5 连接服务", timeout=2)
+        win.expect("Base URL")
+        win.send(self.env["KILNCODE_BASE_URL"])
+        win.expect("输入 API 密钥")
+        os.write(win.master, b"\033")
+        win.expect("Base URL")
+        os.write(win.master, b"\033")
+        win.expect("guide ›")
+        self.assertFalse(self.api.requests)
+        self.assertEqual((self.home / "config.yaml").read_text(), "{}")
+
     def test_first_run_discovers_models_and_saves_two_independent_roles(self):
         url = self.env.pop("KILNCODE_BASE_URL") + "/v1"
         self.env.pop("KILNCODE_API_KEY")
@@ -600,7 +620,9 @@ class Routing(CLI):
         win.expect("输入 API 密钥")
         key = "mock-discovery-key"
         win.send(key)
-        self.assertNotIn(key, win.expect("选择模型"))
+        page = win.expect("选择模型")
+        self.assertNotIn(key, page)
+        self.assertIn("2/5 主力模型", page)
         self.assertEqual(len(self.api.requests), 1)
         path, headers, body = self.api.requests[0]
         self.assertEqual((path, headers.get("Authorization"), body), ("/v1/models", "Bearer " + key, None))
@@ -608,14 +630,16 @@ class Routing(CLI):
         win.send("")
         win.expect("选择推理强度")
         win.send("high")
-        win.expect("执行模型")
+        win.expect("3/5 执行模型")
         win.send("单独选择")
         win.expect("选择模型")
         self.assertIn("› left", win.expect("Enter 确认"))
         win.send("right")
         win.expect("选择推理强度")
         win.send("low")
+        win.expect("4/5 上下文")
         summary = self.provider_limits(win)
+        self.assertIn("5/5 核对保存", summary)
         self.assertIn("256K · 压缩阈值 80%（约 204.8K）", summary)
         self.assertNotIn("256000", summary)
         file = self.home / "config.yaml"

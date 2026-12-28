@@ -79,6 +79,8 @@ class Terminal {
     bool take_queued(std::string& prompt);
     void set_status(std::function<std::string()> status) { status_ = std::move(status); }
     void set_onboarding(std::function<bool()> needs_key) { needs_key_ = std::move(needs_key); }
+    void clear_screen(const std::string& notice);
+    void refresh_screen();
     Input next(std::string& prompt, const std::function<bool()>& tick = {});
 };
 } // namespace kilncode

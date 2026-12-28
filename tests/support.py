@@ -171,7 +171,7 @@ class CLI(unittest.TestCase):
         self.addCleanup(self.api.server_close)
         self.addCleanup(self.api.shutdown)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("KILNCODE_")}
-        self.env.update(KILNCODE_HOME=str(self.home), KILNCODE_API_KEY=KEY,
+        self.env.update(TERM="xterm-256color", KILNCODE_HOME=str(self.home), KILNCODE_API_KEY=KEY,
                         KILNCODE_BASE_URL=f"http://127.0.0.1:{self.api.server_port}")
 
         self.config({"retry": {"base_delay_ms": 1, "max_delay_ms": 8}})

@@ -58,6 +58,7 @@ class Corps {
     Json switch_route(const Json& req, bool announce = true);
     void record_change(const Json& change);
     void reconcile_turn(const Json& events);
+    void reset_conversation();
     void remember_inline_reply(const Json& result);
     void commit_mail(const Json& row, uint64_t turn);
     void gather_mail();

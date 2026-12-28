@@ -1,0 +1,474 @@
+#include "tui/screen.hpp"
+#include "core/types.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <ftxui/screen/string.hpp>
+#include <iostream>
+#include <sys/ioctl.h>
+
+namespace kilncode {
+namespace {
+SessionScreen* active = nullptr;
+volatile std::sig_atomic_t owned = 0, suspended = 0, invalidated = 0;
+constexpr char enter[] = "\033[?1049h\033[2J\033[H";
+constexpr char leave_alt[] = "\033[0m\033[?25h\033[?1049l";
+void pause_between_prompts(int) {
+    suspend_screen();
+    signal(SIGTSTP, SIG_DFL);
+    raise(SIGTSTP);
+}
+void resume_between_prompts(int) {
+    resume_screen();
+    signal(SIGTSTP, pause_between_prompts);
+}
+
+std::string rule(int n) {
+    std::string out;
+    while (n-- > 0) out += "─";
+    return out;
+}
+
+std::string directory(const Json& meta) {
+    auto dir = one_line(meta.value("root", ""), 4096);
+    if (auto home = std::getenv("HOME"); home && *home && dir.starts_with(std::string(home) + "/"))
+        dir.replace(0, std::string_view(home).size(), "~");
+    return dir;
+}
+
+// Keep terminal positioning and color out of the transcript. Provider text
+// already passes through printable() before reaching either output stream.
+std::string plain(std::string_view s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\033' && s.substr(i, 2) == "\033[") {
+            i += 2;
+            while (i < s.size() && (s[i] < '@' || s[i] > '~')) ++i;
+        } else if (s[i] == '\t') out += "    ";
+        else if (s[i] != '\r') out += s[i];
+    }
+    return printable(out);
+}
+} // namespace
+
+void suspend_screen() {
+    if (!owned || suspended) return;
+    suspended = 1;
+    auto n = ::write(STDERR_FILENO, leave_alt, sizeof(leave_alt) - 1);
+    (void)n;
+}
+
+void resume_screen() {
+    if (!owned || !suspended) return;
+    suspended = 0;
+    invalidated = 1;
+    auto n = ::write(STDERR_FILENO, enter, sizeof(enter) - 1);
+    (void)n;
+}
+
+TerminalSize::TerminalSize() {
+    winsize ws{};
+    ioctl(STDERR_FILENO, TIOCGWINSZ, &ws);
+    width = ws.ws_col ? ws.ws_col : 80;
+    height = ws.ws_row ? ws.ws_row : 24;
+    framed = active && width >= 32 && height >= 10;
+    // Drop padding before sacrificing the active menu or the input cursor.
+    cols = std::max(1, width - (framed ? (width >= 48 ? 4 : 2) : 1));
+    rows = height - (framed ? 3 : 0);
+}
+
+int cells(std::string_view s) {
+    return ftxui::string_width(std::string(s));
+}
+size_t fit(std::string_view s, int columns) {
+    if (columns <= 0) return 0;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        auto next = pos + 1;
+        while (next < s.size() && (static_cast<unsigned char>(s[next]) & 0xc0) == 0x80) ++next;
+        columns -= next == pos + 1 ? 1 : cells(s.substr(pos, next - pos));
+        if (columns < 0) break;
+        pos = next;
+    }
+    return pos;
+}
+
+std::string line(std::string_view s, int cols) {
+    if (cols <= 0) return {};
+    auto text = printable(s);
+    for (auto& c : text)
+        if (c == '\n' || c == '\t') c = ' ';
+    if (fit(text, cols) == text.size()) return text;
+    return text.substr(0, fit(text, cols - 1)) + "…";
+}
+
+bool light_background() {
+    const char* colors = std::getenv("COLORFGBG");
+    if (!colors) return false;
+    std::string_view value(colors);
+    auto bg = value.substr(value.rfind(';') + 1);
+    return bg == "7" || bg == "15" || bg == "255";
+}
+
+SessionScreen::SessionScreen(const Json& meta, bool interactive)
+    : meta_(meta), tty_(std::cerr.rdbuf()), color_(!std::getenv("NO_COLOR")), light_(light_background()) {
+    const auto term = std::getenv("TERM");
+    if (!interactive || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) || !isatty(STDERR_FILENO) ||
+        (term && std::string_view(term) == "dumb")) return;
+    std::cout.flush();
+    std::cerr.flush();
+    struct sigaction action{};
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    action.sa_handler = pause_between_prompts;
+    sigaction(SIGTSTP, &action, &tstp_);
+    action.sa_handler = resume_between_prompts;
+    sigaction(SIGCONT, &action, &cont_);
+    active = this;
+    owned = 1;
+    tty_ << enter << std::flush;
+    out_ = std::cout.rdbuf(this);
+    err_ = std::cerr.rdbuf(this);
+    if (!color_ || std::getenv("REDUCE_MOTION")) phase_ = 6;
+}
+
+SessionScreen::~SessionScreen() { leave(); }
+SessionScreen* SessionScreen::current() { return active; }
+std::ostream& SessionScreen::display() { return active ? active->tty_ : std::cerr; }
+
+void SessionScreen::leave() {
+    if (active != this) return;
+    std::cout.rdbuf(out_);
+    std::cerr.rdbuf(err_);
+    active = nullptr;
+    owned = 0;
+    if (!suspended) tty_ << leave_alt << std::flush;
+    suspended = 0;
+    sigaction(SIGTSTP, &tstp_, nullptr);
+    sigaction(SIGCONT, &cont_, nullptr);
+}
+
+void SessionScreen::overlay(bool showing) {
+    overlay_ = showing;
+    invalidated = 1;
+    tty_ << "\033[H\033[2J" << std::flush;
+}
+
+void SessionScreen::clear(const std::string& notice) {
+    notice_ = notice;
+    report_ = std::string::npos;
+    history_.clear();
+    wrapped_.clear();
+    partial_.clear();
+    bytes_ = pending_ = offset_ = 0;
+    invalidated = 1;
+}
+
+void SessionScreen::follow(std::string_view prompt) {
+    offset_ = 0;
+    notice_.clear();
+    auto command = prompt.substr(0, prompt.find(' '));
+    // Start long reference pages at their heading. Normal conversation
+    // always follows the latest response.
+    report_ = command == "/help" || command == "/context" || command == "/models" ||
+              command == "/corps" || command == "/plugins" ? history_.size() : std::string::npos;
+}
+
+bool SessionScreen::scroll(const std::string& key) {
+    if (key == "\033[5~") offset_ += std::max(1, page_ - 2);
+    else if (key == "\033[6~") offset_ = std::max(0, offset_ - std::max(1, page_ - 2));
+    else if (offset_ && (key == "\033[F" || key == "\033OF" || key == "\033[4~" || key == "\033")) offset_ = 0;
+    else return false;
+    return true;
+}
+
+SessionScreen::int_type SessionScreen::overflow(int_type ch) {
+    if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+        auto c = traits_type::to_char_type(ch);
+        xsputn(&c, 1);
+    }
+    return traits_type::not_eof(ch);
+}
+
+std::streamsize SessionScreen::xsputn(const char* data, std::streamsize count) {
+    // Keep only the live scrollback in memory. The session journal remains complete.
+    constexpr size_t limit = 512 * 1024;
+    std::string_view text(data, count);
+    while (!text.empty()) {
+        auto n = text.find_first_of("\r\n");
+        partial_.append(text.substr(0, n));
+        if (partial_.size() > limit) partial_.erase(0, partial_.size() - limit);
+        if (n == text.npos) break;
+        if (text[n] == '\r') {
+            // Progress replaces the pending line with CR + EL. CRLF is a
+            // single line ending even when split across two writes.
+            if (text.substr(n + 1).starts_with("\033[")) partial_.clear();
+        } else {
+            auto content = plain(partial_);
+            partial_.clear();
+            if (!content.empty() || (!history_.empty() && !history_.back().empty())) {
+                bytes_ += content.size();
+                history_.push_back(std::move(content));
+            }
+            while (history_.size() > 2048 || bytes_ > limit) {
+                bytes_ -= history_.front().size();
+                history_.pop_front();
+                if (report_ && report_ != std::string::npos) --report_;
+                pending_ = 0;
+            }
+        }
+        text.remove_prefix(n + 1);
+    }
+    dirty_ = true;
+    return count;
+}
+
+void SessionScreen::wrap(int cols) {
+    if (!pending_ || columns_ != cols) {
+        wrapped_.clear();
+        columns_ = cols;
+        pending_ = 0;
+    }
+    auto old = wrapped_.size();
+    while (pending_ < history_.size()) {
+        if (pending_ == report_) first_row_ = int(wrapped_.size());
+        std::string_view rest(history_[pending_++]);
+        do {
+            auto n = fit(rest, cols);
+            if (!n && !rest.empty()) break;
+            wrapped_.emplace_back(rest.substr(0, n));
+            rest.remove_prefix(n);
+        } while (!rest.empty());
+    }
+    if (offset_ && old) offset_ += int(wrapped_.size() - old);
+}
+
+std::string SessionScreen::style(int dark, int light, bool bold) const {
+    if (!color_) return {};
+    return std::string(bold ? "\033[1;38;5;" : "\033[38;5;") + std::to_string(light_ ? light : dark) + "m";
+}
+
+std::vector<std::string> SessionScreen::home(int rows, int cols) const {
+    const auto& routes = meta_.at("routing");
+    const auto reset = color_ ? "\033[0m" : "";
+    const bool full = meta_.at("permission_mode") == "full";
+    std::vector<std::string> details;
+    auto add = [&](const std::string& name, std::string value) {
+        int room = cols - cells(name) - 2;
+        if (cells(value) > room && value.rfind('/') != value.npos)
+            value = "…" + value.substr(value.rfind('/'));
+        details.push_back(name + "  " + line(value, room));
+    };
+    add("目录", directory(meta_));
+    add("权限", full ? (cols >= 51 ? "full · 自动运行命令与写入文件，无系统沙箱"
+                                      : "full · 无系统沙箱") : "auto · 按策略审批工具调用");
+    if (!routes.empty()) {
+        for (auto role : {"commander", "executor"}) {
+            const auto& model = routes.at(role);
+            auto value = one_line(model.value("model", ""));
+            if (model.at("reasoning_level").is_string())
+                value += " · " + one_line(model.at("reasoning_level").get<std::string>());
+            add(role == std::string_view("commander") ? (cols >= 48 ? "主力模型" : "主力")
+                                                       : (cols >= 48 ? "执行模型" : "执行"), value);
+        }
+    }
+    if (notice_.empty() && !meta_.value("label", "").empty())
+        add("继续", one_line(meta_.value("label", ""), 120));
+
+    std::vector<std::string> out;
+    if (rows >= int(details.size()) + 7 && cols >= 51) {
+        // A single sweep on entry, never a blocking intro or an idle animation.
+        static constexpr const char* logo[] = {
+            "█   █  █  █      █   █    ▄▀▀▀  ▄▀▀▀▄  █▀▀▀▄  █▀▀▀▀",
+            "█  █   █  █      ██  █    █     █   █  █   █  █    ",
+            "██▀    █  █      █ █ █    █     █   █  █   █  █▀▀▀ ",
+            "█  █   █  █      █  ██    █     █   █  █   █  █    ",
+            "█   █  █  █▄▄▄▄  █   █    ▀▄▄▄  ▀▄▄▄▀  █▄▄▄▀  █▄▄▄▄"};
+        for (auto row : logo) {
+            std::string_view text(row);
+            const auto split = fit(text, 22);
+            const bool sweep = phase_ == int(out.size()) + 1;
+            out.push_back(std::string(std::max(0, (cols - cells(row)) / 2), ' ') +
+                          style(sweep ? 222 : 215, sweep ? 208 : 166, true) + std::string(text.substr(0, split)) +
+                          style(sweep ? 159 : 79, sweep ? 37 : 30, true) + std::string(text.substr(split)) + reset);
+        }
+        out.emplace_back();
+    }
+    int longest = 0;
+    for (const auto& s : details) longest = std::max(longest, cells(s));
+    auto pad = std::string(std::max(0, (cols - longest) / 2), ' ');
+    for (const auto& s : details) {
+        if (int(out.size()) == rows) break;
+        out.push_back(pad + s);
+    }
+    return out;
+}
+
+void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string>& panel,
+                         int row, int col, int active_row, int band, bool placeholder, int offset,
+                         const std::string& title, bool body_only) {
+    if (overlay_ || suspended) return;
+    const int w = size.width, h = size.height, cols = size.cols;
+    const int left = size.framed ? (w - cols) / 2 : 0;
+    const int count = std::min(size.rows, int(panel.size()));
+    const int space = body_only ? page_ : size.rows - count;
+    if (body_only && (invalidated || height_ != h || columns_ != cols || space > size.rows)) return;
+    const bool fresh = invalidated || height_ != h || columns_ != cols;
+    if (fresh) {
+        painted_.assign(h, {});
+        height_ = h;
+        invalidated = 0;
+    }
+    wrap(cols);
+    page_ = space;
+    auto tail = plain(partial_);
+    std::vector<std::string_view> live;
+    for (std::string_view rest(tail); !rest.empty();) {
+        auto n = fit(rest, cols);
+        if (!n) break;
+        live.push_back(rest.substr(0, n));
+        rest.remove_prefix(n);
+    }
+    const int total = int(wrapped_.size() + live.size());
+    if (report_ != std::string::npos && editing_ && !body_only) {
+        offset_ = total - space - first_row_;
+        report_ = std::string::npos;
+    }
+    offset_ = std::clamp(offset_, 0, std::max(0, total - space));
+    const auto edge = style(66, 66), accent = style(80, 30, true), muted = style(247, 240);
+    const std::string reset = color_ ? "\033[0m" : "";
+    std::string out;
+    int last = -2;
+    auto paint = [&](int y, std::string content, bool always = false) {
+        if (y < 0 || y >= h || (!always && content == painted_[y])) return;
+        if (y == last + 1) out += "\n";
+        else out += "\033[" + std::to_string(y + 1) + ";1H";
+        out += content;
+        last = y;
+        painted_[y] = std::move(content);
+    };
+    auto inside = [&](std::string text) {
+        if (size.framed) text = edge + "│" + reset + (left == 2 ? " " : "") + text;
+        text += "\033[K" + reset;
+        if (size.framed) text += "\033[" + std::to_string(w) + "G" + edge + "│" + reset;
+        return text;
+    };
+    auto rail = [&](int y, bool top, const std::string& label, std::string hint) {
+        auto name = line(label, w - 7);
+        int gap = w - cells(name) - 6;
+        if (cells(hint) + 3 > gap) hint.clear();
+        if (!hint.empty()) hint = " " + hint + " ";
+        paint(y, edge + (top ? "╭─ " : "├─ ") + accent + name + reset + edge + " " +
+                 rule(gap - cells(hint)) + reset + muted + hint + reset + edge +
+                 (top ? "─╮" : "─┤") + reset);
+    };
+
+    const bool empty = !total;
+    const int stage = static_cast<int>(setup);
+    static constexpr const char* steps[] = {"", "连接服务", "主力模型", "执行模型", "上下文", "核对保存"};
+    static constexpr const char* tips[] = {
+        "", "先填写服务地址和密钥，系统会自动查询可用模型。",
+        "主力负责与你对话、规划任务和汇总结果。",
+        "执行模型处理并行任务。暂时不确定时，可直接跟随主力。",
+        "按服务实际支持的窗口选择。接近阈值时会自动压缩对话。",
+        "核对两种角色和密钥保存方式，确认后生效。"};
+    if (size.framed && !body_only) {
+        auto id = "@" + one_line(meta_.value("corps_id", ""));
+        auto location = fs::path(directory(meta_)).filename().string();
+        auto mode = meta_.value("permission_mode", "");
+        if (!empty && cells(id + location + mode) + 33 <= w)
+            id = location + "  ·  " + mode + "  ·  " + id;
+        rail(0, true, w >= 43 ? "KilnCode  v" KILNCODE_VERSION : "KilnCode", id);
+    }
+    std::vector<std::string> welcome;
+    if (empty) welcome = home(space, cols);
+    if (!notice_.empty() && space) {
+        if (int(welcome.size()) >= space) welcome.resize(space - 1);
+        if (int(welcome.size()) + 2 <= space) welcome.emplace_back();
+        auto clipped = line(notice_, cols);
+        welcome.push_back(std::string(std::max(0, (cols - cells(clipped)) / 2), ' ') + accent + clipped + reset);
+    }
+    int first = std::max(0, (space - int(welcome.size())) / 2);
+    auto begin = std::max(0, total - space - offset_);
+    for (int i = 0; i < space; ++i) {
+        std::string content;
+        if (empty) {
+            if (i >= first && i - first < int(welcome.size())) content = welcome[i - first];
+        } else if (begin + i < int(wrapped_.size())) {
+            const auto& text = wrapped_[begin + i];
+            if (text.starts_with(meta_.value("corps_id", "") + " › ")) content = accent + text + reset;
+            else if (text.starts_with("kilncode:")) content = style(210, 124) + text + reset;
+            else content = text;
+        } else if (begin + i < total) content = live[begin + i - int(wrapped_.size())];
+        if (stage && !offset_ && space - total >= 5 && cols >= 42) {
+            const int middle = (space + total) / 2;
+            if (i == middle - 1) {
+                std::string track;
+                const char* labels[] = {"连接", "主力", "执行", "窗口", "保存"};
+                for (int n = 1; n <= 5; ++n) {
+                    if (n > 1) track += "   ";
+                    track += (n == stage ? accent : muted) + (n < stage ? "✓ " : n == stage ? "› " : "· ") +
+                             labels[n - 1] + reset;
+                }
+                content = std::string((cols - 42) / 2, ' ') + track;
+            } else if (i == middle + 1 && cells(tips[stage]) <= cols) {
+                content = std::string((cols - cells(tips[stage])) / 2, ' ') + tips[stage];
+            }
+        }
+        paint(i + int(size.framed), inside(content));
+    }
+    if (!body_only) {
+        if (size.framed) {
+            std::string hint;
+            if (offset_) hint = w >= 55 ? "PgUp / PgDn 翻页  ·  End 回到底部" : "PgDn  End";
+            else if (total > space) hint = "PgUp 回看";
+            auto heading = stage ? std::to_string(stage) + "/5 " + steps[stage] : title;
+            if (offset_) heading = "回看 ↑" + std::to_string(offset_);
+            rail(1 + space, false, heading, hint);
+        }
+        const int base = space + (size.framed ? 2 : 0);
+        for (int i = 0; i < count; ++i) {
+            std::string s;
+            if (color_) {
+                if (i == active_row) s = light_ ? "\033[48;5;152;38;5;23m" : "\033[48;5;23;38;5;159m";
+                else if (i >= offset && i < band + offset)
+                    s = light_ ? (placeholder ? "\033[48;5;255;38;5;240m" : "\033[48;5;255;38;5;234m")
+                               : (placeholder ? "\033[48;5;236;38;5;250m" : "\033[48;5;236;38;5;255m");
+                else if (i == count - 1) s = muted;
+                else if (!band && i == row - 1) s = accent;
+            }
+            paint(base + i, inside(s + line(panel[i], cols)), true);
+        }
+        if (size.framed) paint(h - 1, edge + "╰" + rule(w - 2) + "╯" + reset, true);
+        out += "\033[" + std::to_string(std::clamp(base + row + 1, 1, h)) + ";" +
+               std::to_string(std::clamp(left + col + 1, 1, w)) + "H";
+    }
+    dirty_ = false;
+    if (out.empty()) return;
+    // Repaint from the origin on resize without touching shell scrollback.
+    if (fresh) out.insert(0, "\033[2J\033[H");
+    if (body_only) out = "\0337" + out + "\0338";
+    tty_ << ("\033[?25l" + out + "\033[?25h") << std::flush;
+}
+
+void SessionScreen::show(const TerminalSize& size, const std::vector<std::string>& rows, int row,
+                         int col, int active_row, int band, bool placeholder, int offset,
+                         const std::string& title) {
+    draw(size, rows, row, col, active_row, band, placeholder, offset, title);
+}
+
+void SessionScreen::refresh(bool force) {
+    if (overlay_ || suspended) return;
+    const auto now = Clock::now();
+    if (phase_ < 6 && now >= next_) {
+        ++phase_;
+        next_ = now + std::chrono::milliseconds(55);
+        if (page_ && history_.empty() && partial_.empty())
+            draw(TerminalSize{}, {}, 0, 0, -1, 0, false, 0, {}, true);
+    }
+    if (dirty_ && editing_ && force && page_) {
+        draw(TerminalSize{}, {}, 0, 0, -1, 0, false, 0, {}, true);
+    } else if (dirty_ && !editing_) {
+        draw(TerminalSize{}, {"  ·  正在处理…"}, 0, 0, -1, 0, false, 0, "执行");
+    }
+}
+} // namespace kilncode

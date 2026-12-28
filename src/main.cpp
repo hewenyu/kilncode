@@ -34,6 +34,9 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   --executor Profile     --executor-effort 档位
   --max-concurrent-units N       --headless      --json      --version
 
+终端内按 / 查看命令，? 查看快捷键，PgUp / PgDn 翻页。
+Ctrl+L 只清屏，/clear 开始新对话并保留历史，空闲时连按两次 Ctrl+C 退出。
+
 配置从 ~/.kilncode/config.yaml 与项目 .kilncode/config.yaml 加载。
 默认 full 模式自动执行命令和写入，没有系统沙箱。仅在可信项目中使用。
 )";

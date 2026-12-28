@@ -1,4 +1,5 @@
 #include "corps/commander.hpp"
+#include "tui/screen.hpp"
 #include <algorithm>
 #include <fcntl.h>
 #include <iostream>
@@ -134,6 +135,7 @@ class Foreground {
         Fd sink(open("/dev/null", O_RDWR | O_CLOEXEC));
         if (!sink) system_error("open /dev/null");
         if (setsid() < 0) system_error("detach terminal");
+        if (auto* screen = SessionScreen::current()) screen->leave();
         std::cerr << "  后台运行中 · kilncode status " << id
                   << " · 完成后运行 kilncode resume " << id << "\n" << std::flush;
         for (int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
@@ -206,7 +208,10 @@ void Corps::reconcile_turn(const Json& events) {
                 inline_replies_.erase({p.at("from"), p.at("in_reply_to")});
             continue;
         }
-        if (type == "user_input") {
+        if (clears_context(event)) {
+            reset_conversation();
+            restore_members = false;
+        } else if (type == "user_input") {
             meta.update({{"turn_id", p.at("turn_id")},
                          {"task", clip(p.at("text").get<std::string>(), 800)},
                          {"label", p.value("label", "")}, {"swarm", p.value("swarm", false)},
@@ -560,6 +565,9 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         };
         auto before_commit = [&] {
             if (!live) return;
+            // Paint the final packet before the signal handshake without
+            // reading keys that belong to the next idle prompt.
+            if (auto* screen = SessionScreen::current()) screen->refresh(true);
             if (foreground_) foreground_->sync_signals();
             // No more keyboard reads here. Enter after the last response
             // packet belongs to the next prompt, not the busy editor.
@@ -726,6 +734,7 @@ int Corps::run() {
         // The report carries task success. Exit status signals delivery failure.
         return 0;
     }
+    SessionScreen screen(meta_, interactive_);
     if (interactive_) {
         terminal_.emplace(opt_.id);
         terminal_->set_mentions(cfg_.paths.root, [this] {
@@ -751,7 +760,7 @@ int Corps::run() {
         terminal_->set_onboarding([this] {
             return !cfg_.configured() || !cfg_.missing_key(cfg_.profiles.at(cfg_.commander)).empty();
         });
-        render_welcome(meta_);
+        if (!SessionScreen::current()) render_welcome(meta_);
     } else {
         std::cerr << "  @" << opt_.id << "  " << cfg_.mode();
         if (cfg_.permission == PermissionMode::Full)
@@ -853,6 +862,7 @@ int Corps::run() {
             if (!interactive_ && !opt_.headless) break;
             if (interactive_) std::cerr << "\n";
         } catch (const Halted& e) {
+            screen.leave();
             halt(cfg_.clean(e.what()));
             code = 3;
             break;
@@ -894,6 +904,7 @@ int Corps::run() {
         }
     }
     finish();
+    screen.leave();
     if (interactive_ && !terminating && !code)
         std::cerr << "  已退出 · 继续会话请运行\n  kilncode resume " << opt_.id << "\n";
     return code;

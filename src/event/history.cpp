@@ -344,6 +344,9 @@ int history(const Settings& cfg, const Options& opt) {
         for (size_t i = 0; i < events.size(); ++i) {
             const auto& e = events[i];
             auto name = field(e, "type");
+            // A step number addresses the whole audit trail. The default query
+            // must not surface an earlier conversation after /clear.
+            if (!opt.step && clears_context(e)) index = 0;
             if (name == "model_request" && (!opt.step || step + 1 == opt.step)) index = i;
             if (name == "model_request") ++step;
             if (cmd == "context") continue;
@@ -364,6 +367,8 @@ int history(const Settings& cfg, const Options& opt) {
             std::cout << "\n";
         }
         if (cmd == "context") {
+            if (!index && !opt.step && step)
+                throw Error("本次对话尚未发送请求，指定步骤可查看历史输入");
             if (!index) throw Error("model request step not found");
             std::cout << dump(compile_request(events, index), 2) << "\n";
         }

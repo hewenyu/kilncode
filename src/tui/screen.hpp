@@ -1,0 +1,73 @@
+#pragma once
+
+#include "core/common.hpp"
+#include <chrono>
+#include <deque>
+#include <ostream>
+
+namespace kilncode {
+// The editor and the viewport use the same budget in display cells.
+struct TerminalSize {
+    int cols, rows, width, height;
+    bool framed;
+    TerminalSize();
+};
+
+int cells(std::string_view s);
+size_t fit(std::string_view s, int columns);
+std::string line(std::string_view s, int columns);
+bool light_background();
+
+// Only one foreground commander owns the TTY. Ordinary command output goes
+// into a bounded, reflowable transcript. Control sequences use display().
+class SessionScreen final : private std::streambuf {
+    const Json& meta_;
+    std::ostream tty_;
+    std::streambuf *out_ = nullptr, *err_ = nullptr;
+    std::deque<std::string> history_;
+    std::vector<std::string> wrapped_, painted_;
+    size_t bytes_ = 0, pending_ = 0, report_ = std::string::npos;
+    int first_row_ = 0;
+    std::string partial_, notice_;
+    int columns_ = 0, height_ = 0, offset_ = 0, page_ = 0;
+    bool color_, light_, overlay_ = false, dirty_ = false, editing_ = false;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point next_{};
+    int phase_ = 0;
+    struct sigaction tstp_{}, cont_{};
+
+    int_type overflow(int_type ch) override;
+    std::streamsize xsputn(const char* data, std::streamsize count) override;
+    void wrap(int cols);
+    std::vector<std::string> home(int rows, int cols) const;
+    std::string style(int dark, int light, bool bold = false) const;
+    void draw(const TerminalSize& size, const std::vector<std::string>& panel,
+              int row, int col, int active, int band, bool placeholder, int offset,
+              const std::string& title, bool body_only = false);
+
+  public:
+    SessionScreen(const Json& meta, bool interactive);
+    ~SessionScreen() override;
+    SessionScreen(const SessionScreen&) = delete;
+    SessionScreen& operator=(const SessionScreen&) = delete;
+    static SessionScreen* current();
+    static std::ostream& display();
+    void leave();
+    enum class Setup { None, Service, Main, Worker, Limits, Confirm };
+    Setup setup = Setup::None;
+    void overlay(bool active);
+    void editing(bool value) { editing_ = value; }
+    bool changed() const { return dirty_; }
+    void clear(const std::string& notice);
+    void follow(std::string_view prompt);
+    bool scroll(const std::string& key);
+    void refresh(bool force = false);
+    void show(const TerminalSize& size, const std::vector<std::string>& rows,
+              int row, int col, int active, int band, bool placeholder, int offset,
+              const std::string& title);
+};
+
+// Signal handlers can only change atomic flags and write fixed sequences.
+void suspend_screen();
+void resume_screen();
+} // namespace kilncode

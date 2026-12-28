@@ -457,7 +457,7 @@ class Collaboration(CLI):
         self.sequence(answer(call("shell", cmd)), rejected, answer(text="approved"),
                       answer(call("shell", cmd)), answer(text="automatic"))
         win.send("run command")
-        win.expect("裁决 [1/2/3]")
+        modal = win.expect("裁决 [1/2/3]")
         for _ in range(30):
             evt = json.loads(stream.readline())
             if evt["type"] == "approval_requested":
@@ -473,13 +473,17 @@ class Collaboration(CLI):
         with (Path(snap["socket"]).parent / "leases/build-test.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.rpc("guard", "resolve_approval", approval_id=approval, decision="allow_and_whitelist")
-        win.expect("\033[?1049l")
-        win.expect("approved")
-        win.expect("guard ›")
+        # Approval belongs to the running session. Pushing another alternate
+        # screen or popping it here can expose the shell behind the editor.
+        modal += win.expect("approved")
+        modal += win.expect("guard ›")
+        self.assertNotIn("\033[?1049", modal)
         self.assertEqual(self.rpc("guard")["pending_approvals"], [])
         stale = {"op": "resolve_approval", "approval_id": approval, "decision": "reject"}
         self.assertIn("already resolved", self.cli("rpc", "guard", json.dumps(stale), code=1).stderr)
-        win.exit()
+        win.send("/exit")
+        win.expect("\033[?1049l")
+        self.assertEqual(win.p.wait(timeout=3), 0)
         self.cli("resume", "guard", "run command again")
         self.assertEqual((self.root / "count").read_text(), "xx")
         self.assertEqual([e["payload"]["source"] for e in self.events() if e["type"] == "audit_decision"],
