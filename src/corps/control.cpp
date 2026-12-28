@@ -182,9 +182,21 @@ void Corps::pulse() {
             approvals_.poll_console([this](const Json& ev) { emit(ev); }, [this] { refresh(); });
     }
     if (Clock::now() >= next_check_) {
-        plugins_.reap();
-        if (!unit_.active()) gather_mail();
         next_check_ = Clock::now() + std::chrono::milliseconds(100);
+        plugins_.reap();
+        if (!unit_.active()) {
+            try {
+                gather_mail();
+                last_mail_error_.clear();
+            } catch (const std::exception& e) {
+                if (busy_) throw;
+                auto msg = cfg_.clean(e.what());
+                if (msg != last_mail_error_) {
+                    last_mail_error_ = msg;
+                    std::cerr << "  收件箱读取异常  " << printable(msg) << "\n";
+                }
+            }
+        }
     }
 }
 

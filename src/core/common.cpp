@@ -1,6 +1,7 @@
 #include "core/common.hpp"
 #include <cerrno>
 #include <ctime>
+#include <fcntl.h>
 #include <iomanip>
 #include <poll.h>
 #include <random>
@@ -21,12 +22,23 @@ std::string new_id() {
 }
 
 void private_dir(const fs::path& dir) {
-    fs::create_directories(dir.parent_path());
-    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) system_error("create private directory");
+    fs::path target = dir.lexically_normal();
+    if (target.filename().empty() && target != target.root_path()) target = target.parent_path();
+    if (!target.parent_path().empty() && target.parent_path() != target)
+        fs::create_directories(target.parent_path());
+    if (mkdir(target.c_str(), 0700) != 0 && errno != EEXIST) system_error("create private directory");
     struct stat st{};
-    if (lstat(dir.c_str(), &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+    if (lstat(target.c_str(), &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
         (st.st_mode & 0077) != 0)
-        throw Error("directory must be private (0700): " + dir.string());
+        throw Error("directory must be private (0700): " + target.string());
+}
+
+void sync_parent(const fs::path& path) {
+    auto parent = path.parent_path();
+    if (parent.empty()) parent = ".";
+    Fd dir(open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!dir) return;
+    fsync(dir.get());
 }
 
 std::string timestamp() {
@@ -84,7 +96,12 @@ void write_all(int fd, std::string_view data) {
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             pollfd pfd{fd, POLLOUT, 0};
-            if (::poll(&pfd, 1, 50) < 0 && errno != EINTR) system_error("poll write");
+            auto rc = ::poll(&pfd, 1, 50);
+            if (rc < 0 && errno != EINTR) system_error("poll write");
+            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                errno = EPIPE;
+                system_error("write");
+            }
             continue;
         }
         if (n <= 0) system_error("write");

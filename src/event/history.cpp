@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <iostream>
+#include <poll.h>
 #include <sstream>
 #include <sys/file.h>
 
@@ -15,16 +16,20 @@ Json session_files(const Paths& paths) {
     if (!fs::exists(paths.sessions)) return result;
     for (const auto& f : fs::recursive_directory_iterator(paths.sessions)) {
         if (!f.is_regular_file() || f.is_symlink() || f.path().extension() != ".jsonl") continue;
-        uint64_t offset = 0;
-        auto headers = lines(f.path(), offset, 1);
-        if (headers.empty()) continue;
-        auto& row = headers[0];
-        if (!row.contains("actor")) continue;
-        result.push_back({{"actor", row.at("actor")},
-                          {"corps_id", row.at("corps_id")},
-                          {"start", row.at("ts_ms")},
-                          {"file", f.path().string()},
-                          {"mtime", f.last_write_time().time_since_epoch().count()}});
+        try {
+            uint64_t offset = 0;
+            auto headers = lines(f.path(), offset, 1);
+            if (headers.empty()) continue;
+            auto& row = headers[0];
+            if (!row.contains("actor")) continue;
+            result.push_back({{"actor", row.at("actor")},
+                              {"corps_id", row.at("corps_id")},
+                              {"start", row.at("ts_ms")},
+                              {"file", f.path().string()},
+                              {"mtime", f.last_write_time().time_since_epoch().count()}});
+        } catch (const std::exception&) {
+            continue;
+        }
     }
     std::sort(result.begin(), result.end(),
               [](auto& a, auto& b) { return a.at("mtime") > b.at("mtime"); });
@@ -132,7 +137,12 @@ int history(const Settings& cfg, const Options& opt) {
             for (const auto& row : discover(paths, false)) {
                 auto cid = row.at("corps_id").get<std::string>();
                 if (!id.empty() && cid != id) continue;
-                auto owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
+                Fd owner;
+                for (int attempt = 0; attempt < (row.value("online", false) ? 1 : 5); ++attempt) {
+                    owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
+                    if (owner) break;
+                    poll(nullptr, 0, 15);
+                }
                 if (!owner || row.value("online", false)) {
                     if (!id.empty()) throw Error("cannot clean an online corps: " + id);
                     continue;

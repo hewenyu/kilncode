@@ -66,15 +66,20 @@ bool alive(Json& row, const fs::path& run) {
     check_id(id);
     auto pid = row.value("pid", 0);
     if (!row.value("online", false) && pid <= 0) return false;
-    auto owned = lock_file(run / (id + ".lock"), LOCK_EX | LOCK_NB);
-    if (!owned && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
-    if (owned && row.value("online", false)) {
+    auto shared = lock_file(run / (id + ".lock"), LOCK_SH | LOCK_NB);
+    if (!shared && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
+    if (shared && row.value("online", false)) {
+        shared = Fd();
+        auto owned = lock_file(run / (id + ".lock"), LOCK_EX | LOCK_NB);
+        if (!owned && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
+        if (!owned) return false;
         auto file = run / (id + ".meta.json");
         auto latest = load_json(file);
         if (latest.value("pid", 0) == pid && latest.value("online", false)) {
             unlink((run / (id + ".sock")).c_str());
             latest["revision"] = latest.value("revision", uint64_t{}) + 1;
             latest["online"] = false;
+            latest["pid"] = 0;
             latest["pending_approvals"] = Json::array();
             latest["active_units"] = Json::array();
             if (latest.value("status", "") != "halted") latest["status"] = "offline";
@@ -145,7 +150,7 @@ Fd connect_socket(const fs::path& path) {
     return fd;
 }
 
-std::string read_frame(int fd, std::string& bytes) {
+std::string read_frame(int fd, std::string& bytes, bool* eof) {
     std::array<char, 8192> buf;
     for (;;) {
         auto end = bytes.find('\n');
@@ -157,7 +162,13 @@ std::string read_frame(int fd, std::string& bytes) {
         auto n = read(fd, buf.data(), buf.size());
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return {};
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) throw Error("local connection closed");
+        if (n <= 0) {
+            if (eof && n == 0) {
+                *eof = true;
+                return {};
+            }
+            throw Error("local connection closed");
+        }
         bytes.append(buf.data(), size_t(n));
         if (bytes.size() > 4 * 1024 * 1024) throw Error("local frame too large");
     }
@@ -238,11 +249,13 @@ void Server::detach() {
 void Server::flush(Connection& c) {
     while (!c.output.empty() && !c.dead) {
         auto n = write(c.fd.get(), c.output.data(), c.output.size());
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (n <= 0) {
             c.dead = true;
             return;
         }
+        c.active_at = Clock::now();
         c.output.erase(0, static_cast<size_t>(n));
     }
 }
@@ -264,37 +277,44 @@ void Server::tick(const std::function<Json(const Json&)>& handle) {
         if (!client) break;
         if (peers_.size() >= 128) continue;
         nonblocking(client.get());
-        peers_.push_back({std::move(client), {}, {}, false, false});
+        peers_.push_back({std::move(client), {}, {}, false, false, false, Clock::now()});
     }
+    const auto now = Clock::now();
     for (auto& c : peers_) {
         if (c.dead) continue;
         try {
-            for (int n = 0; n < 8; ++n) {
-                auto line = read_frame(c.fd.get(), c.input);
-                if (line.empty()) break;
-                Json reply;
-                try {
-                    auto req = Json::parse(line);
-                    if (req.at("op") == "subscribe") {
-                        c.subscribed = true;
-                        reply = {{"ok", true}, {"type", "subscribed"}};
-                    } else {
-                        reply = handle(req);
-                        if (!reply.contains("ok")) reply["ok"] = true;
+            if (!c.eof_in) {
+                for (int n = 0; n < 8; ++n) {
+                    auto line = read_frame(c.fd.get(), c.input, &c.eof_in);
+                    if (line.empty()) break;
+                    c.active_at = now;
+                    Json reply;
+                    try {
+                        auto req = Json::parse(line);
+                        if (req.at("op") == "subscribe") {
+                            c.subscribed = true;
+                            reply = {{"ok", true}, {"type", "subscribed"}};
+                        } else {
+                            reply = handle(req);
+                            if (!reply.contains("ok")) reply["ok"] = true;
+                        }
+                    } catch (const InvalidEffort& e) {
+                        reply = {
+                            {"ok", false}, {"error", e.what()}, {"available_levels", e.available}};
+                    } catch (const std::exception& e) {
+                        reply = {{"ok", false}, {"error", clip(e.what(), 600)}};
                     }
-                } catch (const InvalidEffort& e) {
-                    reply = {{"ok", false}, {"error", e.what()}, {"available_levels", e.available}};
-                } catch (const std::exception& e) {
-                    reply = {{"ok", false}, {"error", clip(e.what(), 600)}};
-                }
-                c.output += dump(reply) + "\n";
-                flush(c);
-                if (c.output.size() > 4 * 1024 * 1024) {
-                    c.dead = true;
-                    break;
+                    c.output += dump(reply) + "\n";
+                    flush(c);
+                    if (c.output.size() > 4 * 1024 * 1024) {
+                        c.dead = true;
+                        break;
+                    }
                 }
             }
             flush(c);
+            if (c.eof_in && c.output.empty()) c.dead = true;
+            if (!c.subscribed && now - c.active_at > std::chrono::seconds(15)) c.dead = true;
         } catch (const std::exception&) {
             flush(c);
             c.dead = true;

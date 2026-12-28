@@ -10,7 +10,7 @@ Json notify_peer(const Paths& paths, const std::string& to, const Json& message,
 Json rpc(const fs::path& path, const Json& request, int timeout = 2500, const Pump& pump = {});
 Fd connect_socket(const fs::path& path);
 void nonblocking(int fd);
-std::string read_frame(int fd, std::string& bytes);
+std::string read_frame(int fd, std::string& bytes, bool* eof = nullptr);
 
 class Server {
     struct Connection {
@@ -18,6 +18,8 @@ class Server {
         std::string input, output;
         bool subscribed = false;
         bool dead = false;
+        bool eof_in = false;
+        Clock::time_point active_at = Clock::now();
     };
     Fd listener_;
     fs::path path_;

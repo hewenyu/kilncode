@@ -35,6 +35,8 @@ Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
 struct Version {
     std::string hash, text;
     int64_t mtime = 0;
+    int64_t ctime = 0;
+    uint64_t ino = 0;
     uint64_t size = 0;
     unsigned mode = 0644;
     bool stored = true;

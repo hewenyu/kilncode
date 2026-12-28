@@ -351,6 +351,7 @@ int Corps::run() {
     int code = 0;
     for (;;) {
         if (terminating || stop_) break;
+        bool turn_started = false;
         try {
             interrupted = 0;
             std::string input;
@@ -374,6 +375,7 @@ int Corps::run() {
             if (input.empty() && !continuing) {
                 pulse();
                 if (!paused_ && !inbox_.empty()) {
+                    turn_started = true;
                     receive(true);
                     if (!interactive_ && !opt_.headless && inbox_.empty()) break;
                     continue;
@@ -403,6 +405,7 @@ int Corps::run() {
                     }
                 }
             }
+            turn_started = true;
             auto result = turn(input, swarm, continuing);
             if (!result.at("ok").get<bool>() && !interactive_) code = 1;
             if (!interactive_ && !opt_.headless) break;
@@ -414,18 +417,22 @@ int Corps::run() {
         } catch (const std::exception& e) {
             auto message = cfg_.clean(e.what());
             bool cancelled = interrupted || terminating;
-            close_pending(actor_);
-            try {
-                log_->repair();
-                reply_pending("未完成。" + message);
-                log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
-            } catch (...) {
-            }
             std::cerr << "kilncode: " << printable(message) << "\n";
-            meta_["last_error"] = clip(message, 600);
-            meta_["tool"] = "";
-            meta_["unfinished"] = false;
-            transition(CorpsState::Idle);
+            if (turn_started) {
+                close_pending(actor_);
+                try {
+                    log_->repair();
+                    reply_pending("未完成。" + message);
+                    log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+                } catch (...) {
+                }
+                meta_["last_error"] = clip(message, 600);
+                meta_["tool"] = "";
+                meta_["unfinished"] = false;
+                transition(CorpsState::Idle);
+            } else if (interactive_ || opt_.headless) {
+                poll(nullptr, 0, 200);
+            }
             if (!interactive_ && !opt_.headless) {
                 code = cancelled ? 130 : 1;
                 break;
@@ -448,7 +455,12 @@ int start(Settings cfg, Options options) {
                 throw Error("corps ID already assigned; use kilncode resume " + options.id);
         }
     }
-    auto ownership = lock_file(cfg.paths.run / (options.id + ".lock"), LOCK_EX | LOCK_NB);
+    Fd ownership;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        ownership = lock_file(cfg.paths.run / (options.id + ".lock"), LOCK_EX | LOCK_NB);
+        if (ownership) break;
+        poll(nullptr, 0, 15);
+    }
     if (!ownership) throw Error("corps already online: " + options.id);
     Corps leader(std::move(cfg), std::move(options), std::move(ownership));
     guard = Fd();

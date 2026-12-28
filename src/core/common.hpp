@@ -68,6 +68,7 @@ constexpr size_t output_limit = 24 * 1024;
 std::string timestamp();
 std::string new_id();
 void private_dir(const fs::path& path);
+void sync_parent(const fs::path& path);
 std::string trim(std::string_view text);
 std::string printable(std::string_view text);
 std::string clip(std::string_view text, size_t limit = output_limit);
