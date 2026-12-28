@@ -549,15 +549,16 @@ int Corps::run() {
             std::cerr << "kilncode: " << printable(message) << "\n";
             if (turn_started_) {
                 close_pending(actor_);
-                try {
-                    log_->repair();
-                    reply_pending("未完成。" + message);
-                    log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
-                } catch (...) {
-                }
                 meta_["last_error"] = clip(message, 600);
                 meta_["tool"] = "";
                 meta_["unfinished"] = false;
+                try {
+                    log_->repair();
+                    reply_pending("未完成。" + message);
+                    refresh(false);
+                    log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+                } catch (...) {
+                }
                 transition(CorpsState::Idle);
             } else {
                 close_pending(actor_);
