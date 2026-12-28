@@ -5,6 +5,7 @@
 #include <csignal>
 #include <ftxui/screen/string.hpp>
 #include <iostream>
+#include <optional>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -143,27 +144,41 @@ std::string line(std::string_view s, int cols) {
     return text.substr(0, fit(text, cols - 1)) + "…";
 }
 
-// Keep the model and exit key legible. Shrink separators first, then drop
-// complete optional fields rather than clipping a percentage or a shortcut.
+// Keep percentages intact. On narrow screens the cache reading and active
+// key take precedence over the directory and optional shortcut hint.
 std::string footer(std::string text, int cols, const std::string& action) {
     int room = cols - width(action) - 2;
     if (room < 4) return cols >= width(action) ? action : "Ctrl+C";
     if (width(text) > room) {
-        // Compact separators let the standard model, project, context and
-        // shortcut hints share the last line on an 80-column terminal.
-        std::string compact = text;
-        for (auto i = compact.find("  │  "); i != compact.npos; i = compact.find("  │  ", i + 1))
-            compact.replace(i, std::string_view("  │  ").size(), "  ");
-        if (width(compact) <= room) text = std::move(compact);
+        constexpr std::string_view sep = "  │  ";
+        std::vector<std::string> fields;
+        size_t start = 0;
+        for (;;) {
+            auto end = text.find(sep, start);
+            fields.push_back(text.substr(start, end - start));
+            if (end == text.npos) break;
+            start = end + sep.size();
+        }
+        text = fields.front();
+        for (size_t i = 1; i < fields.size(); ++i) text += "  " + fields[i];
+        if (width(text) > room && fields.size() == 5) {
+            auto& model = fields[0];
+            auto& cache = fields[3];
+            auto detail = fields[2] + "  " + cache;
+            int folder_room = room - width(model) - width(detail) - 4;
+            if (folder_room >= 4)
+                text = model + "  " + line(fields[1], folder_room) + "  " + detail;
+            else if (width(model) + 2 + width(detail) <= room)
+                text = model + "  " + detail;
+            else {
+                int available = room - width(cache) - 2;
+                if (width(model) > available && model.find(" · ") != model.npos)
+                    model.resize(model.find(" · "));
+                if (available > 1) text = line(model, available) + "  " + cache;
+                else text = width(cache) <= room + 1 ? cache : line(model, room);
+            }
+        } else if (width(text) > room) text = line(fields.front(), room);
     }
-    while (width(text) > room) {
-        auto split = text.rfind("  │  ");
-        if (split == text.npos) break;
-        text.resize(split);
-    }
-    if (width(text) > room && text.find(" · ") != text.npos)
-        text.resize(text.find(" · "));
-    text = line(text, room);
     return text + std::string(cols - width(text) - width(action), ' ') + action;
 }
 
@@ -178,22 +193,27 @@ bool light_background() {
 // Repaint only the rows belonging to this prompt. Leave transcript scrollback
 // and the approval screen alone. Coordinates are display cells, not bytes.
 struct InlinePanel {
-    int above = -1, previous_cols = 0;
+    int above = -1, previous_cols = 0, previous_rows = 0;
     bool color = !std::getenv("NO_COLOR"), light = light_background();
     std::vector<std::string> previous;
 
-    std::string erase(int cols) const {
+    std::string erase(Screen size) const {
         if (above < 0) return {};
         int up = above;
-        if (cols < previous_cols) {
+        if (size.cols < previous_cols) {
             // xterm reflows from the bottom up on shrink, skipping whichever
             // row currently holds the cursor. Screen reserves the last cell,
             // but the terminal uses its full width during reflow.
-            for (int i = int(previous.size()) - 1; i >= 0; --i) {
+            // When height shrinks too, xterm first discards rows below
+            // the cursor. Count only rows guaranteed to survive, otherwise
+            // a clipped footer can erase an earlier reply.
+            int lost = std::max(0, previous_rows - size.rows);
+            int kept = std::max(above + 1, int(previous.size()) - lost);
+            for (int i = kept - 1; i >= 0; --i) {
                 if (i == up) continue;
                 std::string_view rest(previous[i]);
                 while (!rest.empty()) {
-                    auto n = fit(rest, cols + 1);
+                    auto n = fit(rest, size.cols + 1);
                     if (!n || n == rest.size()) break;
                     rest.remove_prefix(n);
                     ++up;
@@ -205,15 +225,17 @@ struct InlinePanel {
         return out + "\033[J";
     }
     void clear() {
-        if (above >= 0) std::cerr << erase(Screen{}.cols);
+        if (above >= 0) std::cerr << erase(Screen{});
         above = -1;
     }
     ~InlinePanel() { clear(); }
 
-    void show(const std::vector<std::string>& rows, int cols, int row, int col, int active = -1,
+    void show(const std::vector<std::string>& rows, Screen size, int row, int col, int active = -1,
               int band = 0, bool placeholder = false, int offset = 0) {
-        std::string out = erase(cols);
+        std::string out = erase(size);
+        int cols = size.cols;
         previous_cols = cols;
+        previous_rows = size.rows;
         previous.clear();
         previous.reserve(rows.size());
         for (int i = 0; i < int(rows.size()); ++i) {
@@ -426,11 +448,11 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
                 active = menu.rows(rows, size.rows - 3 - shown, size.cols, mark_current ? current : items.size());
             if (!warning.empty()) rows.push_back(warning);
             else if (!picker) {
-                if (masked) rows.emplace_back("Enter 确认 · Esc 取消");
+                if (masked) rows.emplace_back(can_back ? "Enter 下一步 · Esc 返回 · Ctrl+C 取消" : "Enter 确认 · Esc 取消");
                 else if (can_back) rows.emplace_back("Enter / Tab 下一步 · Esc 返回 · Shift+Tab 上一步 · Ctrl+C 取消");
                 else rows.emplace_back("Enter / Tab 下一步 · Esc 取消");
             } else rows.push_back(size.cols >= 34 ? "↑↓ 选择 · Enter 确认 · Esc 返回" : "↑↓ 选择 · Enter · Esc");
-            panel.show(rows, size.cols, shown + 1, width(prefix) + col, active);
+            panel.show(rows, size, shown + 1, width(prefix) + col, active);
             dirty = false;
         }
         if (!readable(60)) continue;
@@ -515,7 +537,7 @@ int pick_option(const std::string& title, const std::vector<MenuItem>& items, si
 
 std::string read_field(const std::string& title, const std::function<void()>& tick,
                        bool masked, std::string initial, bool* back,
-                       const std::vector<std::string>& previous) {
+                       const std::vector<std::string>& previous, bool* submitted) {
     RawInput raw;
     auto update = [&] {
         if (tick) tick();
@@ -523,6 +545,7 @@ std::string read_field(const std::string& title, const std::function<void()>& ti
     };
     auto result = inline_prompt(raw, title, {}, 0, update, false, initial, masked, back != nullptr, previous);
     if (back) *back = result == -1;
+    if (submitted) *submitted = result == 0;
     return result == 0 ? trim(initial) : "";
 }
 
@@ -639,29 +662,156 @@ std::string Terminal::Draft::expand(bool labels) const {
 
 Terminal::Terminal(std::string name) : prefix_(std::move(name)) {}
 
+void Terminal::remember(Draft&& draft, const std::string& prompt) {
+    if (prompt.empty() || (!history_.empty() && history_.back().expand(false) == prompt)) return;
+    if (history_.size() == 100) history_.erase(history_.begin());
+    history_.push_back(std::move(draft));
+    position_ = history_.size();
+}
+
+bool Terminal::take_queued(std::string& prompt) {
+    if (!has_queued() || queue_paused_) return false;
+    if (!route_ || route_() != queue_route_) {
+        pause_queue();
+        return false;
+    }
+    auto& next = queued_.front();
+    prompt = trim(next.expand(false));
+    std::cerr << prefix_ << " › " << printable(next.expand(true)) << "\n";
+    remember(std::move(next), prompt);
+    queued_.pop_front();
+    return true;
+}
+
+namespace {
+bool local_input(std::string_view value) {
+    return value.starts_with('/') || value.starts_with('@') || value == "exit" || value == "exit()" ||
+           value == "quit" || value == "quit()";
+}
+
+// Build a bounded list of names only, once per @ token. Never read file
+// contents or follow links from the workspace into other directories.
+struct Mentions {
+    Items items;
+    Menu menu{items};
+    size_t start = std::string::npos, end = 0;
+    std::string query;
+    int scope = 0;
+    bool visible = false;
+
+    void collect(const fs::path& root, const std::function<std::vector<std::string>()>& peers) {
+        items.clear();
+        if (peers)
+            for (auto& id : peers()) items.push_back({"@" + id, "@" + id, "协作者"});
+        auto first_file = items.size();
+        std::error_code ec;
+        fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+        for (int budget = 4096; budget && !ec && it != fs::recursive_directory_iterator();
+             --budget, it.increment(ec)) {
+            auto name = it->path().filename().string();
+            if (name.starts_with('.') || name == "node_modules" || name == "build" ||
+                name == "target" || name == "dist" || name == "__pycache__" ||
+                it->is_symlink(ec) || ec) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (!it->is_regular_file(ec)) continue;
+            auto path = it->path().lexically_relative(root).generic_string();
+            if (path.find_first_of("\r\n\t") != path.npos || printable(path) != path) continue;
+            std::string value = local_input(path) ? "./" + path : path;
+            if (value.find(' ') != value.npos && value.find('"') == value.npos)
+                value = "\"" + value + "\"";
+            items.push_back({std::move(value), path, "文件"});
+        }
+        std::sort(items.begin() + first_file, items.end(),
+                  [](const auto& a, const auto& b) { return a.label < b.label; });
+    }
+
+    void filter() {
+        menu.selected = 0;
+        menu.matches.clear();
+        auto key = lower(query);
+        for (size_t i = 0; i < items.size(); ++i) {
+            bool peer = items[i].value.starts_with('@');
+            if ((scope == 1 && peer) || (scope == 2 && !peer)) continue;
+            if (lower(items[i].label).find(key) != key.npos) menu.matches.push_back(i);
+        }
+    }
+
+    void update(const std::string& text, size_t cursor, const fs::path& root,
+                const std::function<std::vector<std::string>()>& peers) {
+        auto pos = cursor ? text.find_last_of(" \t\n\1", cursor - 1) + 1 : 0;
+        if (root.empty() || pos == cursor || text[pos] != '@' || text.starts_with('/')) {
+            start = std::string::npos;
+            visible = false;
+            return;
+        }
+        auto key = text.substr(pos + 1, cursor - pos - 1);
+        // Delete can change the suffix while the filter prefix stays the same.
+        end = std::min(text.find_first_of(" \t\n\1", cursor), text.size());
+        if (start == pos && key == query) return;
+        if (start != pos) {
+            collect(root, peers);
+            scope = 0;
+        }
+        start = pos;
+        query = std::move(key);
+        visible = true;
+        filter();
+    }
+
+    int draw(std::vector<std::string>& rows, int available, int cols) const {
+        if (available >= 3) {
+            static const char* tabs[] = {"[全部]   文件   协作者", " 全部   [文件]  协作者",
+                                         " 全部    文件  [协作者]"};
+            rows.push_back(tabs[scope]);
+            --available;
+        }
+        int active = menu.rows(rows, std::max(1, available - 1), cols);
+        if (available > 1) rows.push_back("Enter/Tab 插入 · ↑↓ 选择 · ←→ 分类 · Esc 收起");
+        return active;
+    }
+};
+} // namespace
+
 struct Terminal::Frame {
     RawInput raw;
     InlinePanel panel;
     using Clock = std::chrono::steady_clock;
     Clock::time_point started = Clock::now(), repaint{};
     bool running = false, streaming = false;
-    std::string partial;
+    std::string partial, route, notice;
+    Mentions mentions;
+    std::optional<Menu> tasks;
+    bool menu_paste = false;
 
-    std::string progress(int cols) const {
+    void open_tasks(bool queued) {
+        static const Items all{{"cancel", "1. 取消任务", "停止当前任务，留在会话中"},
+                               {"background", "2. 后台运行", "退出终端，任务继续运行"},
+                               {"exit", "3. 退出", "停止当前任务并退出"}};
+        static const Items local{all.front(), {"exit", "2. 退出", all.back().description}};
+        tasks.emplace(queued ? local : all);
+        tasks->filter("");
+    }
+
+    std::string progress(int cols, bool draft) const {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
         static constexpr const char* dots[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
         std::string s = panel.color ? dots[(ms / 120) % 10] : "·";
         s += streaming ? " 正在回复  " : " 正在思考  ";
         s += std::to_string(ms / 1000) + "s";
-        if (cols < 35) return "Esc / Ctrl+C 中止";
-        return s + "  ·  Esc / Ctrl+C 中止";
+        std::string keys = draft ? "Esc / Ctrl+C 中止 · Tab 排队" : "Esc 中止 · Ctrl+C 任务菜单";
+        if (width(s + "  ·  " + keys) > cols) return keys;
+        return s + "  ·  " + keys;
     }
 };
 
-Terminal::Request::Request(Terminal* owner) : owner_(owner) {
+Terminal::Request::Request(Terminal* owner, std::function<void(TaskAction)> action)
+    : owner_(owner), action_(std::move(action)) {
     if (!owner_) return;
     frame_ = std::make_unique<Frame>();
     frame_->running = true;
+    if (owner_->route_) frame_->route = owner_->route_();
     poll();
 }
 
@@ -674,10 +824,29 @@ void Terminal::Request::poll() {
     if (!due && !g_resized && !g_resumed && !readable(0)) return;
     if (due) frame_->repaint = now + std::chrono::milliseconds(frame_->panel.color ? 120 : 1000);
     std::string unused;
-    if (owner_->edit(*frame_, unused, {}) == Input::Exit) {
-        interrupted = 1;
-        throw Cancelled("interrupted");
+    auto input = owner_->edit(*frame_, unused, {});
+    if (input == Input::Pending) return;
+    if (input == Input::Background || input == Input::QuitTask) {
+        // Restore job control and flush visible text before handing off the TTY.
+        auto started = frame_->started;
+        finish();
+        if (input == Input::Background) {
+            try {
+                action_(TaskAction::Background);
+            } catch (const Cancelled&) {
+                throw;
+            } catch (const Error& error) {
+                std::cerr << "  无法转入后台 · " << printable(error.what()) << " · 任务继续运行\n";
+                frame_ = std::make_unique<Frame>();
+                frame_->running = true;
+                frame_->started = started;
+            }
+            return;
+        }
+        action_(TaskAction::Exit);
     }
+    interrupted = 1;
+    throw Cancelled("interrupted");
 }
 
 // Completed lines go to normal scrollback. Only the uncommitted line is
@@ -724,8 +893,10 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     auto& raw = frame.raw;
     auto& panel = frame.panel;
     const bool running = frame.running;
+    auto& mentions = frame.mentions;
     Menu menu(slash_commands());
     bool help = false, dismissed = running;
+    Frame::Clock::time_point quit_until{};
     auto& [pasting, overflow, paste_cr, paste_room, paste] = paste_state_;
     std::string status, query;
     auto& text = input_.text;
@@ -740,6 +911,16 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         cursor_ = 0;
         position_ = history_.size();
         pasting = paste_cr = help = dismissed = overflow = false;
+        if (!displaced_.text.empty()) {
+            input_ = std::move(displaced_);
+            displaced_ = {};
+            cursor_ = displaced_cursor_;
+        }
+    };
+    auto clear_input = [&] {
+        reset();
+        panel.clear();
+        std::cerr << "^C\n";
     };
 
     auto cut = [&](size_t start, size_t end) {
@@ -752,9 +933,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         input_.erase(start, end - start);
         cursor_ = start;
     };
-    const Items setup_options{{"/login", "/login", "配置 API Key"},
-                              {"/provider", "/provider", "设置提供商"},
-                              {"/model", "/model", "切换模型"}};
+    const Items setup_options{{"/provider", "/provider", "配置自定义提供商"}};
     Menu setup(setup_options);
     setup.filter("");
     bool onboarding = false;
@@ -764,6 +943,15 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     };
     auto draw = [&] {
         Screen size;
+        if (frame.tasks) {
+            std::vector<std::string> rows;
+            if (size.rows >= 3) rows.emplace_back("任务仍在运行");
+            int active = frame.tasks->rows(rows, std::max(1, size.rows - 2), size.cols);
+            if (int(rows.size()) < size.rows)
+                rows.emplace_back("↑↓ 选择 · Enter 确认 · Esc 返回");
+            panel.show(rows, size, active, 0, active);
+            return;
+        }
         auto label = prefix(size.cols);
         int indent = width(label);
         std::string preview;
@@ -796,9 +984,19 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 rest.remove_prefix(n);
             }
         }
+        if (!frame.notice.empty() && int(rows.size()) + 2 < size.rows)
+            rows.push_back(frame.notice);
+        if (!displaced_.text.empty() && int(rows.size()) + 2 < size.rows)
+            rows.emplace_back("原草稿已保留 · 重新排队或发送后恢复");
+        if (has_queued() && int(rows.size()) + 2 < size.rows) {
+            auto count = std::to_string(queued_.size()) + " 条";
+            rows.push_back((queue_paused_ ? "队列已暂停 " : "已排队 ") + count + " · Shift+← 或 Alt+↑ 取回编辑");
+            if (int(rows.size()) + 4 < size.rows) rows.push_back("  ↳ " + queued_.back().expand(true));
+        }
         const int offset = int(rows.size());
         int padding = size.rows - offset >= 4 && (!(slash() || onboarding || help) || size.rows >= 6) ? 1 : 0;
-        int limit = std::clamp(size.rows - offset - 2 * padding - 1, 1, 6);
+        int menu_room = mentions.visible ? 2 : 0;
+        int limit = std::clamp(size.rows - offset - 2 * padding - menu_room - 1, 1, 6);
         int first = std::max(0, layout.row - limit + 1);
         int row = padding + layout.row - first;
         rows.resize(offset + padding);
@@ -821,37 +1019,42 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         int active = -1;
         if (help && available > 0) {
             const char* shortcuts[] = {"快捷键  ·  Esc 收起", "  /model  模型   /provider  提供商",
-                                       "  /effort  推理强度   /login  配置 API Key",
+                                       "  /effort  推理强度   /window  上下文窗口",
+                                       "  @  引用文件或协作者   ←→  切换分类",
+                                       "  Tab  回复时排队   Shift+← 或 Alt+↑  取回",
                                        "  ↑↓  移动光标或浏览历史   Ctrl+R  搜索历史",
                                        "  Shift+Enter 或 Alt+Enter  换行   Tab  补全",
                                        "  Ctrl+A / E  行首 / 行尾   Ctrl+U / K  剪切至行首 / 行尾",
                                        "  Ctrl+W  剪切上个词   Ctrl+Y  粘回",
-                                       "  Ctrl+G  快捷键   Ctrl+C  清空草稿，空行退出"};
+                                       "  Ctrl+G  快捷键   Ctrl+C  清空草稿，连按两次退出"};
             for (auto hint : shortcuts) {
                 if (!available--) break;
                 rows.emplace_back(hint);
             }
+        } else if (mentions.visible && available > 0) {
+            active = mentions.draw(rows, available, size.cols);
         } else if ((onboarding || slash()) && available > 0) {
             if (onboarding && available >= 5) {
-                rows.emplace_back("尚未配置 API Key");
+                rows.emplace_back("连接模型服务 · 准备好 Base URL 和 API 密钥");
                 --available;
             }
             auto& choices = onboarding ? setup : menu;
             active = choices.rows(rows, std::max(1, available - 1), size.cols);
             if (available > 1) {
-                if (onboarding) rows.emplace_back("↑↓ 选择 · Enter 确认 · Esc 收起");
+                if (onboarding) rows.emplace_back("Enter 开始配置 · Esc 收起");
                 else rows.emplace_back(size.cols >= 38 ? "↑↓ 选择 · Tab 补全 · Esc 收起" : "↑↓ 选择  Tab 补全  Esc");
             }
         }
         if (size.rows > 1) {
             if (overflow) rows.emplace_back("超过 128 KiB，已保留草稿");
-            else if (running) rows.push_back(frame.progress(size.cols));
+            else if (running) rows.push_back(frame.progress(size.cols, !view.empty()));
             else {
-                auto hint = help ? "Ctrl+C 收起" : view.empty() ? "Ctrl+C 退出" : "Ctrl+C 清空";
+                auto hint = help ? "Ctrl+C 收起" : !view.empty() ? "Ctrl+C 清空" :
+                            quit_until != Frame::Clock::time_point{} ? "再按 Ctrl+C 退出" : "Ctrl+C ×2 退出";
                 rows.push_back(footer(status, size.cols, hint));
             }
         }
-        panel.show(rows, size.cols, row + offset, indent + layout.col, active, band, view.empty(), offset);
+        panel.show(rows, size, row + offset, indent + layout.col, active, band, view.empty(), offset);
     };
 
     bool dirty = true;
@@ -859,15 +1062,17 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     std::chrono::steady_clock::time_point next_tick{};
     for (;;) {
         if (terminating || (running && interrupted)) return Input::Exit;
+        if (quit_until != Frame::Clock::time_point{} && Frame::Clock::now() >= quit_until) {
+            quit_until = {};
+            dirty = true;
+        }
         if (interrupted) {
             interrupted = 0;
             if (help) {
                 help = false;
             } else {
                 if (text.empty() && !pasting && !overflow) return Input::Exit;
-                reset();
-                panel.clear();
-                std::cerr << "^C\n";
+                clear_input();
             }
             dirty = true;
         }
@@ -892,6 +1097,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             setup.selected = 0;
             dirty = true;
         }
+        if (!pasting && !frame.tasks) mentions.update(text, cursor_, root_, peers_);
         if (!slash()) query.clear();
         else if (query != text) menu.filter(query = text, true);
         if (dirty) draw();
@@ -904,15 +1110,55 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             dirty = true;
             continue;
         }
+        if (key.empty()) return Input::Exit;
+        if (frame.tasks) {
+            auto& choices = *frame.tasks;
+            if (key == "\003") return Input::Exit;
+            if (key == "\033[200~") frame.menu_paste = true;
+            if (frame.menu_paste) {
+                if (key == "\033[201~") frame.menu_paste = false;
+                continue;
+            }
+            if (key == "\033") frame.tasks.reset();
+            else if (key == "\033[A") choices.move(false);
+            else if (key == "\033[B" || key == "\t") choices.move(true);
+            else if (key == "\r" || key == "\n") {
+                const auto& selected = choices.items[choices.selected].value;
+                if (selected == "background") return Input::Background;
+                if (selected == "exit") return Input::QuitTask;
+                return Input::Exit;
+            }
+            dirty = true;
+            continue;
+        }
+        if (!pasting && !help && mentions.visible && key == "\033") {
+            mentions.visible = false;
+            dirty = true;
+            continue;
+        }
+        if (running && key == "\003" && text.empty() && !pasting && !overflow) {
+            frame.open_tasks(has_queued());
+            dirty = true;
+            continue;
+        }
         if (running && (key == "\003" || (!pasting && key == "\033"))) {
             paste_state_ = {};
             return Input::Exit;
         }
-        if (key.empty() || (!pasting && !help && key == "\004" && text.empty())) return Input::Exit;
+        if (!pasting && !help && key == "\004" && text.empty()) return Input::Exit;
         if (key == "\003") {
-            interrupted = 1;
+            if (help) {
+                help = false;
+            } else {
+                auto now = Frame::Clock::now();
+                if (!text.empty() || pasting || overflow) clear_input();
+                else if (now < quit_until) return Input::Exit;
+                if (text.empty()) quit_until = now + std::chrono::seconds(1);
+            }
+            dirty = true;
             continue;
         }
+        quit_until = {};
         if (pasting) {
             if (key == "\033[201~") {
                 pasting = false;
@@ -930,7 +1176,67 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         dirty = !readable(0);
         if (overflow) {
             overflow = false;
-            if (key == "\n" || key == "\r") continue;
+            if (key == "\n" || key == "\r" || key == "\t") continue;
+        }
+        frame.notice.clear();
+        if (!help && mentions.visible) {
+            auto& choices = mentions.menu;
+            if (key == "\033[A" || key == "\033[B") {
+                choices.move(key == "\033[B");
+                continue;
+            }
+            if (key == "\033[C" || key == "\033[D") {
+                mentions.scope = (mentions.scope + (key == "\033[C" ? 1 : 2)) % 3;
+                mentions.filter();
+                continue;
+            }
+            if (!choices.matches.empty() && (key == "\t" || key == "\r" || key == "\n")) {
+                auto value = choices.items[choices.matches[choices.selected]].value;
+                auto start = mentions.start, end = mentions.end;
+                bool add_space = end == text.size() || text[end] != ' ';
+                if (input_.bytes() - (end - start) + value.size() + add_space > input_limit) {
+                    overflow = true;
+                    continue;
+                }
+                input_.erase(start, end - start);
+                if (add_space) value += ' ';
+                text.insert(start, value);
+                cursor_ = start + value.size() + !add_space;
+                continue;
+            }
+        }
+        if (has_queued() && (key == "\033[1;2D" || key == "\033[1;3A")) {
+            if (!text.empty()) {
+                if (!displaced_.text.empty()) {
+                    frame.notice = "请先完成当前编辑，原草稿仍保留";
+                    continue;
+                }
+                displaced_ = std::move(input_);
+                displaced_cursor_ = cursor_;
+            }
+            input_ = std::move(queued_.back());
+            queued_.pop_back();
+            if (!has_queued()) queue_paused_ = false;
+            cursor_ = text.size();
+            position_ = history_.size();
+            help = false;
+            continue;
+        }
+        if (running && key == "\t") {
+            auto value = trim(input_.expand(false));
+            if (value.empty()) continue;
+            if (local_input(value)) frame.notice = "本地命令和协作指令不能排队，请在空闲时发送";
+            else if (queued_.size() >= 8) frame.notice = "队列已满，已保留草稿";
+            else if (queue_paused_ || !route_ || frame.route != route_() ||
+                     (has_queued() && queue_route_ != frame.route)) {
+                pause_queue();
+                frame.notice = "队列已暂停，请核对模型后重新发送";
+            } else {
+                queue_route_ = frame.route;
+                queued_.push_back(std::move(input_));
+                reset();
+            }
+            continue;
         }
         // Never block the transport on a picker or implicitly queue a second request.
         if (running && (key == "\r" || key == "\n" || key == "\022" || key == "\007")) continue;
@@ -1025,10 +1331,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             prompt = hidden ? "/login ***" : trim(input_.expand(false));
             panel.clear();
             std::cerr << prefix_ << " › " << (hidden ? prompt : printable(input_.expand(true))) << "\n";
-            if (!hidden && !prompt.empty() && (history_.empty() || history_.back().expand(false) != prompt)) {
-                if (history_.size() == 100) history_.erase(history_.begin());
-                history_.push_back(std::move(input_));
-            }
+            if (!hidden) remember(std::move(input_), prompt);
             reset();
             return Input::Line;
         } else if (key == "\177" || key == "\b" || key == "\025" || key == "\027") {

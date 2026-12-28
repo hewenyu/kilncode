@@ -19,10 +19,13 @@ struct MailItem {
 
 enum class WaveOutcome { Required, Failed, Incomplete, Verified, Succeeded };
 
+class Foreground;
+
 class Corps {
     Settings cfg_;
     Options opt_;
     Unit unit_;
+    Foreground* foreground_;
     RoleKind role_ = RoleKind::Commander;
     std::string actor_;
     Fd ownership_;
@@ -35,6 +38,7 @@ class Corps {
     WaveScheduler scheduler_;
     ToolDispatcher tools_;
     std::optional<Terminal> terminal_;
+    std::string cache_profile_, cache_rate_;
     Json meta_;
     std::set<std::string> changes_;
     std::deque<MailItem> inbox_;
@@ -72,7 +76,7 @@ class Corps {
     void finish();
 
   public:
-    Corps(Settings cfg, Options options, Fd ownership, Unit unit = {});
+    Corps(Settings cfg, Options options, Fd ownership, Unit unit = {}, Foreground* foreground = nullptr);
     int run();
 
     // Shared observations are immutable. Only the commander commits session transitions.
