@@ -120,12 +120,22 @@ void recover_pending(const Paths& paths) {
     fs::remove(pending);
 }
 
+std::string lower_ascii(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    });
+    return out;
+}
+
 bool skip_dir_or_file(std::string_view name) {
-    return name == ".git" || name == ".kilncode" || name == ".ssh" || name == ".gnupg" ||
-           name == "node_modules" || name == "__pycache__" || name == ".venv" || name == "build" ||
-           name.starts_with("build-") || name == "target" || name == "vendor" || name == "dist" ||
-           name == "out" || name == ".next" || name == ".gradle" || name == ".cache" ||
-           name == ".env" || name.starts_with(".env.");
+    auto lower = lower_ascii(name);
+    return lower == ".ds_store" || lower == ".git" || lower == ".kilncode" || lower == ".ssh" ||
+           lower == ".gnupg" || lower == "node_modules" || lower == "__pycache__" ||
+           lower == ".venv" || lower == "build" || lower.starts_with("build-") ||
+           lower == "target" || lower == "vendor" || lower == "dist" || lower == "out" ||
+           lower == ".next" || lower == ".gradle" || lower == ".cache" || lower == ".env" ||
+           lower.starts_with(".env.");
 }
 Version load_archived_version(const Paths& paths, const std::string& hash, unsigned mode) {
     Version v;
@@ -217,8 +227,10 @@ std::string Harness::read(const Json& args) {
     struct stat st{};
     if (lstat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
         auto is_private = [](const std::string& n) {
-            return n == ".git" || n == ".kilncode" || n == ".ssh" || n == ".gnupg" || n == ".env" ||
-                   (n.starts_with(".env.") && n != ".env.example");
+            auto lower = lower_ascii(n);
+            return lower == ".git" || lower == ".kilncode" || lower == ".ssh" ||
+                   lower == ".gnupg" || lower == ".env" ||
+                   (lower.starts_with(".env.") && lower != ".env.example");
         };
         std::vector<std::string> dirs, items;
         for (const auto& entry : fs::directory_iterator(full)) {

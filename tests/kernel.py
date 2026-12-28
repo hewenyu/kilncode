@@ -573,6 +573,46 @@ class Kernel(CLI):
                           if e["type"] == "user_input"], ["first\nsecond"])
         self.assertEqual(len(self.api.requests), 1)
 
+    def test_case_insensitive_private_paths_and_canonical_edits(self):
+        (self.root / ".env").write_text("SECRET_TOKEN=never-leak\n")
+        (self.root / ".env.prod").write_text("PROD_TOKEN=never-leak\n")
+        (self.root / ".env.example").write_text("PUBLIC_SAMPLE=ok\n")
+        (self.root / ".git").mkdir()
+        (self.root / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+        (self.root / ".kilncode").mkdir()
+        (self.root / ".kilncode" / "config.json").write_text("{}\n")
+        (self.root / ".ssh").mkdir()
+        (self.root / ".ssh" / "id_ed25519").write_text("private-key\n")
+        (self.root / ".gnupg").mkdir()
+        (self.root / ".gnupg" / "trustdb.gpg").write_text("gpg\n")
+        blocked = [".ENV", ".Env.prod", ".Git/config", ".KILNCODE/config.json",
+                   ".SSH/id_ed25519", ".GNUPG/trustdb.gpg"]
+        calls = [call("read_file", {"path": p}, f"r{i}") for i, p in enumerate(blocked)]
+        calls += [call("edit_file", {"path": p, "new_str": "x"}, f"e{i}") for i, p in enumerate(blocked)]
+        calls.append(call("read_file", {"path": ".env.example"}, "sample"))
+        self.sequence(answer(*calls), answer(text="checked"))
+        self.cli("--name", "priv", "check private paths", code=1)
+        outs = outputs(self.api.requests[1][2])
+        for out in outs[:-1]:
+            self.assertIn("outside the allowed workspace", out)
+            self.assertNotIn("never-leak", out)
+        self.assertIn("PUBLIC_SAMPLE=ok", outs[-1])
+
+        probe = self.root / "CaseProbe.txt"
+        probe.write_text("before\n")
+        alias = self.root / "caseprobe.txt"
+        if alias.exists() and alias.stat().st_ino == probe.stat().st_ino:
+            self.sequence(
+                answer(call("read_file", {"path": "caseprobe.txt"}, "c1")),
+                answer(call("edit_file", {"path": "CASEPROBE.TXT", "old_str": "before", "new_str": "after"}, "c2")),
+                answer(text="updated"))
+            self.cli("--name", "apfs", "edit through mixed case")
+            self.assertEqual(probe.read_text(), "after\n")
+            rows = json.loads(self.cli("journal", "apfs", "--json").stdout)
+            self.assertEqual([r["path"] for r in rows], ["CaseProbe.txt"])
+            self.cli("rollback", "apfs")
+            self.assertEqual(probe.read_text(), "before\n")
+
 
 if __name__ == "__main__":
     unittest.main()

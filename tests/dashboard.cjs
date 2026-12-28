@@ -1,7 +1,22 @@
 "use strict";
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
 const {chromium} = require("playwright");
+
+function resolveBrowserExecutable() {
+  if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
+  if (process.platform === "darwin") {
+    for (const candidate of [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ]) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
 
 // Use a real embedded page and snapshot, controlling only the arrival order.
 async function streamOrdering(browser) {
@@ -58,7 +73,7 @@ async function streamOrdering(browser) {
 async function run() {
   const errors = [];
   const browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_BIN || undefined,
+    executablePath: resolveBrowserExecutable(),
     args: ["--disable-dev-shm-usage"]
   });
   try {
