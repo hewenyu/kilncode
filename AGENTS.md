@@ -21,4 +21,4 @@ ctest --test-dir build --output-on-failure --no-tests=error
 
 本项目按 [dsh-osc 分阶段指南](https://github.com/hewenyu/dsh-osc/blob/f00104f1bf19e85db56e4f15b3e174a8cca8ddb5/skills/sustainable-engineering/references/adoption-ladder.md)初始化。[维护方式](.agents/notes/implemented/process/2026-12-27-project-checks.md)和[v1 验收表迁移](.agents/notes/implemented/process/2026-12-27-v1-acceptance.md)记录了取舍。`CLAUDE.md` 只导入本文件。
 
-交付前按[验证流程](.github/workflows/verify.yml)在干净检出目录运行检查，基准为实际目标提交。使用同级目录的固定版本 `dsh-osc`，执行 `node tools/verify-v1.mjs "$BASE"`。验收要求已有规则保持不变。涉及网页时同时运行 `python3 tests/dashboard.py build/kilncode`。
+交付前按[验证流程](.kiln/workflows/ci.yml)在干净检出目录运行检查，基准为实际目标提交。使用同级目录的固定版本 `dsh-osc`，执行 `node tools/verify-v1.mjs "$BASE"`。验收要求已有规则保持不变。涉及网页时同时运行 `python3 tests/dashboard.py build/kilncode`。

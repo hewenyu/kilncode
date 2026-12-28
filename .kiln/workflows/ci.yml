@@ -71,6 +71,34 @@ jobs:
           cmake --build build --parallel 2
           ctest --test-dir build --output-on-failure --no-tests=error -j 3
           node npm/test-launcher.mjs build/kilncode
+      - name: Checkout pinned dsh-osc for v1 acceptance replay
+        run: |
+          rm -rf ../dsh-osc
+          git clone --quiet https://github.com/hewenyu/dsh-osc.git ../dsh-osc
+          git -C ../dsh-osc checkout --quiet f00104f1bf19e85db56e4f15b3e174a8cca8ddb5
+      - name: Replay v1 acceptance gate (pull request)
+        if: github.event_name == 'pull_request'
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q
+          git fetch -q "https://github.com/${{ github.repository }}" \
+            "+${{ github.ref }}:refs/kiln/head" \
+            "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+          git update-ref refs/heads/kiln-head refs/kiln/head
+          git symbolic-ref HEAD refs/heads/kiln-head
+          git read-tree HEAD
+          node tools/verify-v1.mjs "origin/${{ github.base_ref }}"
+      - name: Replay v1 acceptance gate (push)
+        if: github.event_name != 'pull_request'
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q
+          git fetch -q "https://github.com/${{ github.repository }}" \
+            "+${{ github.sha }}:refs/kiln/head"
+          git update-ref refs/heads/kiln-head refs/kiln/head
+          git symbolic-ref HEAD refs/heads/kiln-head
+          git read-tree HEAD
+          node tools/verify-v1.mjs HEAD
 
   macos:
     runs-on: darwin/arm64
@@ -106,3 +134,10 @@ jobs:
             echo "error: x86_64 kilncode must not link non-system libraries on macOS" >&2
             exit 1
           fi
+          rm -rf build-x64
+      - name: Exercise the embedded dashboard in Chrome
+        run: |
+          pw_dir="$(mktemp -d)"
+          npm install --prefix "$pw_dir" --ignore-scripts --no-audit --no-fund playwright@1.56.1
+          NODE_PATH="$pw_dir/node_modules" python3 tests/dashboard.py build/kilncode
+          rm -rf "$pw_dir"

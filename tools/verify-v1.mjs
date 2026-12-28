@@ -8,7 +8,7 @@ const file = new URL('../../dsh-osc/skills/acceptance-gate/scripts/verify-accept
 const source = readFileSync(file, 'utf8')
 const digest = createHash('sha256').update(source).digest('hex')
 if (digest !== '1926cefa5ae469d680a463c1a9c68ac88f3979351d5be7bc85eb08e601bb3cff') {
-  throw Error('Use the reviewed dsh-osc revision from .github/workflows/verify.yml')
+  throw Error('Use the reviewed dsh-osc revision from .kiln/workflows/ci.yml')
 }
 const original = "const PROJECT = '.github/acceptance.json'"
 const versioned = "const PROJECT = '.github/acceptance-v1.json'"
