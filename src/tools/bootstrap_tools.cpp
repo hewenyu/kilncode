@@ -259,7 +259,8 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
         else if (corps_.options().swarm && (corps_.outcome() == WaveOutcome::Incomplete ||
                                       corps_.outcome() == WaveOutcome::Failed))
             text += "\nVerify failed or missing results and side effects. For each affected wave, "
-                    "use read_file or shell with verify_wave set to its wave ID. "
+                    "read an actual file or run a shell check with visible output, setting "
+                    "verify_wave to its wave ID. Directory listings and silent commands don't count. "
                     "Do not repeat completed assignments.";
         else if (corps_.options().swarm)
             text += "\nFor this goal you MUST call spawn_unit with a parallel units array. Split "
@@ -312,7 +313,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std:
     auto& unit = corps_.unit();
     auto& files = files_;
     auto& plugins = plugins_;
-    if (name == "read_file") return {files.read(a)};
+    if (name == "read_file") return files.read(a);
     if (name == "edit_file") {
         auto path = files.checked(a.at("path"));
         if (unit.active() && unit.restricted &&
@@ -420,7 +421,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std:
     return h.value("mutates_files", true) ? files.track(name, run) : run();
 }
 
-Result ToolDispatcher::dispatch(const Json& call) {
+Result ToolDispatcher::dispatch(const Json& call, const Json& table) {
     auto name = call.value("name", "");
     auto& args = call.at("arguments");
     const auto before = corps_.log().seq();
@@ -434,7 +435,6 @@ Result ToolDispatcher::dispatch(const Json& call) {
         return changed;
     };
     try {
-        auto table = schemas();
         auto entry = std::find_if(table.begin(), table.end(),
                                   [&](const auto& spec) { return spec.at("name") == name; });
         if (entry == table.end()) return {"tool not available to this actor: " + name, "denied"};

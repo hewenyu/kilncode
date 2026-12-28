@@ -20,7 +20,7 @@ class ToolDispatcher {
     Json schemas() const;
     std::string instructions() const;
     std::string hooks(const std::string& point, Json data);
-    Result dispatch(const Json& call);
+    Result dispatch(const Json& call, const Json& table);
     static void validate(const Json& schema, const Json& data, const std::string& at = "arguments",
                          bool enforce_max_items = true);
 };

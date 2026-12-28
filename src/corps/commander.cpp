@@ -48,10 +48,18 @@ void restore_wave(Json& meta, const Json& events) {
 void Corps::reconcile_turn(const Json& events) {
     auto& meta = meta_;
     bool restore_members = meta.value("unfinished", false);
-    for (size_t i = meta.value("seq", size_t{}); i < events.size(); ++i) {
+    const auto indexed = meta.value("seq", size_t{});
+    for (size_t i = 0; i < events.size(); ++i) {
         const auto& event = events[i];
         const auto& type = event.at("type");
         const auto& p = event.at("payload");
+        // Inline replies can be ahead of the inbox cursor even in an up-to-date snapshot.
+        if (type == "tool_result") remember_inline_reply(p);
+        if (i < indexed) {
+            if (type == "corps_msg_in" && p.value("delivered_inline", false))
+                inline_replies_.erase({p.at("from"), p.at("in_reply_to")});
+            continue;
+        }
         if (type == "user_input") {
             meta.update({{"turn_id", p.at("turn_id")},
                          {"task", clip(p.at("text").get<std::string>(), 800)},
@@ -246,7 +254,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     std::map<std::string, PendingWave> unverified;
     uint64_t response = 0;
     auto track = [&](const std::string& name, const Json& args, const std::string& status,
-                     const std::string& id, const std::string& content) {
+                     const std::string& id, const Json& details) {
         auto path = args.is_object() && args.contains("path") ? dump(args.at("path")) : "";
         // Only a retry of the same plugin action or shell command resolves its failure.
         // Don't expose arbitrary arguments in the report; point to the failing call in the log.
@@ -278,7 +286,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                 outcome_ = WaveOutcome::Succeeded;
                 return;
             }
-            auto report = Json::parse(content, nullptr, false);
+            auto report = Json::parse(details.value("content", ""), nullptr, false);
             if (!report.is_object() || !report.contains("wave") || !report.contains("reports"))
                 return; // Validation or transport errors supply no results to verify.
             const auto& members = report.at("reports");
@@ -293,11 +301,12 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                                        [](const Json& row) { return row.value("ok", false); });
             unverified[report.at("wave").get<std::string>()] = {response, partial};
         } else if (!unverified.empty() && status == "ok" &&
-                   (name == "read_file" || name == "shell")) {
+                   ((name == "read_file" && details.value("read_file", false)) ||
+                    (name == "shell" && details.value("check_output", false)))) {
             auto wave = unverified.find(args.value("verify_wave", ""));
             // Older clients verified a single partial wave by inspecting a file.
             if (!args.contains("verify_wave") && name == "read_file" && unverified.size() == 1 &&
-                unverified.begin()->second.partial && args.value("path", "") != ".")
+                unverified.begin()->second.partial)
                 wave = unverified.begin();
             // A check issued alongside dispatch cannot have considered its result.
             if (wave != unverified.end() && wave->second.response != response) {
@@ -344,8 +353,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             if (e.at("type") == "assistant_output") response = e.at("seq");
             if (e.at("type") == "tool_call") args[p.at("call_id")] = &p.at("arguments");
             if (e.at("type") == "tool_result" && args.contains(p.at("call_id").get<std::string>()))
-                track(p.at("name"), *args.at(p.at("call_id")), p.at("status"), p.at("call_id"),
-                      p.value("content", ""));
+                track(p.at("name"), *args.at(p.at("call_id")), p.at("status"), p.at("call_id"), p);
         }
     }
     files_.turn_id = turn_id_;
@@ -360,7 +368,9 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         sync_board();
         auto note = tools_.hooks("pre_turn", {{"task", meta_.value("task", "")}, {"step", step + 1}});
         if (!note.empty()) log_->append("context_note", {{"source", "pre_turn"}, {"text", note}});
-        log_->setup(tools_.instructions(), tools_.schemas());
+        // Every call in this response must match the definitions sent in this step.
+        const auto schemas = tools_.schemas();
+        log_->setup(tools_.instructions(), schemas);
         if (log_->compact(false, true) && !unit_.active())
             std::cerr << "  上下文已压缩，原始记录保留。\n";
         meta_["tool"] = "";
@@ -442,7 +452,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                 std::cerr << "\n";
             }
             auto start = Clock::now();
-            auto result = tools_.dispatch(call);
+            auto result = tools_.dispatch(call, schemas);
             result.content = clip(cfg_.clean(result.content));
             auto elapsed =
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
@@ -453,7 +463,8 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                                    {"duration_ms", elapsed},
                                    {"changed", result.changed}});
             log_->append("tool_result", result.details, nullptr, &used);
-            track(name, args, result.status, call.at("id"), result.content);
+            remember_inline_reply(result.details);
+            track(name, args, result.status, call.at("id"), result.details);
             // Deliver cancellation only after a committed write is in the tool result.
             check();
             if (result.status != "ok" && !unit_.active())

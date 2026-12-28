@@ -361,7 +361,7 @@ Version Harness::snapshot(const std::string& path, bool text_only) const {
     return v;
 }
 
-std::string Harness::read(const Json& args) {
+Result Harness::read(const Json& args) {
     auto raw = args.at("path").get<std::string>();
     if (raw.find_first_of("\r\n") != raw.npos) throw Error("expected a relative file path");
     auto rel_path = files_.checked(raw);
@@ -405,7 +405,7 @@ std::string Harness::read(const Json& args) {
             listing += d + "\n";
         for (const auto& f : items)
             listing += f + "\n";
-        return listing.empty() ? "(empty directory)" : Files::numbered(listing, args);
+        return {listing.empty() ? "(empty directory)" : Files::numbered(listing, args)};
     }
     auto path = rel_path.string();
     if (path == ".") throw Error("expected a relative file path");
@@ -423,7 +423,7 @@ std::string Harness::read(const Json& args) {
         static_cast<uint64_t>(after_st.st_size) != v.size)
         throw Error("file changed while reading; retry read_file");
     remember_seen(path, std::move(v));
-    return text;
+    return {std::move(text), "ok", false, {{"read_file", true}}};
 }
 
 std::string Harness::conflict(const std::string& path, const Version& a, const Version& b) const {
@@ -872,7 +872,18 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
             }
         }
     }
-    if (failure) std::rethrow_exception(failure);
+    if (failure) {
+        try {
+            std::rethrow_exception(failure);
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception& e) {
+            // A malformed plugin reply can coincide with a failed first archive.
+            // Without a committed prefix the dispatcher cannot infer that write.
+            if (!result.changed) throw;
+            result.content += "\nTool error: " + std::string(e.what());
+        }
+    }
     return result;
 }
 

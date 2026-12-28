@@ -288,6 +288,15 @@ bool readable(int wait) {
     return ready > 0;
 }
 
+// A delayed paste terminator must not stall the control socket. Throttle
+// callbacks during a burst instead of pumping once for every pasted byte.
+bool tick_due(bool pasting, std::chrono::steady_clock::time_point& next) {
+    auto now = std::chrono::steady_clock::now();
+    if (pasting && now < next) return false;
+    next = now + std::chrono::milliseconds(50);
+    return true;
+}
+
 bool text_key(const std::string& key) {
     return !key.empty() && static_cast<unsigned char>(key[0]) >= ' ' && key[0] != 127;
 }
@@ -325,9 +334,10 @@ int inline_prompt(const std::string& title, const Items& items, size_t current,
     size_t cursor = 0;
     bool dirty = true, pasting = false;
     std::string paste, warning;
+    std::chrono::steady_clock::time_point next_tick{};
     for (;;) {
         if (terminating || interrupted) return -2;
-        if (tick && !pasting) tick();
+        if (tick && tick_due(pasting, next_tick)) tick();
         if (redraw(raw) || dirty) {
             Screen size;
             int col = 0, room = std::max(0, size.cols - width(prefix));
@@ -530,7 +540,7 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
     };
 
     bool dirty = true;
-    auto next_tick = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point next_tick{};
     for (;;) {
         if (terminating) return Input::Exit;
         if (interrupted) {
@@ -540,10 +550,7 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
             std::cerr << "^C\n";
             dirty = true;
         }
-        if (tick && (!pasting || std::chrono::steady_clock::now() >= next_tick)) {
-            if (tick() && !pasting) return Input::Mail;
-            next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-        }
+        if (tick && tick_due(pasting, next_tick) && tick() && !pasting) return Input::Mail;
         if (redraw(raw)) dirty = true;
         if (!pasting) {
             auto next = status_ ? status_() : "? 快捷键";

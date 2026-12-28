@@ -14,7 +14,6 @@ namespace kilncode {
 struct MailItem {
     Json row;
     uint64_t through = 0;
-    bool delivered_inline = false;
 };
 
 enum class WaveOutcome { Required, Failed, Incomplete, Verified, Succeeded };
@@ -37,6 +36,7 @@ class Corps {
     Json meta_;
     std::set<std::string> changes_;
     std::deque<MailItem> inbox_;
+    std::set<std::pair<std::string, std::string>> inline_replies_;
     uint64_t board_cursor_ = 0, mail_cursor_ = 0, mail_read_ = 0;
     uint64_t turn_id_ = 0, wave_ = 0;
     bool paused_ = false, busy_ = false, watching_ = false, stop_ = false;
@@ -52,6 +52,7 @@ class Corps {
     Json switch_route(const Json& req, bool announce = true);
     void record_change(const Json& change);
     void reconcile_turn(const Json& events);
+    void remember_inline_reply(const Json& result);
     void commit_mail(const Json& row, uint64_t turn);
     void gather_mail();
     void sync_board();

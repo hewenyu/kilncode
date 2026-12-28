@@ -317,7 +317,11 @@ Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
     Child proc({"/bin/sh", "-c", command}, true, unit_channel);
     auto result =
         proc.communicate("", false, args.value("timeout_sec", 90), pump, clean, redact_margin);
-    if (result.status == "ok") result.content = "exit 0\n" + result.content;
+    if (result.status == "ok") {
+        if (args.contains("verify_wave") && !trim(result.content).empty())
+            result.details["check_output"] = true;
+        result.content = "exit 0\n" + result.content;
+    }
     return result;
 }
 

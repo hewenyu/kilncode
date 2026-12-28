@@ -17,7 +17,7 @@ void Corps::gather_mail() {
                       << one_line(row.value("content", ""), 380) << "\n";
             emit({{"type", "urgent"}, {"actor", opt_.id}, {"payload", row}});
         }
-        inbox_.push_back({std::move(row), end_offset, false});
+        inbox_.push_back({std::move(row), end_offset});
     }
     mail_read_ = offset;
 }
@@ -58,16 +58,24 @@ Result Corps::send_tool(const Json& a) {
     while (receipt.at("online") == true && Clock::now() < until) {
         check();
         gather_mail();
-        for (auto& item : inbox_)
+        for (const auto& item : inbox_)
             if (item.row.at("from") == to && item.row.at("kind") == "reply" &&
                 item.row.value("in_reply_to", "") == receipt.value("id", "")) {
-                item.delivered_inline = true;
                 receipt["reply"] = item.row.at("content");
                 return {dump(receipt)};
             }
         nap(50, [this] { check(); });
     }
     return {dump(receipt)};
+}
+
+void Corps::remember_inline_reply(const Json& result) {
+    if (result.value("name", "") != "corps_send") return;
+    // The receipt already identifies the request in older logs too. Only a
+    // committed result containing the reply can stand in for a context note.
+    auto receipt = Json::parse(result.value("content", ""), nullptr, false);
+    if (receipt.contains("reply") && receipt.contains("to") && receipt.contains("id"))
+        inline_replies_.emplace(receipt.at("to"), receipt.at("id"));
 }
 
 Json Corps::send(const std::string& to, const std::string& text, const std::string& priority,
@@ -126,6 +134,8 @@ Json Corps::send(const std::string& to, const std::string& text, const std::stri
 
 void Corps::commit_mail(const Json& row, uint64_t turn) {
     mail_cursor_ = std::max(mail_cursor_, row.at("through").get<uint64_t>());
+    if (row.value("delivered_inline", false))
+        inline_replies_.erase({row.at("from"), row.at("in_reply_to")});
     if (row.value("kind", "") != "instruction" || operator_message(row)) return;
     auto& pending = meta_["reply_pending"];
     for (const auto& reply : pending)
@@ -183,6 +193,8 @@ void Corps::receive(bool idle) {
     auto kind = row.value("kind", "note");
     auto from = row.value("from", "");
     auto content = cfg_.clean(row.value("content", ""));
+    const bool delivered_inline = kind == "reply" &&
+        inline_replies_.contains({from, row.value("in_reply_to", "")});
     std::cerr << "\n  \033[1;36m✉ @" << printable(from) << "\033[0m  " << printable(content)
               << "\n";
     std::string text = (operator_message(row) && kind == "instruction")
@@ -200,7 +212,7 @@ void Corps::receive(bool idle) {
             ~Restore() { turn = previous; }
         } restore{files_.turn_id, files_.turn_id};
         files_.turn_id = operation;
-        if (!item.delivered_inline) {
+        if (!delivered_inline) {
             auto injected = tools_.hooks("on_corps_msg", row);
             if (!injected.empty()) text += "\n" + injected;
         }
@@ -229,14 +241,14 @@ void Corps::receive(bool idle) {
     row["operation_id"] = operation;
     row["through"] = through;
     if (start_turn) row["turn_id"] = log_->seq() + 2;
-    if (item.delivered_inline) row["delivered_inline"] = true;
+    if (delivered_inline) row["delivered_inline"] = true;
     if (!answer.empty()) row["reply_content"] = clip(answer, 8000);
     log_->append("corps_msg_in", row);
     if (start_turn) {
         turn(text, false, false, &row);
         return;
     }
-    if (answer.empty() && !item.delivered_inline)
+    if (answer.empty() && !delivered_inline)
         log_->append("context_note",
                      {{"source", "inbox"}, {"text", text}, {"message_id", row.at("id")}});
     commit_mail(row, turn_id_);
