@@ -167,7 +167,7 @@ class Protocols(CLI):
 
         self.api.get_respond = interrupt
         w.send("abort")
-        w.expect("kilncode: interrupted")
+        w.expect("已中止")
         w.expect("cancel ›")
         w.exit()
         self.assertEqual(len(self.api.requests), 2)

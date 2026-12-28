@@ -122,7 +122,49 @@ void leave_approval_screen() {
 }
 } // namespace
 
-void render_status(const Json& meta, bool welcome) {
+void render_welcome(const Json& meta) {
+    const auto& model = meta.at("routing").at("commander");
+    auto effort = model.at("reasoning_level");
+    auto name = one_line(model.at("model").get<std::string>());
+    if (effort.is_string()) name += " · " + one_line(effort.get<std::string>());
+    auto dir = one_line(meta.value("root", ""), 4096);
+    if (auto home = std::getenv("HOME"); home && *home && dir.starts_with(std::string(home) + "/"))
+        dir.replace(0, std::string_view(home).size(), "~");
+    const bool full = meta.at("permission_mode") == "full";
+    const bool colors = isatty(STDERR_FILENO) && !std::getenv("NO_COLOR");
+    const std::string reset = colors ? "\033[0m" : "";
+    const std::string accent = colors ? "\033[1;38;5;30m" : "";
+    const std::string muted = colors ? "\033[38;5;244m" : "";
+    auto id = "@" + one_line(meta.value("corps_id", ""));
+    const int cols = width();
+    auto field = [&](const std::string& label, const std::string& value,
+                     const std::string& action = "") {
+        std::string text = (cols >= 48 ? "     " : " ") + label + "  " + value;
+        std::cerr << text;
+        if (!action.empty() && ftxui::string_width(text + action) + 3 <= cols)
+            std::cerr << muted << "   " << action << reset;
+        std::cerr << "\n";
+    };
+    const std::string title = "  ›_ KilnCode";
+    const std::string version = "  v" KILNCODE_VERSION;
+    std::cerr << "\n" << accent << title << reset << muted << version << reset
+              << (ftxui::string_width(title + version + id) + 3 <= cols ? "   " : "\n ")
+              << id << "\n\n";
+    field("模型", name, "/model 切换");
+    if (ftxui::string_width(dir) + (cols >= 48 ? 11 : 7) > cols && dir.rfind('/') != dir.npos)
+        dir = "…" + dir.substr(dir.rfind('/'));
+    field("目录", dir);
+    if (full && cols < 52) {
+        field("权限", "full · 无系统沙箱");
+        std::cerr << "       自动运行命令与写入文件\n";
+    } else {
+        field("权限", full ? "full · 自动运行命令与写入文件，无系统沙箱" : "auto · 按策略审批工具调用");
+    }
+    if (!meta.value("label", "").empty()) field("继续", one_line(meta.value("label", ""), 120));
+    std::cerr << "\n";
+}
+
+void render_status(const Json& meta) {
     auto& routes = meta.at("routing");
     auto& context = meta.at("context");
     std::string mode = meta.at("permission_mode") == "full" ? "FULL" : "AUTO";
@@ -132,12 +174,6 @@ void render_status(const Json& meta, bool welcome) {
     std::string executor = "EXEC: " + printable(route(routes.at("executor")));
     std::string usage = "CTX: " + dump(context.at("used")) + "/" + dump(context.at("limit"));
     const bool color = !std::getenv("NO_COLOR");
-    if (welcome) {
-        if (color) std::cerr << "\033[38;5;109m";
-        std::cerr << "kilncode " KILNCODE_VERSION;
-        if (color) std::cerr << "\033[0m";
-        std::cerr << "  " << printable(one_line(meta.value("root", ""), 88)) << "\n";
-    }
     if (color) std::cerr << "\033[2m";
     int used = 0;
     int cols = width();

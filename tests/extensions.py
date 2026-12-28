@@ -92,7 +92,7 @@ class Extensions(CLI):
         w = self.window("reuse")
         w.send("use twice")
         w.expect("twice\r\n")
-        w.expect("CTX:")
+        w.expect("reuse ›")
         first, second = map(json.loads, outputs(self.api.requests[1][2]))
         self.assertEqual(first["method"], "counter")
         self.assertEqual(first["args"], {"a": 7})
@@ -265,7 +265,7 @@ print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn"
         w.send("write")
         self.wait(lambda: (self.base / "started").exists())
         self.rpc("dev", "control", action="abort_tool")
-        w.expect("interrupted")
+        w.expect("已中止")
         w.expect("dev ›")
         result, = [e["payload"] for e in self.events("dev") if e["type"] == "tool_result"]
         self.assertEqual((self.root / "draft").read_text(), "saved")

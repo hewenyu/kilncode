@@ -143,13 +143,20 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
 
 void merge_config(Json& data, const fs::path& file, bool follow_symlink, bool untrusted_local,
                   const std::string& global_auditor,
-                  std::set<std::string>* explicit_endpoint_or_auth = nullptr) {
+                  std::set<std::string>* explicit_endpoint_or_auth = nullptr,
+                  std::set<std::string>* pinned_roles = nullptr) {
     auto layer = load_json(file, Json::object(), follow_symlink);
     for (const char* section : {"profiles", "roles", "corps_defaults", "swarm", "retry"}) {
         if (layer.contains(section) && !layer[section].is_object())
             throw Error(std::string(section) + " must be an object");
     }
     if (untrusted_local) validate_untrusted_workspace_layer(data, layer, global_auditor);
+    if (pinned_roles && layer.contains("roles")) {
+        const auto& roles = layer.at("roles");
+        for (const auto* role : {"commander", "executor"})
+            if (roles.contains(role) && roles.at(role).contains("candidates"))
+                pinned_roles->insert(role);
+    }
     if (layer.contains("profiles") && layer["profiles"].is_object()) {
         for (const auto& [id, p] : layer["profiles"].items()) {
             if (explicit_endpoint_or_auth && p.is_object() &&
@@ -212,7 +219,7 @@ Settings::Settings(Paths p, std::string cli_permission, bool global_only)
         if (!fs::equivalent(local_cfg_path, global_cfg_path, eq_ec) || eq_ec) {
             const bool trusted = is_trusted_workspace(data, paths.root);
             merge_config(data, local_cfg_path, false, !trusted, global_auditor,
-                         trusted ? &explicit_endpoint_or_auth : nullptr);
+                         trusted ? &explicit_endpoint_or_auth : nullptr, &project_candidates_);
         }
     }
     if (!data.contains("corps_defaults") || !data.at("corps_defaults").is_object())
@@ -251,7 +258,11 @@ Settings::Settings(Paths p, std::string cli_permission, bool global_only)
     }
     if (!data.contains("profiles") || !data.at("profiles").is_object())
         throw Error("profiles must be an object");
-    const auto& defs = data.at("profiles");
+    load_profiles(data.at("profiles"));
+    load_roles_and_policy();
+}
+
+void Settings::load_profiles(const Json& defs) {
     for (const auto& [name, d] : defs.items()) {
         if (!identifier(name) || !d.is_object()) throw Error("invalid profile name or definition");
         ModelProfile m;
@@ -312,6 +323,7 @@ Settings::Settings(Paths p, std::string cli_permission, bool global_only)
         for (auto& level : m.reasoning.levels)
             options(level.wire);
         for (const auto& var : m.auth.env_vars()) {
+            if (secrets.contains(var)) continue; // Startup already removed these from environ.
             const char* raw = std::getenv(var.c_str());
             if (raw && !*raw) explicitly_cleared.insert(var);
             secrets[var] = raw ? std::string(raw) : std::string{};
@@ -319,7 +331,9 @@ Settings::Settings(Paths p, std::string cli_permission, bool global_only)
         profiles.emplace(name, std::move(m));
     }
     rebuild_secret_values();
+}
 
+void Settings::load_roles_and_policy() {
     if (!data.contains("roles") || !data.at("roles").is_object())
         throw Error("roles must be an object");
     for (auto role : {"commander", "executor"}) {
@@ -401,18 +415,43 @@ void Settings::set_permission(const std::string& name) {
         throw Error("permission mode must be full or auto");
 }
 
+void Settings::set_session_key(const ModelProfile& profile, std::string key) {
+    if (profile.name != commander || profile.base_url != profiles.at(commander).base_url)
+        throw Error("当前配置已变更，请重新输入 /login。");
+    if (key.size() < 4 || std::any_of(key.begin(), key.end(),
+                                     [](unsigned char c) { return c <= 0x20 || c >= 0x7f; }))
+        throw Error("请输入有效的 API 密钥。");
+    session_keys_[profile.name] = std::move(key);
+    rebuild_secret_values();
+}
+
 TransportOptions Settings::wire(const ModelProfile& p, const Pump& pump) const {
     TransportOptions io;
     io.protocol = p.protocol;
     io.pump = pump;
-    AuthContext ctx{p.name, p.base_url, p.protocol, secrets, explicitly_cleared, secret_values, pump};
-    resolve_auth(p.auth, ctx, io);
+    auto resolve = [&](const auto& credentials, const auto& cleared) {
+        AuthContext ctx{p.name, p.base_url, p.protocol, credentials, cleared, secret_values, pump};
+        resolve_auth(p.auth, ctx, io);
+    };
+    if (p.use_session_key) {
+        if (p.base_url != profiles.at(p.name).base_url) throw Error("API 地址已变更");
+        auto credentials = secrets;
+        auto cleared = explicitly_cleared;
+        const auto env = p.auth.display_source();
+        credentials[env] = session_keys_.at(p.name);
+        cleared.erase(env);
+        resolve(credentials, cleared);
+    } else {
+        resolve(secrets, explicitly_cleared);
+    }
     return io;
 }
 
 void Settings::rebuild_secret_values() {
     // Sort unique secret values longest-first so overlapping prefixes never leak suffixes.
     std::set<std::string> unique_secrets;
+    // A later provider response could still quote a key that was replaced in this session.
+    if (!session_keys_.empty()) unique_secrets.insert(secret_values.begin(), secret_values.end());
     auto add = [&](std::string s) {
         if (s.size() >= 4) unique_secrets.insert(std::move(s));
     };
@@ -426,9 +465,8 @@ void Settings::rebuild_secret_values() {
         }
         return s;
     };
-    for (const auto& [var, val] : secrets) {
-        (void)var;
-        if (val.size() < 4) continue;
+    auto collect = [&](const std::string& val) {
+        if (val.size() < 4) return;
         add(val);
         auto encoded = url_encode(val);
         add(lower_percent(encoded));
@@ -449,7 +487,9 @@ void Settings::rebuild_secret_values() {
             }
             add(std::move(inner));
         }
-    }
+    };
+    for (const auto& entry : secrets) collect(entry.second);
+    for (const auto& entry : session_keys_) collect(entry.second);
     secret_values.assign(unique_secrets.begin(), unique_secrets.end());
     std::sort(secret_values.begin(), secret_values.end(),
               [](const std::string& a, const std::string& b) { return a.size() > b.size(); });

@@ -1,7 +1,7 @@
 # Agent Note: 终端选择、协作投递和波次复核
 
 Status: implemented
-Touches: src/core/**, src/corps/**, src/tui/**, src/harness/**, src/swarm/**, src/tools/**, src/event/**, src/main.cpp, tests/**, ui/**, docs/**
+Touches: src/protocol/**, src/core/**, src/corps/**, src/tui/**, src/harness/**, src/swarm/**, src/tools/**, src/event/**, src/main.cpp, tests/**, ui/**, docs/**
 
 ## Problem
 
@@ -23,4 +23,4 @@ Touches: src/core/**, src/corps/**, src/tui/**, src/harness/**, src/swarm/**, sr
 
 ## Consequences
 
-新提供商在下次启动时可选。旧客户端可继续用现有 JSON 和角色参数。未带会话标识的旧请求无法获得跨代保护。复核只能证明检查发生，不能自动判断检查是否充分。启动仍需读取既有日志，压缩后只保留活动事件和近期轮次的定位信息。
+终端保存新提供商后，仅将新增的 Profile 合入本进程未被项目固定的候选池，允许显式选择「保存并使用」。其他进程重启后读取。`/login` 在展示请求目标后接受隐藏输入，临时密钥按 Profile 隔离，进程退出后需重新提供。模型等待阶段受网络轮询驱动，编辑器保留下一条草稿，中止当前请求不会提交草稿。输入、请求、审批按阶段独占终端。首次请求遭到认证拒绝时，错误事件会标记输入未被接受，后续投影跳过该输入。重试相同任务只提交一次，原始失败步骤仍可追溯。旧客户端可继续用现有 JSON 和角色参数。未带会话标识的旧请求无法获得跨代保护。复核只能证明检查发生，不能自动判断检查是否充分。启动仍需读取既有日志，压缩后只保留活动事件和近期轮次的定位信息。

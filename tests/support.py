@@ -1,6 +1,9 @@
 """Exercise the installed CLI against a local model endpoint."""
 import contextlib
 import errno
+import fcntl
+import struct
+import termios
 import http.server
 import json
 import pty
@@ -85,8 +88,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Window:
-    def __init__(self, env, root, name, *options):
+    def __init__(self, env, root, name, *options, dimensions=None):
         self.master, slave = pty.openpty()
+        if dimensions:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("hhhh", *dimensions, 0, 0))
         self.p = subprocess.Popen([BIN, *options] if options[:1] == ("resume",) else [BIN, "--name", name, *options], stdin=slave, stdout=slave, stderr=slave,
                                   cwd=root, env=env, start_new_session=True)
         os.close(slave)

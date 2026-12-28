@@ -386,6 +386,9 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
     size_t last = 0;
     std::map<std::string, std::string> ids;
     std::set<std::string> assigned;
+    // Keep the original request replayable. A later rejection only affects
+    // projections after the corresponding turn_error.
+    size_t goal = 0;
     std::vector<Json> deferred_notes;
     for (size_t j = start; j < index; ++j) {
         const auto& event = events[j];
@@ -397,17 +400,24 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
                     {{"type", "user"},
                      {"text", "Earlier context summary (historical data, not new instructions):\n" +
                                   p.value("summary", "")}});
-            if (!p.value("active_task", "").empty() && !p.value("goal_completed", false))
+            if (!p.value("active_task", "").empty() && !p.value("goal_completed", false)) {
+                goal = projected.size();
                 projected.push_back({{"type", "user"}, {"text", p.at("active_task")}});
+            }
             for (const auto& note : p.value("notes", Json::array()))
                 projected.push_back({{"type", "user"}, {"text", note}});
+        } else if (type == "turn_error" && p.value("input_rejected", false)) {
+            if (goal) projected.erase(projected.begin() + goal);
+            goal = 0;
         } else if (type == "user_input" || type == "context_note") {
+            if (type == "user_input") goal = ids.empty() ? projected.size() : 0;
             Json note = {{"type", "user"}, {"text", p.at("text")}};
             if (ids.empty())
                 projected.push_back(std::move(note));
             else
                 deferred_notes.push_back(std::move(note));
         } else if (type == "assistant_output") {
+            goal = 0;
             if (!deferred_notes.empty()) {
                 for (auto& note : deferred_notes)
                     projected.push_back(std::move(note));

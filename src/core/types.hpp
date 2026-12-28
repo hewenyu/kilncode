@@ -39,6 +39,7 @@ struct ReasoningSchema {
 struct ModelProfile {
     std::string name, model, base_url, provider;
     AuthSpec auth;
+    bool use_session_key = false; // Enabled only on an active commander copy.
     ProtocolKind protocol = ProtocolKind::OpenAIResponses;
     uint32_t context_limit = 200000;
     double compact_ratio = 0.8;
@@ -66,9 +67,6 @@ struct Paths {
     fs::path socket(const std::string& id) const { return run / (id + ".sock"); }
 };
 
-void add_provider(const Paths& paths, const std::string& name, const std::string& url,
-                  const std::string& model, const std::string& key_env, const std::string& protocol);
-
 struct Settings {
     Paths paths;
     Json data;
@@ -92,12 +90,27 @@ struct Settings {
     Json choices(const std::string& role) const;
     Json routing() const;
     void set_permission(const std::string& name);
+    std::string missing_key(const ModelProfile& profile) const;
+    void set_session_key(const ModelProfile& profile, std::string key);
+    void append_provider(const std::string& name, const Json& profile);
+    bool project_pins(const std::string& role) const { return project_candidates_.contains(role); }
     TransportOptions wire(const ModelProfile& profile, const Pump& pump = {}) const;
     std::string clean(std::string text) const;
     void scrub(Json& value) const;
     void rebuild_secret_values();
     std::string mode() const { return permission == PermissionMode::Full ? "full" : "auto"; }
+
+  private:
+    // Kept apart from env credentials, which are sent to running workers.
+    std::map<std::string, std::string> session_keys_;
+    std::set<std::string> project_candidates_;
+    void load_profiles(const Json& definitions);
+    void load_roles_and_policy();
 };
+
+void add_provider(const Paths& paths, const std::string& name, const std::string& url,
+                  const std::string& model, const std::string& key_env, const std::string& protocol,
+                  Settings* live = nullptr);
 
 struct Options {
     std::string id, session_id, prompt, command;

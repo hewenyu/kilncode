@@ -2,7 +2,9 @@
 #include "core/types.hpp"
 
 namespace kilncode {
-void render_status(const Json& meta, bool welcome = false);
+void render_welcome(const Json& meta);
+void render_status(const Json& meta);
+
 void render_units(const Json& active);
 void show_status(const Json& rows, bool json);
 

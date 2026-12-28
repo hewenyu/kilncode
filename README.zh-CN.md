@@ -108,6 +108,8 @@ kilncode resume dev
 
 ### 在终端里操作
 
+首次启动未配置密钥时，按 ↑↓ 选择 `/login`、`/provider` 或 `/model`，按 Enter 打开，Esc 收起。用自己的网关时先选 `/provider`。核对 `/login` 显示的完整请求地址，只在隐藏输入框中粘贴密钥。它只用于当前进程中该配置的指挥官，退出即失效。执行者和审核者仍需配置环境变量。
+
 输入 `/` 即可浏览命令，继续输入会逐字筛选。用 ↑↓ 选择、Tab 补全、Enter 确认、Esc 返回。`/provider` 依次选择提供商、模型和该模型支持的推理强度。`/model` 与 `/effort` 可直接进入相应步骤。底栏显示当前模型、推理强度、工作目录和估算的上下文余量。
 
 在空输入框按 `?`，或编辑时按 Ctrl+G 查看快捷键。关闭后保留草稿。Alt+Enter 换行。支持括号粘贴的终端会把长文本折叠成行数提示，提交时展开原文。
@@ -117,7 +119,11 @@ kilncode --provider flash -m flash --effort high
 kilncode -p flash-messages -c model_reasoning_effort=high
 ```
 
-`/provider` 的新增入口和 `kilncode provider add` 都会保存一份全局配置，供下次启动时选用。只需提供密钥所在的**环境变量名**。协议与候选池设置见[配置指南](docs/configuration.md)。
+Ctrl+R 搜索本次输入历史，Enter 取回编辑。Ctrl+W 剪切上一个词，Ctrl+Y 粘回。等待模型回复时可以先写下一条，回到输入框后按 Enter 才发送。Esc 或 Ctrl+C 可中止模型请求，保留下一条草稿。工具运行时用 Ctrl+C 请求中止。
+
+空输入框按 **Ctrl+C** 或 Ctrl+D 退出。有草稿时 Ctrl+C 先清空。也可以单独输入 `/exit`、`/quit`、`exit`、`quit`、`exit()` 或 `quit()`。退出后可按提示运行 `kilncode resume <代号>`。
+
+`/provider` 的新增入口和 `kilncode provider add` 都会保存全局配置。在终端选「保存并使用」可立即切换当前会话。显式限定候选池的项目沿用项目配置。只需提供密钥所在的**环境变量名**。协议与候选池设置见[配置指南](docs/configuration.md)。
 
 ## 多兵团协作与并发波次
 

@@ -1,5 +1,4 @@
 #include "corps/commander.hpp"
-#include "tui/terminal.hpp"
 #include <algorithm>
 #include <iostream>
 #include <poll.h>
@@ -7,6 +6,12 @@
 
 namespace kilncode {
 namespace {
+// Only a rejection of the first request can exclude an interactive input.
+// A later failure must preserve the goal of any already executed tools.
+struct RejectedInput : AuthenticationError {
+    using AuthenticationError::AuthenticationError;
+};
+
 std::string unit_file(const std::string& actor) {
     auto id = actor.substr(actor.find('/') + 1);
     std::replace(id.begin(), id.end(), '/', '-');
@@ -379,11 +384,12 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         auto used = cfg_.active(role_);
         auto body = log_->request();
         const bool live = interactive_ && !opt_.swarm && isatty(STDOUT_FILENO);
+        Terminal::Request waiting(live ? &*terminal_ : nullptr);
         int attempt = 1;
         bool output = false;
         auto delta = [&](std::string_view part) {
             if (live) {
-                std::cout << printable(part) << std::flush;
+                waiting.append(part);
                 output = true;
             }
             if (!unit_.active())
@@ -391,6 +397,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                       {"attempt", attempt}, {"text", std::string(part)}});
         };
         auto retry = [&](const Json& data) {
+            waiting.flush();
             log_->append("upstream_retry", data, nullptr, &used);
             ++attempt;
             if (output) std::cerr << "\n  本次输出未完成，以上草稿已作废。";
@@ -399,9 +406,19 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                 std::cerr << "\n  " << used.name << " · " << data.at("attempt") << "/"
                           << cfg_.attempts << "  " << one_line(data.value("reason", "")) << "\n";
         };
-        auto reply = exchange_model(cfg_, used, body, [this] { check(); }, delta, retry);
+        auto pump = [&] {
+            waiting.poll();
+            check();
+        };
+        Json reply;
+        try {
+            reply = exchange_model(cfg_, used, body, pump, delta, retry);
+        } catch (const AuthenticationError& e) {
+            if (interactive_ && !step && !continuing && !inbound) throw RejectedInput(e.what());
+            throw;
+        }
+        waiting.finish();
         auto msg = reply.value("text", "");
-        if (output) std::cout << "\n" << std::flush;
         auto& calls = reply.at("calls");
         const bool swarm_ok =
             !opt_.swarm || outcome_ == WaveOutcome::Succeeded || outcome_ == WaveOutcome::Verified;
@@ -525,10 +542,9 @@ int Corps::run() {
         // The report carries task success. Exit status signals delivery failure.
         return 0;
     }
-    std::unique_ptr<Terminal> terminal;
     if (interactive_) {
-        terminal = std::make_unique<Terminal>(opt_.id);
-        terminal->set_status([this] {
+        terminal_.emplace(opt_.id);
+        terminal_->set_status([this] {
             const auto& m = cfg_.profiles.at(cfg_.commander);
             auto used = std::min<uint64_t>(log_->tokens(), m.context_limit);
             auto percent = 100 * (m.context_limit - used) / m.context_limit;
@@ -537,12 +553,16 @@ int Corps::run() {
                    "  │  " + printable(folder.empty() ? "/" : folder) + "  │  上下文剩余 " +
                    std::to_string(percent) + "%  │  ? 快捷键";
         });
-        render_status(meta_, true);
+        terminal_->set_onboarding([this] {
+            return !cfg_.missing_key(cfg_.profiles.at(cfg_.commander)).empty();
+        });
+        render_welcome(meta_);
+    } else {
+        std::cerr << "  @" << opt_.id << "  " << cfg_.mode();
+        if (cfg_.permission == PermissionMode::Full)
+            std::cerr << " · 自动运行命令与写入文件，无系统沙箱";
+        std::cerr << "\n";
     }
-    std::cerr << "  @" << opt_.id << "  " << cfg_.mode();
-    if (cfg_.permission == PermissionMode::Full)
-        std::cerr << " · 自动运行命令与写入文件，无系统沙箱";
-    std::cerr << "\n";
     bool first = true;
     bool retry = opt_.resume && meta_.value("unfinished", false);
     int code = 0;
@@ -586,13 +606,15 @@ int Corps::run() {
                     continue;
                 }
                 if (!interactive_) break;
-                auto state = terminal->next(input, [this] {
+                auto state = terminal_->next(input, [this] {
                     pulse();
                     return terminating || stop_ || (!paused_ && !inbox_.empty());
                 });
                 if (state == Input::Exit) break;
                 if (state == Input::Mail || input.empty()) continue;
-                if (input == "/quit" || input == "/exit") break;
+                if (input == "/quit" || input == "/exit" || input == "quit" ||
+                    input == "exit" || input == "quit()" || input == "exit()")
+                    break;
                 if (input == "/swarm" || (input.starts_with("/swarm") &&
                                           std::isspace(static_cast<unsigned char>(input[6])))) {
                     auto goal = trim(input.substr(6));
@@ -610,11 +632,18 @@ int Corps::run() {
                         continue;
                     }
                 }
+                // A local setup failure must not consume context or create a resumable turn.
+                auto missing = cfg_.missing_key(cfg_.profiles.at(cfg_.commander));
+                if (!missing.empty()) {
+                    std::cerr << "  尚未发送 · 未设置 " << one_line(missing)
+                              << "\n  /login 配置密钥 · /provider 切换提供商 · ↑ 找回输入\n";
+                    continue;
+                }
             }
             auto result = turn(input, swarm, continuing);
             if (!result.at("ok").get<bool>() && !interactive_) code = 1;
             if (!interactive_ && !opt_.headless) break;
-            if (interactive_) render_status(meta_);
+            if (interactive_) std::cerr << "\n";
         } catch (const Halted& e) {
             halt(cfg_.clean(e.what()));
             code = 3;
@@ -622,7 +651,14 @@ int Corps::run() {
         } catch (const std::exception& e) {
             auto message = cfg_.clean(e.what());
             bool cancelled = interrupted || terminating;
-            std::cerr << "kilncode: " << printable(message) << "\n";
+            if (interactive_ && cancelled && !terminating && message == "interrupted")
+                std::cerr << "  已中止 · 可以继续编辑下一条消息\n";
+            else
+                std::cerr << "kilncode: " << printable(message) << "\n";
+            const bool rejected = dynamic_cast<const RejectedInput*>(&e);
+            if (rejected)
+                std::cerr << "  访问被拒绝 · /login 更新密钥，或 /provider 更换提供商。"
+                             "用 Ctrl+R 找回任务后再发送。\n";
             if (turn_started_) {
                 close_pending(actor_);
                 meta_["last_error"] = clip(message, 600);
@@ -632,7 +668,9 @@ int Corps::run() {
                     log_->repair();
                     reply_pending("未完成。" + message);
                     refresh(false);
-                    log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+                    Json failure = {{"reason", message}, {"cancelled", cancelled}};
+                    if (rejected) failure["input_rejected"] = true;
+                    log_->append("turn_error", std::move(failure));
                 } catch (...) {
                 }
                 transition(CorpsState::Idle);
@@ -647,6 +685,8 @@ int Corps::run() {
         }
     }
     finish();
+    if (interactive_ && !terminating && !code)
+        std::cerr << "  已退出 · 继续会话请运行 kilncode resume " << opt_.id << "\n";
     return code;
 }
 

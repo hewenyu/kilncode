@@ -18,6 +18,7 @@ class Log {
     size_t first_event_ = 0, last_anchor_ = 0;
     std::deque<uint64_t> turn_offsets_;
     size_t setup_tokens_ = 0, estimated_tokens_ = 0, reported_tokens_ = 0;
+    size_t pending_input_tokens_ = 0;
     void account(const Json& event);
     void discard_compacted();
 

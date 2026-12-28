@@ -114,8 +114,9 @@ void Log::account(const Json& event) {
             total += estimate("Earlier context summary (historical data, not new instructions):\n") +
                      estimate(summary) + 4;
         const auto active_task = payload.value("active_task", std::string{});
-        if (!active_task.empty() && !payload.value("goal_completed", false))
-            total += estimate(active_task) + 4;
+        pending_input_tokens_ = !active_task.empty() && !payload.value("goal_completed", false)
+                                    ? estimate(active_task) + 4 : 0;
+        total += pending_input_tokens_;
         if (payload.contains("notes") && payload.at("notes").is_array()) {
             for (const auto& note : payload.at("notes")) {
                 if (note.is_string()) total += estimate(note.get<std::string>()) + 4;
@@ -125,11 +126,19 @@ void Log::account(const Json& event) {
         reported_tokens_ = 0;
         return;
     }
+    if (type == "turn_error" && payload.value("input_rejected", false)) {
+        estimated_tokens_ -= std::min(estimated_tokens_, pending_input_tokens_);
+        reported_tokens_ -= std::min(reported_tokens_, pending_input_tokens_);
+        pending_input_tokens_ = 0;
+        return;
+    }
     if (type != "user_input" && type != "assistant_output" && type != "tool_call" &&
         type != "tool_result" && type != "context_note")
         return;
     auto cost = estimate(dump(payload)) + 4;
+    if (type == "user_input") pending_input_tokens_ = cost;
     if (type == "assistant_output") {
+        pending_input_tokens_ = 0;
         const auto& usage = event.at("token_usage");
         const auto input = std::max(0LL, usage.value("input", 0LL));
         const auto output = std::max(0LL, usage.value("output", 0LL));
@@ -163,14 +172,14 @@ bool Log::compact(bool manual, bool preparing_request) {
     Json notes = Json::array();
     size_t setup = setup_tokens_ + 16;
     size_t protected_from = events_.size(), goal_index = events_.size();
-    bool unsent = true, saw_final = false;
+    bool unsent = true, saw_final = false, rejected = false;
     for (size_t i = events_.size(); i-- > 0;) {
         const auto& event = events_[i];
         const auto& type = event.at("type");
         const auto& p = event.at("payload");
         if (type == "compaction") {
             if (goal_index == events_.size()) {
-                task = p.value("active_task", "");
+                if (!rejected) task = p.value("active_task", "");
                 if (p.value("goal_completed", false)) saw_final = true;
             }
             if (unsent && p.contains("notes")) {
@@ -180,14 +189,17 @@ bool Log::compact(bool manual, bool preparing_request) {
             break;
         }
         if (type == "user_input" && goal_index == events_.size()) {
-            task = p.value("text", "");
+            if (!rejected) task = p.value("text", "");
             goal_index = i;
         }
         if (type == "assistant_output") {
             unsent = false;
             if (goal_index == events_.size() && p.value("final", false)) saw_final = true;
         }
-        if (type == "turn_error" && goal_index == events_.size()) saw_final = true;
+        if (type == "turn_error" && goal_index == events_.size()) {
+            saw_final = true;
+            rejected = p.value("input_rejected", false);
+        }
         if (!unsent && goal_index != events_.size()) break;
         if (unsent && type == "context_note") {
             notes.push_back(p.at("text"));
@@ -240,12 +252,19 @@ bool Log::compact(bool manual, bool preparing_request) {
                         "select a larger profile");
         return false;
     }
+    // A rejected input belongs to the audit trail, never to a later summary.
+    bool omit_goal = false;
     std::vector<std::string> facts;
     size_t used = 0, first = 0;
     bool fresh = false;
     for (size_t i = events_.size(); i-- > 0;) {
         const auto& entry = events_[i];
         auto type = entry.at("type");
+        if (type == "turn_error") omit_goal = entry.at("payload").value("input_rejected", false);
+        if (type == "user_input" && omit_goal) {
+            omit_goal = false;
+            continue;
+        }
         if ((!goal_completed && i == goal_index) ||
             (type == "context_note" && i >= protected_from))
             continue;
@@ -254,7 +273,7 @@ bool Log::compact(bool manual, bool preparing_request) {
         if (type == "compaction") {
             if (!fresh && goal_index == events_.size()) return false;
             auto prior_task = entry.at("payload").value("active_task", "");
-            if (!prior_task.empty() && prior_task != task &&
+            if (!omit_goal && !prior_task.empty() && prior_task != task &&
                 !entry.at("payload").value("goal_completed", false))
                 line += "\nGoal: " + one_line(prior_task, 700);
         }
