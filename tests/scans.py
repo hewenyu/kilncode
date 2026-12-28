@@ -263,6 +263,35 @@ class Scans(CLI):
         self.cli("rollback", "scan")
         self.assertEqual(x.read_text(), "A")
 
+    def test_wave_undo_follows_write_order_when_scan_is_journaled_late(self):
+        x = self.root / "x"
+        x.write_text("A")
+        cmd = "printf B > x; touch ../ready; while ! test -f ../go; do sleep .02; done"
+
+        def respond(body):
+            task = body["input"][0]["content"]
+            if task == "scan first":
+                if outputs(body):
+                    return answer(text="scanned")
+                return answer(call("shell", {"command": cmd, "timeout_sec": 10}))
+            if task == "edit second":
+                if outputs(body):
+                    (self.base / "go").touch()
+                    return answer(text="edited")
+                self.wait((self.base / "ready").exists)
+                return answer(call("read_file", {"path": "x"}, "r"),
+                              call("edit_file", {"path": "x", "old_str": "B", "new_str": "C"}, "e"))
+            if outputs(body):
+                return answer(text="done")
+            return answer(call("spawn_unit", {"units": [
+                {"task": "scan first"}, {"task": "edit second", "files": ["x"]}]}))
+
+        self.api.respond = respond
+        self.cli("--name", "chief", "swarm", "edit in one turn")
+        self.assertEqual(x.read_text(), "C")
+        self.cli("rollback", "chief")
+        self.assertEqual(x.read_text(), "A")
+
     def test_cancel_after_shell_exit_cannot_skip_attribution(self):
         # Wait for the shell to be reaped while the journal is deliberately unavailable.
         cmd = "printf B > x; echo $$ > ../pid; while ! test -f ../go; do sleep .02; done"
@@ -352,7 +381,12 @@ print('{}')
         self.assertEqual(result["status"], "error")
         self.assertIn("pending", result["content"])
         self.assertEqual(json.loads(self.cli("journal", "--json").stdout), [])
-        for path in blocked:
+        # A second archive failure after the first row must not duplicate that prefix on retry.
+        blocked[0].rmdir()
+        self.cli("journal", "--repair", "--json", code=1)
+        prefix = json.loads(self.cli("journal", "--json").stdout)
+        self.assertEqual([r["path"] for r in prefix], ["0"])
+        for path in blocked[1:]:
             path.rmdir()
         # A completed external write is a historical observation. Repair may not touch disk.
         (self.root / "0").write_text("newer")
@@ -363,6 +397,24 @@ print('{}')
         (self.root / "0").write_bytes(b"A" * (1024 * 1024))
         self.cli("rollback", "writer")
         self.assertFalse(any(self.root.iterdir()))
+
+    def test_pending_scan_metadata_is_not_limited_by_single_json_object_size(self):
+        self.cli("--name", "init", "initialize")
+        objects = next(self.home.glob("workspaces/*/objects"))
+        blocked = objects / hashlib.sha256(bytes([1]) * 3500).hexdigest()
+        blocked.mkdir()
+        # JSON escaping makes the patches alone exceed the 8 MiB single-object cap.
+        command = ("python3 -c 'from pathlib import Path; "
+                   "[Path(str(i)).write_bytes(bytes([1])*3500) for i in range(420)]'")
+        self.sequence(answer(call("shell", {"command": command})), answer(text="review"))
+        self.cli("--name", "batch", "write", code=1)
+        blocked.rmdir()
+        # A new managed write must finish the workspace's pending batch first.
+        self.sequence(answer(call("edit_file", {"path": "last", "new_str": "ok"})), answer(text="done"))
+        self.cli("--name", "last_edit", "add")
+        with (objects.parent / "file_journal.jsonl").open() as journal:
+            self.assertEqual(sum(1 for _ in journal), 421)
+        self.assertFalse(any(objects.parent.glob("file_journal.pending*")))
 
     @unittest.skipUnless(Path("/proc/self/status").exists(), "Linux VmHWM counter")
     def test_binary_scan_memory_does_not_scale_with_total_binary_bytes(self):

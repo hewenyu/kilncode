@@ -19,7 +19,7 @@ class Kernel(CLI):
     def test_collaboration_commands_preserve_multiline_paste(self):
         self.cli("--name", "peer", "initial")
         win = self.window("author")
-        space = next((self.home / "workspaces").iterdir())
+        space = next(p for p in (self.home / "workspaces").iterdir() if p.is_dir())
         for command in ("/msg peer", "/urgent peer", "@peer", "/post"):
             with self.subTest(command=command):
                 body = command + " 标题\n\n第二行 完整约束"

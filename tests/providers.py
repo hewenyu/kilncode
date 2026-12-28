@@ -1,0 +1,132 @@
+"""Configure a provider from the CLI, then select it in a fresh process."""
+import fcntl
+import json
+import stat
+import subprocess
+import unittest
+
+from support import BIN, CLI, profiles
+
+
+class Providers(CLI):
+    def setUp(self):
+        super().setUp()
+        self.file = self.home / "config.json"
+        self.url = self.env["KILNCODE_BASE_URL"] + "/gateway/v1"
+        self.env["MOCK_PROVIDER_KEY"] = "temporary-mock-value"
+
+    def add(self, name="custom", *, url=None, model="team-model", key="MOCK_PROVIDER_KEY", protocol=None):
+        args = ["provider", "add", name, "--base-url", url or self.url,
+                "--model", model, "--api-key-env", key]
+        if protocol is not None:
+            args.extend(["--protocol", protocol])
+        return args
+
+    def test_first_provider_uses_env_at_request_time_and_keeps_defaults(self):
+        self.file.unlink()
+        saved = self.cli(*self.add(), env={"MOCK_PROVIDER_KEY": None})
+        self.assertFalse(self.api.requests)
+        config = json.loads(self.file.read_text())
+        self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o600)
+        self.assertEqual(config["profiles"], {"custom": {
+            "provider": "custom", "model": "team-model", "base_url": self.url,
+            "api_key_env": "MOCK_PROVIDER_KEY", "protocol": "openai_responses"}})
+        self.assertNotIn("temporary-mock-value", saved.stdout + saved.stderr + self.file.read_text())
+        routes = json.loads(self.cli("models").stdout)["routing"]
+        for role in ("commander", "executor"):
+            self.assertEqual(config["roles"][role]["candidates"], ["flash", "flash-messages", "custom"])
+            self.assertEqual(routes[role]["profile"], "flash")
+        self.assertEqual(routes["auditor"]["profile"], "audit")
+        self.cli("--commander", "custom", "hello")
+        path, headers, body = self.api.requests[0]
+        self.assertEqual((path, headers["Authorization"], body["model"]),
+                         ("/gateway/v1/responses", "Bearer temporary-mock-value", "team-model"))
+
+    def test_messages_preserves_global_settings_and_ignores_project_overrides(self):
+        global_cfg = profiles(self.url)
+        global_cfg["trusted_workspaces"] = [str(self.root.resolve())]
+        self.config(global_cfg)
+        self.config({"roles": {"commander": {"default": "fast", "candidates": ["fast"]}}}, local=True)
+        result = self.cli(*self.add(protocol="messages"))
+        self.assertNotIn("temporary-mock-value", result.stdout + result.stderr + self.file.read_text())
+        saved = json.loads(self.file.read_text())
+        self.assertEqual(saved["profiles"].pop("custom")["protocol"], "anthropic_messages")
+        for role in ("commander", "executor"):
+            self.assertEqual(saved["roles"][role]["candidates"].pop(), "custom")
+        self.assertEqual(saved, global_cfg)
+        self.sequence({"type": "message", "content": [{"type": "text", "text": "ok"}],
+                       "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}})
+        self.cli("--commander", "custom", "hello", cwd=self.base)
+        path, headers, _ = self.api.requests[0]
+        self.assertEqual((path, headers["x-api-key"]), ("/gateway/v1/messages", "temporary-mock-value"))
+
+    def test_duplicate_or_invalid_input_leaves_config_unchanged(self):
+        self.config({"profiles": {"flash": {"provider": "existing"}}})
+        self.cli(*self.add(url="https://api.example.com/v1", protocol="responses"))
+        before = self.file.read_bytes()
+        for args in [self.add("flash"), self.add(), self.add("bad name"), self.add("existing"),
+                     self.add("other", model="  "), self.add("other", key="1INVALID"),
+                     self.add("other", key="fake-inline-value"), self.add("other", protocol="unsupported"),
+                     *[self.add("other", url=url) for url in (
+                         "http://example.com", "https://name:fake@example.com", "https://example.com?key=fake",
+                         "https://example.com#fragment", "https://", "https://example.com:0")]]:
+            with self.subTest(args=args):
+                result = self.cli(*args, code=1)
+                self.assertNotIn("fake", result.stdout + result.stderr)
+                self.assertEqual(before, self.file.read_bytes())
+        self.assertFalse(self.api.requests)
+
+    def test_damaged_config_and_symlinks_are_never_replaced(self):
+        for raw in ("{", "[]", '{"roles":{"executor":{"default":"missing"}}}'):
+            self.file.write_text(raw)
+            result = self.cli(*self.add(), code=1)
+            self.assertNotIn("unknown option", result.stderr)
+            self.assertEqual(self.file.read_text(), raw)
+        self.file.unlink()
+        target = self.base / "other.json"
+        self.file.symlink_to(target)
+        for exists in (False, True):
+            if exists:
+                target.write_text("{}")
+            self.cli(*self.add(), code=1)
+            self.assertTrue(self.file.is_symlink())
+            self.assertEqual(target.exists(), exists)
+            if exists:
+                self.assertEqual(target.read_text(), "{}")
+
+    def test_rejected_inline_key_is_not_echoed(self):
+        before = self.file.read_bytes()
+        result = self.cli("provider", "add", "custom", "--api-key=fake-inline-value", code=1)
+        self.assertNotIn("fake-inline-value", result.stdout + result.stderr)
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_refuses_to_write_past_the_configuration_read_limit(self):
+        raw = b'{"notes":"' + b'x' * (8 * 1024 * 1024 - 64) + b'"}'
+        self.file.write_bytes(raw)
+        self.cli("models")
+        self.cli(*self.add(), code=1)
+        self.assertEqual(self.file.stat().st_size, len(raw))
+        self.assertEqual(self.file.read_bytes(), raw)
+
+    def test_waits_for_global_lock_before_read_modify_write(self):
+        locks = self.home / "workspaces"
+        locks.mkdir(mode=0o700)
+        with (locks / ".names.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen([BIN, *self.add()], env=self.env, cwd=self.root,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        process.wait(timeout=0.15)
+                    self.config({"swarm": {"max_concurrent_units": 3}})
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                output = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 0, output)
+        config = json.loads(self.file.read_text())
+        self.assertEqual(config["swarm"]["max_concurrent_units"], 3)
+        self.assertIn("custom", config["profiles"])
+
+
+if __name__ == "__main__":
+    unittest.main()
