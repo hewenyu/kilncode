@@ -80,6 +80,29 @@ roles:
         win.expect("选择模型")
         self.assertTrue(all(request[2] is None for request in self.api.requests))
 
+    def test_generated_names_are_readable_and_never_hide_a_real_catalog_id(self):
+        names = ["lab/coder.v2", "lab-coder-v2", "lab/coder-v2", "lab/tiny.1"]
+        self.api.get_respond = lambda *_: (200, {"data": [{"id": m} for m in names]})
+        win = self.models()
+        win.send("刷新")
+        win.expect("发现 4 个新模型")
+        win.send("")
+        win.expect("已添加 4 个模型")
+        frame = win.expect("Esc 返回")
+        self.assertIn("lab/tiny.1", frame)
+        self.assertIn("lab-tiny-1:", self.file.read_text())
+        self.assertNotIn("lab/tiny.1 · ", frame)
+        pool = json.loads(self.cli("models").stdout)["candidates"]["commander"]
+        aliases = {m["model"]: m["profile"] for m in pool}
+        self.assertEqual(aliases["lab-coder-v2"], "lab-coder-v2")
+        self.assertEqual(aliases["lab/tiny.1"], "lab-tiny-1")
+        self.assertEqual(len(set(aliases.values())), 5)
+        for model in names:
+            self.cli("--model", model, "by id")
+            self.assertEqual(self.api.requests[-1][2]["model"], model)
+            self.cli("--model", aliases[model], "by name")
+            self.assertEqual(self.api.requests[-1][2]["model"], model)
+
     def test_manual_model_does_not_require_catalog_access_or_create_duplicate(self):
         win = self.models()
         win.send("手动")
