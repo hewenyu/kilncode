@@ -19,6 +19,21 @@ assert.ok(hostPkg, `unsupported test host ${process.platform}-${process.arch}`);
 
 const work = mkdtempSync(join(tmpdir(), "kilncode-npm-test-"));
 try {
+  // The native jobs and npm staging must consume the same version resolver.
+  for (const [ref, full, version] of [
+    ["v4.0.0", "refs/tags/v4.0.0", "4.0.0"],
+    ["v1.2.3-rc.1", "", "1.2.3-rc.1"],
+    ["v2-wip", "refs/heads/v2-wip", "1.0.0"],
+    ["v1.0", "refs/tags/v1.0", null],
+    ["v1.2.3-02", "refs/tags/v1.2.3-02", null],
+    ["1.2.3", "refs/tags/1.2.3", null],
+  ]) {
+    const res = spawnSync(process.execPath, [join(repoRoot, "npm", "release-version.mjs")],
+      {env: {...process.env, RELEASE_REF: ref, RELEASE_FULL_REF: full}, encoding: "utf8"});
+    assert.equal(res.status, version ? 0 : 1, res.stderr);
+    if (version) assert.equal(res.stdout.trim(), version);
+    else assert.match(res.stderr, /release tag/);
+  }
   const pkgRoot = join(work, "node_modules", "@yuebanlaosiji", "kilncode");
   execFileSync(process.execPath, [join(repoRoot, "npm", "stage-package.mjs"), pkgRoot], {
     env: {

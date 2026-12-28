@@ -2,6 +2,8 @@
 import concurrent.futures
 import fcntl
 import json
+import os
+import shutil
 from pathlib import Path
 import socket
 import subprocess
@@ -16,6 +18,147 @@ class Collaboration(CLI):
     def setUp(self):
         super().setUp()
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+
+    def test_resume_inbox_requires_the_projection_before_advancing_cursor(self):
+        for paired in (False, True):
+            with self.subTest(paired=paired):
+                name = "paired" if paired else "pending"
+                receiver = self.window(name)
+                self.rpc(name, "send_msg", **{"from": "operator", "kind": "note", "content": "NOTE-42"})
+                self.wait(lambda: any(e["type"] == "context_note" for e in self.events(name)))
+                receiver.exit()
+                log = next(self.home.glob(f"workspaces/*/sessions/{name}.jsonl"))
+                meta = log.parent.parent / f"run/{name}.meta.json"
+                rows = log.read_bytes().splitlines(keepends=True)
+                cut = next(i + 1 for i, r in enumerate(rows) if json.loads(r)["type"] == "corps_msg_in")
+                log.write_bytes(b"".join(rows[:cut + int(paired)]))
+                meta.write_text(json.dumps(dict(json.loads(meta.read_text()), seq=1, mail_cursor=0)))
+                for task in ("read note", "check again"):
+                    self.cli("resume", name, task)
+                    self.assertEqual(json.dumps(self.api.requests[-1][2]["input"]).count("NOTE-42"), 1)
+                inbox = meta.with_name(f"{name}.inbox.jsonl")
+                self.assertEqual(self.rows(name)[0]["mail_cursor"], inbox.stat().st_size)
+
+    def test_idle_subscribers_release_connection_slots_without_an_event(self):
+        self.window("idle")
+        path = self.rows("idle")[0]["socket"]
+        # The listener has 128 slots and admits 16 clients per tick. Full close must
+        # release slots even when the commander never publishes another event.
+        for _ in range(10):
+            clients = [socket.socket(socket.AF_UNIX) for _ in range(15)]
+            try:
+                for client in clients:
+                    client.settimeout(4)
+                    client.connect(path)
+                    client.sendall(b'{"op":"subscribe"}\n')
+                for client in clients:
+                    with client.makefile("rb") as stream:
+                        self.assertEqual(json.loads(stream.readline())["type"], "subscribed")
+            finally:
+                for client in clients:
+                    client.close()
+        self.assertTrue(self.rpc("idle")["online"])
+
+    def test_undelivered_rejection_survives_resume_exactly_once(self):
+        self.cli("--name", "tx", "init")
+        receiver = self.window("rx", "--mode", "auto")
+        inbox = next(self.home.rglob("tx.meta.json")).with_name("tx.inbox.jsonl")
+        inbox.mkdir()
+        self.sequence(answer(text='{"decision":"reject","reason":"review"}'))
+        mid = json.loads(self.cli("send", "--name", "tx", "rx", "check").stdout)["id"]
+        request = self.wait(lambda: self.rows("rx")[0]["pending_approvals"])[0]
+        self.rpc("rx", "resolve_approval", approval_id=request["approval_id"], decision="reject")
+        receiver.expect("回复未投递")
+        receiver.exit()
+        inbox.rmdir()
+        meta = inbox.with_name("rx.meta.json")
+        pending = json.loads(meta.read_text())
+        self.assertEqual([r["id"] for r in pending.get("reply_pending", [])], [mid])
+        # Also recover from the durable rejection with a pre-receipt snapshot.
+        pending.pop("reply_pending")
+        pending.update(seq=1, mail_cursor=0)
+        meta.write_text(json.dumps(pending))
+        for _ in range(2):
+            self.cli("resume", "rx")
+        row, = map(json.loads, inbox.read_text().splitlines())
+        self.assertEqual(row["in_reply_to"], mid)
+        self.assertIn("指令未获准", row["content"])
+        self.assertFalse(self.rows("rx")[0].get("reply_pending"))
+
+    def test_named_operator_is_a_real_corps_with_independent_replies(self):
+        operator = self.window("operator")
+        peer = self.window("peer")
+        self.sequence(answer(text="received user task"), answer(text="received peer task"))
+        self.cli("send", "operator", "user task")
+        operator.expect("received user task")
+        self.assertIn("cannot send to yourself",
+                      self.cli("send", "--name", "operator", "operator", "self", code=1).stderr)
+        operator.send("@peer peer task")
+        peer.expect("received peer task")
+        operator.expect("received peer task")
+        self.assertIn("From @operator", self.api.requests[-1][2]["input"][0]["content"])
+        self.assertEqual(len(self.api.requests), 2)
+
+    def test_live_receiver_declines_stale_target_and_reply_cannot_cross_sessions(self):
+        self.cli("--name", "tx", "first")
+        old = self.rows("tx")[0]["session_id"]
+        self.cli("--name", "rx", "receive")
+        self.cli("send", "--name", "tx", "rx", "question")
+        self.cli("clean", "tx")
+        self.window("tx")
+        self.cli("resume", "rx")
+        inbox = Path(self.rows("tx")[0]["socket"]).with_suffix(".inbox.jsonl")
+        self.assertFalse(inbox.exists())
+        stale = {"op": "send_msg", "from": "operator", "kind": "note",
+                 "target_session_id": old, "content": "stale"}
+        self.assertIn("session changed", self.cli("rpc", "tx", json.dumps(stale), code=1).stderr)
+        self.assertFalse(inbox.exists())
+
+    def test_transport_failure_cannot_redeliver_to_a_recreated_session(self):
+        self.cli("--name", "replace", "initial")
+        previous = self.rows("replace")[0]
+        sock = Path(previous["socket"])
+        # Suspend transport after lookup. A new instance can take the name before
+        # the old RPC client attempts its offline fallback.
+        with socket.socket(socket.AF_UNIX) as listener, sock.with_suffix(".lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            sock.with_suffix(".meta.json").write_text(json.dumps(dict(previous, pid=os.getpid(), online=True)))
+            listener.settimeout(4)
+            listener.bind(str(sock))
+            listener.listen()
+            with subprocess.Popen([BIN, "send", "replace", "old mail"], cwd=self.root, env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as sender:
+                with listener.accept()[0] as rpc:
+                    rpc.settimeout(4)
+                    with rpc.makefile("rb") as stream:
+                        self.assertEqual(json.loads(stream.readline())["content"], "old mail")
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    self.cli("clean", "replace")
+                    self.cli("--name", "replace", "replacement")
+                _, stderr = sender.communicate(timeout=5)
+                self.assertEqual(sender.returncode, 1, stderr)
+                self.assertIn(b"session changed", stderr)
+        self.assertNotEqual(previous["session_id"], self.rows("replace")[0]["session_id"])
+        self.assertFalse(sock.with_suffix(".inbox.jsonl").exists())
+
+    @unittest.skipUnless(shutil.which("strace"), "requires strace syscall fault injection")
+    def test_offline_queue_cannot_acknowledge_failed_sync(self):
+        self.cli("--name", "reader", "init")
+        inbox = Path(self.rows("reader")[0]["socket"]).with_suffix(".inbox.jsonl")
+        probe = ["strace", "-qq", "-o", os.devnull, "-e", "inject=fsync:error=EIO:when=1"]
+        if subprocess.run([*probe, "true"], capture_output=True).returncode:
+            self.skipTest("syscall injection unavailable")
+        for barrier in (1, 2):
+            with self.subTest(barrier=barrier):
+                # The first write must sync both the inbox and its directory.
+                probe[-1] = f"inject=fsync:error=EIO:when={barrier}"
+                result = subprocess.run([*probe, BIN, "send", "reader", "item"], cwd=self.root,
+                                        env=self.env, capture_output=True, timeout=8)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(b"sync", result.stderr)
+                self.assertEqual(inbox.read_bytes(), b"")
+        self.cli("send", "reader", "item")
+        self.assertEqual(len(inbox.read_bytes().splitlines()), 1)
 
     def test_three_tuis_control_plane_and_durable_cross_project_mail(self):
         ci = self.window("ci")

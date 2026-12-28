@@ -1,11 +1,14 @@
 """File attribution for tools that discover their writes by scanning the workspace."""
 import fcntl
+import hashlib
+import signal
+import subprocess
 import json
 import os
 from pathlib import Path
 import unittest
 
-from support import CLI, answer, call, outputs
+from support import BIN, CLI, answer, call, outputs
 
 
 def locked(path):
@@ -236,9 +239,156 @@ class Scans(CLI):
         self.cli("rollback", "bigrepo")
         self.assertFalse((self.root / "z_small.txt").exists())
 
+    def test_external_write_before_managed_edit_has_its_own_rollback(self):
+        x = self.root / "x"
+        x.write_text("A")
+        cmd = "printf B > x; touch ../ready; while ! test -f ../go; do sleep .02; done"
+        self.sequence(answer(call("shell", {"command": cmd})),
+                      answer(call("read_file", {"path": "x"}, "r"),
+                             call("edit_file", {"path": "x", "old_str": "B", "new_str": "C"}, "e")),
+                      answer(text="edited"), answer(text="scan complete"))
+        w = self.window("scan")
+        w.send("run")
+        self.wait((self.base / "ready").exists)
+        try:
+            self.cli("--name", "managed", "edit")
+        finally:
+            (self.base / "go").touch()
+        w.expect("scan complete")
+        self.assertEqual(x.read_text(), "C")
+        rows = json.loads(self.cli("journal", "scan", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], ["x"])
+        self.cli("rollback", "managed")
+        self.assertEqual(x.read_text(), "B")
+        self.cli("rollback", "scan")
+        self.assertEqual(x.read_text(), "A")
+
+    def test_cancel_after_shell_exit_cannot_skip_attribution(self):
+        # Wait for the shell to be reaped while the journal is deliberately unavailable.
+        cmd = "printf B > x; echo $$ > ../pid; while ! test -f ../go; do sleep .02; done"
+        self.sequence(answer(call("shell", {"command": cmd})), answer(text="unreachable"))
+        proc = subprocess.Popen([BIN, "--name", "late", "run", "write"], cwd=self.root,
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            pidfile = self.base / "pid"
+            self.wait(lambda: pidfile.exists() and pidfile.read_text().strip())
+            pid = int(pidfile.read_text())
+
+            def reaped():
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+                return False
+
+            with next(self.home.glob("workspaces/*/run/leases/journal.lock")).open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                (self.base / "go").touch()
+                self.wait(reaped)
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    pass
+            _, err = proc.communicate(timeout=8)
+            self.assertEqual(proc.returncode, 130, err)
+        finally:
+            (self.base / "go").touch()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        rows = json.loads(self.cli("journal", "late", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], ["x"])
+        self.cli("rollback", "late")
+        self.assertFalse((self.root / "x").exists())
+
+    def test_scan_archive_failure_preserves_prefix_and_reports_real_changes(self):
+        self.cli("--name", "init", "initialize")
+        objects = next(self.home.glob("workspaces/*/objects"))
+        # Block only the second object's destination, including when testing as root.
+        blocked = objects / hashlib.sha256(b"second").hexdigest()
+        blocked.mkdir()
+        self.sequence(answer(call("shell", {"command": "printf first > a; printf second > b"})),
+                      answer(text="inspect"))
+        self.cli("--name", "archive", "write", code=1)
+        events = self.events("archive")
+        result, = [e["payload"] for e in events if e["type"] == "tool_result"]
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["changed"], result)
+        self.assertIn("b", result["content"])
+        self.assertEqual([e["payload"]["path"] for e in events if e["type"] == "file_mutation"], ["a"])
+        self.assertEqual((self.root / "b").read_text(), "second")
+        blocked.rmdir()
+        for _ in range(2):
+            rows = json.loads(self.cli("journal", "--repair", "--json").stdout)
+            self.assertEqual([r["path"] for r in rows], ["a", "b"])
+        self.cli("rollback", "archive")
+        self.assertFalse((self.root / "a").exists())
+        self.assertFalse((self.root / "b").exists())
+
+    def test_plugin_archive_failure_can_repair_large_batch_without_replaying_command(self):
+        plugin = self.home / "plugins" / "batch"
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.json").write_text(json.dumps({
+            "name": "batch", "kind": "tool", "exec": "./batch.py", "harness": {"mutates_files": True}}))
+        script = plugin / "batch.py"
+        script.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+for i in range(9):
+    Path(str(i)).write_bytes(bytes([65+i]) * (1024 * 1024))
+print('{}')
+""")
+        script.chmod(0o700)
+        self.cli("--name", "init", "initialize")
+        objects = next(self.home.glob("workspaces/*/objects"))
+        blocked = [objects / hashlib.sha256(bytes([65+i]) * (1024 * 1024)).hexdigest()
+                   for i in range(9)]
+        for path in blocked:
+            path.mkdir()
+        self.sequence(answer(call("batch", {})), answer(text="review"))
+        self.cli("--name", "writer", "write", code=1)
+        result, = [e["payload"] for e in self.events("writer") if e["type"] == "tool_result"]
+        self.assertTrue(result["changed"], result)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("pending", result["content"])
+        self.assertEqual(json.loads(self.cli("journal", "--json").stdout), [])
+        for path in blocked:
+            path.rmdir()
+        # A completed external write is a historical observation. Repair may not touch disk.
+        (self.root / "0").write_text("newer")
+        rows = json.loads(self.cli("journal", "--repair", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], list("012345678"))
+        self.assertEqual((self.root / "0").read_text(), "newer")
+        self.assertIn("CAS conflict", self.cli("rollback", "writer", code=1).stderr)
+        (self.root / "0").write_bytes(b"A" * (1024 * 1024))
+        self.cli("rollback", "writer")
+        self.assertFalse(any(self.root.iterdir()))
+
+    @unittest.skipUnless(Path("/proc/self/status").exists(), "Linux VmHWM counter")
+    def test_binary_scan_memory_does_not_scale_with_total_binary_bytes(self):
+        # Sample the CLI's high water mark after both scans, during the final model request.
+        peaks = []
+        def respond(body):
+            if not outputs(body):
+                return answer(call("shell", {"command": "printf x > note"}))
+            pid, = [row["pid"] for row in self.rows() if row["online"]]
+            status = Path(f"/proc/{pid}/status").read_text().splitlines()
+            peaks.append(next(int(s.split()[1]) for s in status if s.startswith("VmHWM:")))
+            return answer(text="done")
+        self.api.respond = respond
+        opts = self.env.get("ASAN_OPTIONS", "") + ":quarantine_size_mb=4"
+        for count in (0, 12):
+            for i in range(count):
+                with (self.root / str(i)).open("wb") as f:
+                    f.truncate(8 * 1024 * 1024)
+            name = "scan" + str(count)
+            self.cli("--name", name, "write", env={"ASAN_OPTIONS": opts})
+            self.cli("rollback", name)
+            self.assertFalse((self.root / "note").exists())
+        self.assertLess(peaks[1] - peaks[0], 40 * 1024, peaks)
+
     def test_cancelled_shell_attributes_writes_under_journal_lock_contention(self):
-        import signal, subprocess, time
-        from support import BIN
+        import time
         self.sequence(
             answer(call("shell", {"command": "printf wrote > side.txt; sleep 5", "timeout_sec": 10})),
             answer(text="unreachable"))

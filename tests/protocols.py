@@ -7,6 +7,86 @@ from support import CLI, answer, anthropic, call, completed, profiles, stream
 
 
 class Protocols(CLI):
+    def test_partial_final_output_keeps_streamed_call_order(self):
+        calls = [dict(call("read_file", {"path": "."}, key), id="fc_" + key)
+                 for key in "XYZ"]
+        frames = [{"type": "response.output_item.done", "output_index": i, "item": calls[i]}
+                  for i in (2, 0, 1)]
+        for i, final in enumerate([calls[-1:], calls[1:2], calls[:1], [], calls]):
+            with self.subTest(final=final):
+                self.sequence(stream(*frames, {"type": "response.completed",
+                                               "response": answer(*final)}), answer(text="ok"))
+                name = f"partial{i}"
+                self.cli("--name", name, "inspect")
+                self.assertEqual([e["payload"]["call_id"] for e in self.events(name)
+                                  if e["type"] == "tool_call"], list("XYZ"))
+
+    def test_unindexed_calls_are_matched_by_nested_ids(self):
+        items = [dict(call("read_file", {}, k), id="fc_" + k, arguments="") for k in "XY"]
+        frames = [{"type": "response.output_item.added", "item": item} for item in items]
+        for key in "YX":
+            frames.append({"type": "response.function_call_arguments.delta",
+                           "item_id": "fc_" + key, "delta": json.dumps({"path": key})})
+        frames.extend({"type": "response.output_item.done", "item": item} for item in items)
+        self.sequence(stream(*frames, {"type": "response.completed", "response": answer()}),
+                      answer(text="ok"))
+        self.cli("--name", "noindex", "inspect")
+        self.assertEqual([(e["payload"]["call_id"], e["payload"]["arguments"])
+                          for e in self.events("noindex") if e["type"] == "tool_call"],
+                         [("X", {"path": "X"}), ("Y", {"path": "Y"})])
+
+    def test_argument_ids_must_agree_but_a_sole_slot_can_be_implicit(self):
+        item = dict(call("read_file", {}, "X"), id="fc_X", arguments="")
+        added = {"type": "response.output_item.added", "output_index": 0, "item": item}
+        args = {"type": "response.function_call_arguments.done", "arguments": '{"path":"."}'}
+        end = {"type": "response.completed", "response": answer()}
+        # A mismatched item_id must never be silently routed by output_index.
+        self.sequence(stream(added, dict(args, output_index=0, item_id="fc_Y"), end),
+                      stream(added, args, end), answer(text="ok"))
+        self.cli("--name", "agree", "inspect")
+        rows = self.events("agree")
+        self.assertEqual(sum(e["type"] == "upstream_retry" for e in rows), 1)
+        self.assertEqual([e["payload"]["arguments"] for e in rows if e["type"] == "tool_call"],
+                         [{"path": "."}])
+
+    def test_conflicting_final_text_discards_draft_before_commit(self):
+        for i, (delta, final) in enumerate([("same", "same"), ("pre", "prefix"),
+                                             ("only", ""), ("draft", "revised")]):
+            with self.subTest(delta=delta):
+                frames = stream({"type": "response.output_text.delta", "delta": delta},
+                                {"type": "response.completed", "response": answer(text=final)})
+                self.sequence(frames, completed(text="revised"))
+                name = f"final{i}"
+                self.assertEqual(self.cli("--name", name, "write").stdout, (final or delta) + "\n")
+                events = self.events(name)
+                self.assertEqual([e["payload"]["text"] for e in events
+                                  if e["type"] == "assistant_output"], [final or delta])
+                self.assertEqual(sum(e["type"] == "upstream_retry" for e in events),
+                                 int(delta == "draft"))
+
+    def test_json_whitespace_before_first_object_can_span_chunks(self):
+        from support import Handler
+
+        class Split(Handler):
+            def do_POST(h):
+                h.rfile.read(int(h.headers["Content-Length"]))
+                h.server.requests.append(h.path)
+                data = h.server.prefix + json.dumps(answer(text="ok")).encode() + b"\n"
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(data)))
+                h.end_headers()
+                h.wfile.write(data)
+
+        self.api.RequestHandlerClass = Split
+        # More than CURL_MAX_WRITE_SIZE of whitespace guarantees an all-whitespace
+        # callback regardless of TCP packet coalescing or scheduler timing.
+        for prefix in (b"\n", b"\n" + b" " * 32768, b"\xef\xbb\xbf" + b"\r\n\t" * 16384):
+            self.api.requests.clear()
+            self.api.prefix = prefix
+            self.assertEqual(self.cli("test").stdout, "ok\n")
+            self.assertEqual(len(self.api.requests), 1)
+
     def test_incomplete_streams_never_reach_pipe_or_tools(self):
         self.sequence(stream({"type": "response.output_text.delta", "delta": "draft/"}),
                       stream({"type": "response.output_text.delta", "delta": "discard/"},

@@ -16,6 +16,19 @@ class Kernel(CLI):
         self.data = profiles(self.env["KILNCODE_BASE_URL"])
         self.config(self.data)
 
+    def test_collaboration_commands_preserve_multiline_paste(self):
+        self.cli("--name", "peer", "initial")
+        win = self.window("author")
+        space = next((self.home / "workspaces").iterdir())
+        for command in ("/msg peer", "/urgent peer", "@peer", "/post"):
+            with self.subTest(command=command):
+                body = command + " 标题\n\n第二行 完整约束"
+                win.send("\033[200~" + command + " " + body + "\033[201~")
+                win.expect("已排队" if command != "/post" else "已发送到战情板")
+                path = ("blackboard.jsonl" if command == "/post" else "run/peer.inbox.jsonl")
+                self.assertEqual(json.loads((space / path).read_text().splitlines()[-1])["content"],
+                                 body)
+
     def test_role_pools_layering_and_invalid_defaults(self):
         self.assertIn("kilncode 1.", self.cli("--version").stdout)
         self.assertIn("unknown option", self.cli("--nonsense", code=1).stderr)

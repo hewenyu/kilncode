@@ -59,15 +59,37 @@ async function streamOrdering(browser) {
     const cleared = !document.querySelector(".stream");
     stream({type:"text_delta",attempt:2,text:"valid"});
     const delta = document.querySelector(".stream p").textContent;
+    const task = document.querySelector("#task");
+    task.value = "do not carry this draft";
+    document.querySelector("#urgent").checked = true;
+    task.dispatchEvent(new Event("input", {bubbles:true}));
+    let posted, finish;
+    const captured = window.fetch;
+    window.fetch = (url, init) => {
+      if (init?.body && JSON.parse(init.body).op === "send_msg") {
+        posted = JSON.parse(init.body);
+        return new Promise(resolve => {finish = () => resolve(new Response("{}"));});
+      }
+      return captured(url, init);
+    };
+    document.querySelector("#composer").requestSubmit();
     const later = refresh();
     release({...first,session_id:"replacement",revision:1});
     await later;
     push(thinking);
-    return {afterList,afterEvent,cleared,delta,replacement:current().session_id};
+    const fresh = document.querySelector("#task");
+    const clean = !fresh.value && !fresh.readOnly && !document.querySelector("#urgent").checked;
+    fresh.value = "new session";
+    fresh.dispatchEvent(new Event("input", {bubbles:true}));
+    finish();
+    await new Promise(r => setTimeout(r,0));
+    return {afterList,afterEvent,cleared,delta,replacement:current().session_id,clean,
+            addressed:posted?.target_session_id === first.session_id,kept:fresh.value};
   });
   await page.close();
   assert.deepEqual(observed, {afterList:["已暂停","已暂停"],afterEvent:"thinking",
-                              cleared:true,delta:"valid",replacement:"replacement"});
+                              cleared:true,delta:"valid",replacement:"replacement",clean:true,
+                              addressed:true,kept:"new session"});
 }
 
 async function authChannelAndStateHygiene(browser) {

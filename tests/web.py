@@ -50,6 +50,16 @@ class Console(CLI):
         self.assertNotIn(self.token, body)
         return json.loads(body) if path.startswith("/api") else body
 
+    def test_send_is_bound_to_the_displayed_session(self):
+        self.window("same")
+        api = "/api/corps/same"
+        row = self.rows("same")[0]
+        msg = {"op": "send_msg", "content": "draft"}
+        self.fetch(api, {**msg, "target_session_id": "older-session"}, 409)
+        self.assertEqual(len(self.api.requests), 0)
+        self.fetch(api, {**msg, "target_session_id": row["session_id"]})
+        self.wait(lambda: len(self.api.requests) == 1)
+
     def test_embed_and_authenticate_every_control_request(self):
         self.assertIn("kilncode", self.fetch("/"))
         self.assertIn("resolve_approval", self.fetch("/app.js"))
