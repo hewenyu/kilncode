@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,7 +47,7 @@ try {
   const manifest = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
   assert.equal(manifest.name, "@yuebanlaosiji/kilncode");
   assert.equal(manifest.version, "1.2.3-rc.1");
-  assert.equal(manifest.bin.kilncode, "bin/kilncode.js");
+  assert.match(manifest.bin.kilncode, /^bin\/kilncode(?:\.js)?$/);
   assert.equal(manifest.optionalDependencies[`@yuebanlaosiji/${hostPkg}`], "1.2.3-rc.1");
 
   // Strict SemVer validation must reject malformed v* tags and bad scopes instead of falling back.
@@ -78,9 +78,11 @@ try {
   });
   assert.equal(JSON.parse(readFileSync(join(dryDir, "package.json"), "utf8")).version, "1.0.0");
 
-  const launcher = join(pkgRoot, "bin", "kilncode.js");
+  // Run the public bin through a symlink, as installed by npm.
+  const launcher = join(work, "my kilncode");
+  symlinkSync(join(pkgRoot, manifest.bin.kilncode), launcher);
   // Missing platform package must fail cleanly with actionable message.
-  const missing = spawnSync(process.execPath, [launcher, "--version"], { encoding: "utf8" });
+  const missing = spawnSync(launcher, ["--version"], { encoding: "utf8" });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /is not installed/);
 
@@ -122,16 +124,16 @@ printf 'args:%s\\n' "$*"
   );
   chmodSync(mockBin, 0o755);
 
-  const echoRes = spawnSync(process.execPath, [launcher, "hello", "world"], { encoding: "utf8" });
+  const echoRes = spawnSync(launcher, ["hello", "world"], { encoding: "utf8" });
   assert.equal(echoRes.status, 0, echoRes.stderr);
   assert.equal(echoRes.stdout.trim(), "args:hello world");
 
-  const exitRes = spawnSync(process.execPath, [launcher, "--exit", "42"], { encoding: "utf8" });
+  const exitRes = spawnSync(launcher, ["--exit", "42"], { encoding: "utf8" });
   assert.equal(exitRes.status, 42);
 
   // Verify non-TTY direct SIGINT to the launcher PID is forwarded to the child.
   await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, [launcher, "--trap-int"], {
+    const child = spawn(launcher, ["--trap-int"], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -165,7 +167,7 @@ printf 'args:%s\\n' "$*"
 
   // Verify repeated SIGTERM signals keep forwarding while child is still alive (not blocked by child.killed).
   await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, [launcher, "--twice-term"], {
+    const child = spawn(launcher, ["--twice-term"], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -202,20 +204,35 @@ printf 'args:%s\\n' "$*"
   });
 
   // Verify normal signal re-raise propagates SIGTERM to the launcher exit signal.
-  const sigTerm = spawnSync(process.execPath, [launcher, "--die-term"], { encoding: "utf8" });
+  const sigTerm = spawnSync(launcher, ["--die-term"], { encoding: "utf8" });
   assert.equal(sigTerm.signal, "SIGTERM", `expected SIGTERM, got status=${sigTerm.status} signal=${sigTerm.signal}`);
 
   // Verify signal re-raise fallback exits 128+SIGPIPE when the launcher ignores SIGPIPE (Node default).
-  const sigFallback = spawnSync(process.execPath, [launcher, "--die-pipe"], { encoding: "utf8" });
+  const sigFallback = spawnSync(launcher, ["--die-pipe"], { encoding: "utf8" });
   assert.equal(sigFallback.signal, null);
   assert.equal(sigFallback.status, 141, `expected 128+13=141, got status=${sigFallback.status} err=${sigFallback.stderr}`);
 
   if (realBinary) {
     copyFileSync(realBinary, mockBin);
     chmodSync(mockBin, 0o755);
-    const verRes = spawnSync(process.execPath, [launcher, "--version"], { encoding: "utf8" });
+    const verRes = spawnSync(launcher, ["--version"], { encoding: "utf8" });
     assert.equal(verRes.status, 0, verRes.stderr);
     assert.match(verRes.stdout, /^kilncode \S+/);
+
+    // The release-only staging job receives npm/ without the native test tree.
+    if (existsSync(join(repoRoot, "tests", "terminal.py"))) {
+      for (const [file, ...cases] of [
+        ["terminal.py", "Terminal.test_colored_resize_erases_reflowed_draft_without_padding_spaces",
+          "Terminal.test_multiline_cursor_moves_by_display_column_and_survives_resize",
+          "Terminal.test_narrow_placeholder_still_explains_slash_commands"],
+        ["tui_session.py", "TuiSession.test_interrupt_returns_to_editor_and_next_turn_works"],
+        ["terminal_exit.py", "TerminalExit.test_sigint_aborts_unfinished_paste_without_losing_the_prior_draft",
+          "TerminalExit.test_foreground_ctrl_c_interrupts_turn_then_exits_and_restores_tty"],
+      ]) {
+        execFileSync("python3", [join(repoRoot, "tests", file), launcher, ...cases],
+          { stdio: "inherit", timeout: 90000 });
+      }
+    }
   }
   console.log("npm launcher tests passed");
 } finally {
