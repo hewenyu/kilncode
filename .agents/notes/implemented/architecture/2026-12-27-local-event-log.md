@@ -15,7 +15,7 @@ Touches: src/core/**, src/corps/**, src/event/**, src/harness/**, src/protocol/*
 
 工作区的受管写入由账本锁串行提交。替换文件前先归档可恢复内容，按真实 `umask` 或回滚目标权限持久化一份含追加偏移的待确认记录；临时文件在发布前完成 `fchmod` 与 `fsync`，发布后同步父目录。中断后只核对磁盘和账本，不重做文件写入。共享 JSONL 与会话日志复用末行隔离逻辑，读取侧持有 `LOCK_SH` 并通过 `O_NOFOLLOW | O_CLOEXEC` 防止并发残行与 FD 泄漏。关键会话事件（`user_input`、`assistant_output`、`tool_call`、`tool_result`、`compaction`、`corps_halted`、`turn_error`、`session_meta`）落盘时同步 `fsync`。
 
-续接时从快照的 `seq` 之后核对日志。`user_input` 提交任务，`assistant_output.final` 标记没有后续工具调用的回答，已记录的最终回答无需再次请求模型。压缩按 Unicode 字符数扣减预算并始终计入 `setup_tokens_`，保留最近一次完整模型响应之后尚未送达的补充消息，即使中间有新任务或手动压缩；已完成的目标记录 `goal_completed: true`，回放时保留在摘要原时序位置。输入超出窗口时在发出请求前报错。
+续接时从快照的 `seq` 之后核对日志。`user_input` 提交任务，`assistant_output.final` 标记没有后续工具调用的回答，已记录的最终回答无需再次请求模型。压缩按本地 `estimate()` 估算 Token 数扣减预算并始终计入 `setup_tokens_`，保留最近一次完整模型响应之后尚未送达的补充消息，即使中间有新任务或手动压缩；已完成的目标记录 `goal_completed: true`，回放时保留在摘要原时序位置。输入超出窗口时在发出请求前报错。
 
 收件钩子按独立的 `operation_id` 记账。若指令启动新任务，`corps_msg_in` 同时记录目标轮次及收件箱偏移，只有配对的 `user_input` 已写入才能恢复该偏移。协作回执按原消息 ID 写入对方收件箱。取消任务不会取消回执，投递失败时保留内容，续接时检查已送达的记录。
 
