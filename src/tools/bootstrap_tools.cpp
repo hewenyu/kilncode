@@ -227,7 +227,9 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
     for (auto& name : corps_.plugins_.hooks(point)) {
         const auto& m = *corps_.plugins_.find(name, "hook");
         auto h = m.value("harness", Json::object());
-        if (corps_.unit_.active() && corps_.unit_.restricted && h.value("mutates_files", false))
+        const bool default_mutates = !corps_.plugins_.global(name);
+        const bool mutates = h.value("mutates_files", default_mutates);
+        if (corps_.unit_.active() && corps_.unit_.restricted && mutates)
             continue;
         if (corps_.cfg_.permission == PermissionMode::Auto && !corps_.plugins_.global(name)) {
             auto gate = corps_.authorize(name, {{"hook_point", point}});
@@ -237,8 +239,9 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
         }
         auto run = [&] { return corps_.plugins_.invoke(name, data, [this] { corps_.check(); }); };
         auto lease = acquire_lease(corps_.cfg_.paths, h.value("lease", ""), [this] { corps_.check(); });
-        auto result = h.value("mutates_files", false) ? corps_.files_.track(name, run) : run();
-        if (result.status != "ok") throw Error("hook failed: " + clip(result.content, 500));
+        auto result = mutates ? corps_.files_.track(name, run) : run();
+        if (result.status != "ok")
+            throw Error("hook failed: " + clip(corps_.cfg_.clean(result.content), 500));
         auto response = Json::parse(result.content);
         auto action = response.at("action").get<std::string>();
         auto message = corps_.cfg_.clean(response.value("message", ""));
@@ -272,7 +275,9 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std:
         auto lease = acquire_lease(cfg.paths, a.value("lease", lease_for(a.at("command"))),
                                    [this] { corps_.check(); });
         return files.track(name, [&] {
-            return execute_shell(a, [this] { corps_.check(); }, unit.channel);
+            return execute_shell(
+                a, [this] { corps_.check(); }, unit.channel,
+                [this](std::string s) { return corps_.cfg_.clean(std::move(s)); });
         });
     }
     if (name == "unit_send") {

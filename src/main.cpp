@@ -138,6 +138,9 @@ int cli(int argc, char** argv) {
     auto& a = opt.args;
     auto cmd = opt.command;
     if (opt.step && cmd != "context") throw Error("--step requires context");
+    if (all && cmd != "status" && cmd != "ls") throw Error("--all requires status or ls");
+    if (urgent && cmd != "send") throw Error("--urgent requires send");
+    if (opt.port && cmd != "ui") throw Error("--port requires ui");
     if (cmd == "status" || cmd == "ls") {
         if (a.size() > 1) throw Error("expected at most one corps ID");
         auto rows = a.empty() ? discover(paths, all) : Json::array({find_corps(paths, a.front())});
@@ -176,7 +179,11 @@ int cli(int argc, char** argv) {
         opt.session_id = saved.value("session_id", "");
         opt.resume = true;
     }
-    Settings cfg(paths);
+    const std::string effective_cli_mode =
+        !opt.permission.empty() ? opt.permission
+                                : (opt.resume ? saved.value("permission_mode", std::string{})
+                                              : std::string{});
+    Settings cfg(paths, effective_cli_mode);
     fs::current_path(paths.root);
     if (cmd == "ui") return web(std::move(cfg), opt, program_path());
     for (const auto& [var, key] : cfg.secrets)
@@ -223,9 +230,15 @@ int cli(int argc, char** argv) {
     if (opt.json) throw Error("--json is for offline queries, not model turns");
     opt.prompt = join(a);
     if (a.empty() && !isatty(STDIN_FILENO) && !opt.headless && !opt.resume) {
-        std::ostringstream content;
-        content << std::cin.rdbuf();
-        opt.prompt = trim(content.str());
+        constexpr size_t kMaxPrompt = 128 * 1024;
+        std::string raw;
+        char buf[8192];
+        while (std::cin.read(buf, sizeof(buf)) || std::cin.gcount() > 0) {
+            auto n = static_cast<size_t>(std::cin.gcount());
+            if (raw.size() + n > kMaxPrompt) throw Error("task exceeds 128 KiB");
+            raw.append(buf, n);
+        }
+        opt.prompt = trim(raw);
         if (opt.prompt.empty()) throw Error("empty task; see --help");
     }
     opt.swarm = cmd == "swarm";

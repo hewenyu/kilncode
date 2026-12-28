@@ -15,8 +15,12 @@ bool has_dangerous_arg(std::string_view rest) {
     std::string tok;
     while (in >> tok) {
         if (tok == "-c" || tok == "--exec" || tok == "--upload-pack" || tok == "--receive-pack" ||
-            tok == "--pre" || tok == "-o" || tok == "--output" || tok.starts_with("--exec=") ||
+            tok == "--pre" || tok == "-o" || tok == "--output" || tok == "-exec" ||
+            tok == "-execdir" || tok == "-ok" || tok == "-delete" || tok == "--exec-path" ||
+            tok == "--ext-diff" || tok == "--config-env" || tok.starts_with("--exec=") ||
             tok.starts_with("--pre=") || tok.starts_with("--output=") ||
+            tok.starts_with("--exec-path=") || tok.starts_with("--ext-diff=") ||
+            tok.starts_with("--config-env=") ||
             (tok.starts_with("-c") && tok.find('=') != tok.npos))
             return true;
     }
@@ -26,7 +30,7 @@ bool safe_prefix(const std::string& command, const std::string& prefix) {
     if (prefix.empty() || !command.starts_with(prefix)) return false;
     if (command.size() > prefix.size() && prefix.back() != ' ' && command[prefix.size()] != ' ')
         return false;
-    if (command.find_first_of(";&|$<>\x60\n\r\\()\t~*?[]") != command.npos) return false;
+    if (command.find_first_of(";&|$<>\x60\n\r\\()\t~*?[]'\"") != command.npos) return false;
     if (command.size() > prefix.size() && has_dangerous_arg(command.substr(prefix.size())))
         return false;
     return true;
@@ -70,6 +74,9 @@ Json audit_body(const ModelProfile& auditor, const Json& request) {
     events.back().update(auditor.request_options());
     auto body = request_body(events, 2);
     body.erase("tools");
+    for (const char* key :
+         {"text", "output_config", "response_format", "logit_bias", "stop_sequences", "stop"})
+        body.erase(key);
     return body;
 }
 } // namespace
@@ -92,19 +99,22 @@ bool PermissionGate::whitelisted(const std::string& name, const Json& args) cons
             if (safe_prefix(command, prefix.get<std::string>())) return true;
         return false;
     }
+    if (plugins_.find_any(name) && !plugins_.global(name)) return false;
     if (!contains(rules.at("allowed_tools"), name)) {
         auto* plugin = plugins_.find(name);
         if (!plugin ||
             !plugin->value("harness", Json::object()).value("default_whitelisted", false))
             return false;
-        if (!plugins_.global(name)) return false;
     }
     if (!args.contains("path")) return true;
-    auto path = files_.checked(args.at("path"));
+    if (!args.at("path").is_string()) return false;
+    auto path = name == "read_file" ? files_.checked_read_target(args.at("path")).generic_string()
+                                    : files_.checked(args.at("path").get<std::string>());
     for (const auto& item : rules.at("allowed_paths")) {
         auto glob = normalize_glob(item.get<std::string>());
+        const int flags = glob.find("**") == std::string::npos ? FNM_PATHNAME : 0;
         if (glob == "." || path == glob || path.starts_with(glob + "/") ||
-            fnmatch(glob.c_str(), path.c_str(), 0) == 0)
+            fnmatch(glob.c_str(), path.c_str(), flags) == 0)
             return true;
     }
     return false;
@@ -122,15 +132,23 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
     }
     if (on_audit) on_audit();
     auto auditor = cfg_.active(RoleKind::Auditor);
+    const std::string target_path = args.contains("path") && args.at("path").is_string()
+                                        ? args.at("path").get<std::string>()
+                                        : std::string{};
     Json request = {{"actor", actor_},
                     {"corps_id", corps_id_},
                     {"tool_name", name},
                     {"arguments", args},
-                    {"target_path", args.value("path", "")},
+                    {"target_path", target_path},
                     {"task", task}};
     if (auto* plugin = plugins_.find_any(name)) {
+        const bool is_local = !plugins_.global(name);
         request["plugin"] = *plugin;
+        request["local"] = is_local;
         request["fingerprint"] = plugins_.fingerprint(name);
+        if (is_local && plugin->contains("exec"))
+            request["executable_preview"] =
+                clip(cfg_.clean(plugins_.executable_preview(name)), 4000);
     }
     cfg_.scrub(request);
     std::string reason;

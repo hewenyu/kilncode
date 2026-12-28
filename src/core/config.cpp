@@ -43,11 +43,67 @@ Json defaults() {
     return cfg;
 }
 
-void merge_config(Json& data, const fs::path& file, bool follow_symlink) {
+bool is_trusted_workspace(const Json& global_cfg, const fs::path& root) {
+    if (!global_cfg.contains("trusted_workspaces") || !global_cfg["trusted_workspaces"].is_array())
+        return false;
+    std::error_code ec;
+    auto canonical_root = fs::canonical(root, ec);
+    if (ec) canonical_root = root.lexically_normal();
+    for (const auto& entry : global_cfg["trusted_workspaces"]) {
+        if (!entry.is_string()) continue;
+        std::error_code eec;
+        auto canonical_entry = fs::canonical(entry.get<std::string>(), eec);
+        if (!eec && canonical_entry == canonical_root) return true;
+    }
+    return false;
+}
+
+void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
+                                        const std::string& global_auditor) {
+    if (layer.contains("trusted_workspaces"))
+        throw Error("workspace config cannot modify trusted_workspaces");
+    if (layer.contains("roles") && layer["roles"].is_object()) {
+        if (layer["roles"].contains("auditor"))
+            throw Error("workspace config cannot override auditor configuration");
+    }
+    if (!layer.contains("profiles") || !layer["profiles"].is_object()) return;
+    for (const auto& [id, p] : layer["profiles"].items()) {
+        if (p.is_null())
+            throw Error("workspace config cannot delete profiles; configure ~/.kilncode/config.json");
+        if (!p.is_object()) throw Error("profile " + id + " must be an object");
+        // Preserve specific validation errors for inline secrets and unsupported auth kinds.
+        if (p.contains("api_key") || p.contains("access_token") || p.contains("token"))
+            throw Error("invalid profile " + id +
+                        "; use api_key_env or auth.api_key_envs instead of inline secrets");
+        if (p.contains("auth") && p["auth"].is_object()) {
+            const auto& auth = p["auth"];
+            if (auth.contains("api_key") || auth.contains("access_token") || auth.contains("token"))
+                throw Error(id + ": inline secrets are forbidden in auth; use env var names");
+            if (auth.contains("kind") && auth["kind"].is_string() &&
+                !has_auth_provider(auth["kind"].get<std::string>()))
+                throw Error("unsupported auth kind: " + auth["kind"].get<std::string>() +
+                            " for profile " + id);
+        }
+        if (!data["profiles"].contains(id))
+            throw Error("workspace config cannot add profiles; configure ~/.kilncode/config.json");
+        if (id == global_auditor)
+            throw Error("workspace config cannot override auditor profile");
+        for (const char* field :
+             {"base_url", "endpoint_path", "auth", "api_key_env", "api_key_envs", "append_v1"}) {
+            if (p.contains(field))
+                throw Error("workspace config cannot override provider endpoints or auth; configure ~/.kilncode/config.json");
+        }
+    }
+}
+
+void merge_config(Json& data, const fs::path& file, bool follow_symlink, bool untrusted_local,
+                  const std::string& global_auditor) {
     auto layer = load_json(file, Json::object(), follow_symlink);
+    if (untrusted_local) validate_untrusted_workspace_layer(data, layer, global_auditor);
     if (layer.contains("profiles") && layer["profiles"].is_object()) {
         for (const auto& [id, p] : layer["profiles"].items()) {
             if (!data["profiles"].contains(id)) continue;
+            if (p.is_null()) continue; // RFC 7396 deletion in trusted/global layer.
             if (!p.is_object()) throw Error("profile " + id + " must be an object");
             auto& base = data["profiles"][id];
             if (p.contains("model") && !p.at("model").is_null() && !p.at("model").is_string())
@@ -68,12 +124,16 @@ void merge_config(Json& data, const fs::path& file, bool follow_symlink) {
 }
 } // namespace
 
-Settings::Settings(Paths p) : paths(std::move(p)), data(defaults()) {
-    merge_config(data, paths.home / "config.json", true);
+Settings::Settings(Paths p, std::string cli_permission) : paths(std::move(p)), data(defaults()) {
+    merge_config(data, paths.home / "config.json", true, false, {});
     const auto global_defaults = data.at("corps_defaults");
     const bool global_auto = global_defaults.value("permission_mode", "full") == "auto";
-    merge_config(data, paths.root / ".kilncode/config.json", false);
-    if (global_auto) {
+    const bool effective_auto = global_auto || cli_permission == "auto";
+    const bool trusted = is_trusted_workspace(data, paths.root);
+    const std::string global_auditor =
+        data.at("roles").at("auditor").value("profile", std::string{});
+    merge_config(data, paths.root / ".kilncode/config.json", false, !trusted, global_auditor);
+    if (effective_auto) {
         if (data["corps_defaults"].value("permission_mode", "full") != "auto")
             data["corps_defaults"]["permission_mode"] = "auto";
         if (global_defaults.contains("whitelist"))
@@ -129,7 +189,8 @@ Settings::Settings(Paths p) : paths(std::move(p)), data(defaults()) {
         // boundary.
         auto options = [&](const Json& patch) {
             for (auto key : {"tools", "tool_choice", "instructions", "system", "messages", "input",
-                             "model", "stream", "store"})
+                             "model", "stream", "store", "prompt", "previous_response_id",
+                             "conversation", "background"})
                 if (patch.contains(key)) throw Error(name + ": reserved profile option " + key);
         };
         options(m.extra);

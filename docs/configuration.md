@@ -12,7 +12,7 @@
 
 三者默认指向 `https://2api.i6dc.com` 的 `deepseek-v4.1-flash`。审核配置独立，默认使用同一个上游模型。需要不同的审核模型时，增加一个 Profile 并修改 `roles.auditor.profile`。
 
-配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
+配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并。对象按字段覆盖，数组整体替换，`null` 删除继承的字段（项目配置仅可在全局 `trusted_workspaces` 白名单目录中增删 Profile、覆盖 `base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs` 或修改 `roles.auditor`）。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
 
 可以用 `KILNCODE_HOME` 指定独立的状态目录。`KILNCODE_BASE_URL`（或别名 `KILN_BASE_URL`）、`KILNCODE_MODEL`（或 `KILN_MODEL`）和 `KILNCODE_PROTOCOL`（或 `KILN_PROTOCOL`）调整内置默认值。当 `KILNCODE_PROTOCOL=anthropic_messages` 时，`audit` Profile 会同步切为 `anthropic_messages`。自定义模型建议用独立 Profile，避免同时改动审核模型。支持 HTTPS，上游根地址可带 `/v1`，也可用 `endpoint_path` 覆盖请求路径或用 `append_v1: false` 关闭自动补 `/v1`。仅本机服务（或 `sprite_connector` 的 `*.internal` 内网网关）可以使用 HTTP。无鉴权的本机模型可省略 `api_key_env`。
 

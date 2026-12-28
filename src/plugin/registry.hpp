@@ -24,6 +24,7 @@ class Registry {
     Json list() const;
     bool global(const std::string& name) const;
     std::string fingerprint(const std::string& name) const;
+    std::string executable_preview(const std::string& name) const;
     Json schemas() const;
     const Json* find(const std::string& name, const std::string& kind = "tool") const;
     const Json* find_any(const std::string& name) const;

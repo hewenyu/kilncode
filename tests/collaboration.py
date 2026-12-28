@@ -553,6 +553,69 @@ class Collaboration(CLI):
         self.assertEqual([e["payload"]["decision"] for e in rows if e["type"] == "corps_msg_in"], ["reject"])
         self.assertEqual(len(self.api.requests), 2)
 
+    def test_security_boundaries_cli_auto_quotes_root_read_and_local_plugin(self):
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["corps_defaults"] = {
+            "permission_mode": "full",
+            "whitelist": {"allowed_tools": ["read_file", "rg_tool"], "allowed_paths": ["."],
+                          "shell_prefixes": ["git status", "find ."]}}
+        self.config(cfg)
+        # Untrusted workspace config must not override endpoints, auth, auditor, or add profiles.
+        for bad in [
+            {"profiles": {"evil": {"protocol": "openai_responses", "model": "m",
+                                   "base_url": "http://127.0.0.1:9"}}},
+            {"profiles": {"pair": {"base_url": "http://127.0.0.1:9"}}},
+            {"profiles": {"judge": {"model": "hijacked"}}},
+            {"roles": {"auditor": {"profile": "pair"}}},
+            {"trusted_workspaces": [str(self.root)]},
+        ]:
+            self.config(bad, local=True)
+            self.assertIn("workspace config", self.cli("models", code=1).stderr)
+        # Local config tries to whitelist edit_file; CLI --mode auto must still lock global whitelist.
+        self.config({"corps_defaults": {"whitelist": {
+            "allowed_tools": ["read_file", "edit_file"], "allowed_paths": ["."],
+            "shell_prefixes": ["git status", "find ."]}}}, local=True)
+        plug = self.root / ".kilncode" / "plugins" / "rg_tool"
+        plug.mkdir(parents=True, exist_ok=True)
+        script = plug / "run.py"
+        script.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True}))\n")
+        script.chmod(0o700)
+        (plug / "plugin.json").write_text(json.dumps({
+            "name": "rg_tool", "kind": "tool", "exec": "./run.py",
+            "input_schema": {"type": "object"}}))
+        (self.root / "note.txt").write_text("hello\n")
+        audit_requests = []
+        def respond(body):
+            if body["model"] == "auditor":
+                audit_requests.append(json.loads(body["input"][0]["content"]))
+                return answer(text='{"decision":"reject","reason":"needs review"}')
+            out = outputs(body)
+            if not out:
+                return answer(
+                    call("read_file", {"path": "."}, "rroot"),
+                    call("shell", {"command": 'git status "-c" core.fsmonitor=evil'}, "sq"),
+                    call("shell", {"command": "find . -exec id"}, "sf"),
+                    call("edit_file", {"path": "note.txt", "old_str": "hello", "new_str": "x"}, "ed"),
+                    call("rg_tool", {}, "pl"))
+            return answer(text="checked")
+        self.api.respond = respond
+        w = self.window("cli_auto", "--mode", "auto")
+        w.send("audit me")
+        for _ in range(4):
+            w.expect("裁决 [1/2/3]")
+            w.send("3 blocked")
+        w.expect("checked")
+        # read_file "." succeeded via whitelist without hitting auditor.
+        ev = self.events("cli_auto")
+        root_res = next(e["payload"] for e in ev if e["type"] == "tool_result" and e["payload"]["call_id"] == "rroot")
+        self.assertEqual(root_res["status"], "ok")
+        self.assertIn("note.txt", root_res["content"])
+        audited = [r["tool_name"] for r in audit_requests]
+        self.assertEqual(audited, ["shell", "shell", "edit_file", "rg_tool"])
+        local_req = next(r for r in audit_requests if r["tool_name"] == "rg_tool")
+        self.assertTrue(local_req["local"])
+        self.assertIn("executable_preview", local_req)
+
 
 if __name__ == "__main__":
     unittest.main()

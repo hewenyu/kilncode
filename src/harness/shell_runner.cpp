@@ -126,12 +126,24 @@ Child::~Child() {
     stop();
 }
 
-Result Child::communicate(const std::string& input, bool daemon, int timeout, const Pump& pump) {
+Result Child::communicate(const std::string& input, bool daemon, int timeout, const Pump& pump,
+                           const std::function<std::string(std::string)>& clean) {
     if (timeout < 1 || timeout > 86400) throw Error("timeout must be 1..86400 seconds");
     const auto deadline = Clock::now() + std::chrono::seconds(timeout);
+    constexpr size_t kOutCap = 1024 * 1024;
+    constexpr size_t kErrCap = 16384;
+    const size_t margin = clean ? 256 : 0;
     std::string err;
     size_t sent = 0;
     bool stdout_clipped = false, stderr_clipped = false;
+    auto sanitize = [&](std::string text, size_t limit, bool& clipped) {
+        if (clean) text = clean(std::move(text));
+        if (text.size() > limit) {
+            clipped = true;
+            text = clip(text, limit);
+        }
+        return text;
+    };
     auto complete = [&](std::string text, std::string status = "ok") {
         Result result{std::move(text), std::move(status)};
         if (stderr_clipped) result.details["stderr_truncated"] = true;
@@ -167,8 +179,9 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
         if (interrupted) throw Cancelled("interrupted");
         if (Clock::now() >= deadline) {
             stop();
+            std::string tail = clean ? clean(pending_) : pending_;
             return {"process timed out after " + std::to_string(timeout) + " seconds\n" +
-                        clip(pending_, 1000),
+                        clip(tail, 1000),
                     "error"};
         }
         if (writer_ && sent < input.size()) {
@@ -179,23 +192,32 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
                 writer_ = Fd();
         }
         if (sent == input.size() && !daemon) writer_ = Fd();
-        drain(reader_, pending_, 1024 * 1024, stdout_clipped);
-        drain(errors_, err, 16384, stderr_clipped);
+        drain(reader_, pending_, kOutCap + margin, stdout_clipped);
+        drain(errors_, err, kErrCap + margin, stderr_clipped);
         if (daemon) {
             auto end = pending_.find('\n');
-            if (stdout_clipped) throw Error("daemon response too large");
+            if (stdout_clipped || pending_.size() > kOutCap) throw Error("daemon response too large");
             if (end != pending_.npos) {
                 auto response = pending_.substr(0, end);
                 pending_.erase(0, end + 1);
-                return complete(std::move(response));
+                return complete(clean ? clean(std::move(response)) : std::move(response));
             }
         }
         if (reap()) {
-            drain(reader_, pending_, 1024 * 1024, stdout_clipped, true);
-            drain(errors_, err, 16384, stderr_clipped, true);
+            drain(reader_, pending_, kOutCap + margin, stdout_clipped, true);
+            drain(errors_, err, kErrCap + margin, stderr_clipped, true);
             stop();
-            if (daemon) return complete("daemon exited before replying: " + clip(err, 600), "error");
-            if (stdout_clipped) pending_ += "\n[truncated]";
+            if (daemon) {
+                std::string cleaned_err = clean ? clean(std::move(err)) : std::move(err);
+                return complete("daemon exited before replying: " + clip(cleaned_err, 600),
+                                "error");
+            }
+            if (clean && !daemon) {
+                pending_ = sanitize(std::move(pending_), kOutCap, stdout_clipped);
+                err = sanitize(std::move(err), kErrCap, stderr_clipped);
+            }
+            if (stdout_clipped && pending_.find("[truncated]") == std::string::npos)
+                pending_ += "\n[truncated]";
             if (WIFEXITED(status_) && WEXITSTATUS(status_) == 0) return complete(std::move(pending_));
             auto exit = WIFEXITED(status_) ? "exit " + std::to_string(WEXITSTATUS(status_))
                                            : "signal " + std::to_string(WTERMSIG(status_));
@@ -208,11 +230,12 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
     }
 }
 
-Result execute_shell(const Json& args, const Pump& pump, int unit_channel) {
+Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
+                     const std::function<std::string(std::string)>& clean) {
     auto command = args.at("command").get<std::string>();
     if (trim(command).empty()) throw Error("empty shell command");
     Child proc({"/bin/sh", "-c", command}, true, unit_channel);
-    auto result = proc.communicate("", false, args.value("timeout_sec", 90), pump);
+    auto result = proc.communicate("", false, args.value("timeout_sec", 90), pump, clean);
     if (result.status == "ok") result.content = "exit 0\n" + result.content;
     return result;
 }

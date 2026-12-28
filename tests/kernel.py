@@ -573,6 +573,40 @@ class Kernel(CLI):
                           if e["type"] == "user_input"], ["first\nsecond"])
         self.assertEqual(len(self.api.requests), 1)
 
+    def test_stdin_cap_flags_null_profile_redact_and_last_actor(self):
+        # Misplaced flags fail fast.
+        self.assertIn("--all", self.cli("models", "--all", code=1).stderr)
+        self.assertIn("--urgent", self.cli("models", "--urgent", code=1).stderr)
+        self.assertIn("--port", self.cli("models", "--port", "8080", code=1).stderr)
+        # Bounded stdin rejects >128 KiB before launching model calls.
+        self.assertIn("128 KiB", self.cli(input="a" * (128 * 1024 + 10), code=1).stderr)
+        self.assertEqual(self.api.requests, [])
+        # RFC 7396 null deletion removes a profile in global config.
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["profiles"]["unused"] = {"protocol": "openai_responses", "model": "m",
+                                     "base_url": self.env["KILNCODE_BASE_URL"],
+                                     "api_key_env": "KILNCODE_API_KEY"}
+        self.config(cfg)
+        cfg["profiles"]["unused"] = None
+        self.config(cfg)
+        self.cli("models")
+        # Redact secret spanning the 1000-byte timeout tail boundary.
+        secret = "tok-boundary-secret-123456"
+        env = {**self.env, "KILNCODE_API_KEY": secret}
+        pad = 1000 - 10
+        self.sequence(answer(call("shell", {"command": f"python3 -c 'import sys,time; sys.stdout.write(\"x\"*{pad}+\"{secret}\"); sys.stdout.flush(); time.sleep(5)'",
+                                            "timeout_sec": 1})),
+                      answer(text="ok"))
+        self.cli("--name", "clipsec", "check timeout", env=env, code=1)
+        self.assertNotIn(secret, self.cli("show", "clipsec", "--json", env=env).stdout)
+        self.assertNotIn(secret[:12], self.cli("show", "clipsec", "--json", env=env).stdout)
+        # Literal corps named "last" resolves to itself instead of a newer corps.
+        self.sequence(answer(text="from last"), answer(text="from newer"))
+        self.cli("--name", "last", "first")
+        self.cli("--name", "newer", "second")
+        last_ev = json.loads("[" + ",".join(self.cli("show", "last", "--json").stdout.splitlines()) + "]")
+        self.assertEqual(last_ev[0]["corps_id"], "last")
+
 
 if __name__ == "__main__":
     unittest.main()
