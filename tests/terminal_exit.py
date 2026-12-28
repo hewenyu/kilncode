@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 
-from support import BIN, CLI, Handler, answer, stream
+from support import BIN, CLI, Handler, answer, call, stream
 
 
 class TerminalExit(CLI):
@@ -26,9 +26,32 @@ class TerminalExit(CLI):
         for name, key in (("interrupt", b"\003"), ("eof", b"\004")):
             with self.subTest(name=name):
                 w = self.window(name)
+                if key == b"\003":
+                    os.write(w.master, key)
+                    w.expect("再按 Ctrl+C 退出", timeout=2)
+                    self.assertIsNone(w.p.poll())
                 os.write(w.master, key)
                 self.assertEqual(w.p.wait(timeout=2), 0)
         self.assertEqual(self.api.requests, [])
+
+    def test_exit_hint_expires_and_editing_disarms_it(self):
+        w = self.window("arming")
+        os.write(w.master, b"\003")
+        w.expect("再按 Ctrl+C 退出", timeout=2)
+        w.expect("Ctrl+C ×2 退出", timeout=3)
+        os.write(w.master, b"\003")
+        w.expect("再按 Ctrl+C 退出")
+        os.write(w.master, b"x\177\003")
+        w.expect("再按 Ctrl+C 退出")
+        os.write(w.master, b"\003")
+        self.assertEqual(w.p.wait(timeout=2), 0)
+        self.assertFalse(self.api.requests)
+
+    def test_external_sigint_is_not_a_second_keyboard_press(self):
+        w = self.window("signal")
+        os.killpg(w.p.pid, signal.SIGINT)
+        self.assertEqual(w.p.wait(timeout=2), 0)
+        self.assertFalse(self.api.requests)
 
     def test_exit_commands_never_start_a_turn_or_require_a_key(self):
         self.env.pop("KILNCODE_API_KEY")
@@ -59,6 +82,7 @@ class TerminalExit(CLI):
                 os.write(w.master, keys + b"\003")
                 w.expect("^C")
                 w.expect(name + " ›")
+                w.expect("再按 Ctrl+C 退出", timeout=2)
                 os.write(w.master, b"\003")
                 self.assertEqual(w.p.wait(timeout=2), 0)
         self.assertEqual(self.api.requests, [])
@@ -74,7 +98,7 @@ class TerminalExit(CLI):
                 self.assertEqual([e["payload"]["text"] for e in self.events(name)
                                   if e["type"] == "user_input"], ["草继续稿"])
 
-    def check_detached_cancel(self, key):
+    def active_request(self):
         w = self.window("busy")
         waiting, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
@@ -87,6 +111,160 @@ class TerminalExit(CLI):
         self.api.respond = respond
         w.send("first")
         self.assertTrue(waiting.wait(5))
+        return w, release
+
+    def test_task_menu_back_preserves_request_and_escape_interrupts(self):
+        w, _ = self.active_request()
+        os.write(w.master, b"\003")
+        w.expect("任务仍在运行", timeout=2)
+        w.expect("› 1. 取消任务")
+        w.expect("2. 后台运行")
+        w.expect("3. 退出")
+        os.write(w.master, b"\033[B")
+        w.expect("› 2. 后台运行")
+        # A pasted newline cannot confirm a choice.
+        os.write(w.master, b"\033[200~\r\033[201~")
+        os.write(w.master, b"\033")
+        w.expect("Ctrl+C 任务菜单")
+        self.assertEqual(self.rpc("busy")["status"], "thinking")
+        os.write(w.master, b"\033")
+        w.expect("已中止", timeout=4)
+        w.expect("busy ›")
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_second_ctrl_c_cancels_even_when_exit_is_highlighted(self):
+        w, _ = self.active_request()
+        os.write(w.master, b"\003\033[A")
+        w.expect("› 3. 退出", timeout=2)
+        os.write(w.master, b"\003")
+        w.expect("已中止", timeout=4)
+        w.expect("busy ›")
+        self.assertIsNone(w.p.poll())
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_external_sigint_does_not_confirm_the_highlighted_action(self):
+        w, _ = self.active_request()
+        os.write(w.master, b"\003\033[B")
+        w.expect("› 2. 后台运行", timeout=2)
+        os.killpg(w.p.pid, signal.SIGINT)
+        w.expect("已中止", timeout=4)
+        w.expect("busy ›")
+        self.assertIsNone(w.p.poll())
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_sigint_precedes_commit_even_when_the_waiter_is_descheduled(self):
+        for status in (200, 503):
+            with self.subTest(status=status):
+                name = f"race{status}"
+                w = self.window(name)
+                release = threading.Event()
+                self.addCleanup(release.set)
+                self.api.respond = lambda body: (release.wait(5), (status, answer(text="late")))[1]
+                before = len(self.api.requests)
+                w.send("interrupt")
+                self.wait(lambda: len(self.api.requests) > before)
+                # Force the HTTP reply to race ahead of delivery to the worker.
+                # Target only the public PID, as an embedding terminal would.
+                os.kill(w.p.pid, signal.SIGSTOP)
+                try:
+                    os.kill(w.p.pid, signal.SIGINT)
+                    release.set()
+                    time.sleep(.2)
+                finally:
+                    os.kill(w.p.pid, signal.SIGCONT)
+                w.expect("已中止", timeout=2)
+                w.expect(name + " ›")
+                w.exit()
+                self.assertEqual(len(self.api.requests), before + 1)
+                types = {e["type"] for e in self.events(name)}
+                self.assertNotIn("upstream_retry", types)
+                self.assertNotIn("assistant_output", types)
+
+    def test_menu_cannot_detach_with_unsent_queued_messages(self):
+        w, _ = self.active_request()
+        os.write(w.master, "待确认\t".encode())
+        w.expect("已排队 1 条", timeout=3)
+        os.write(w.master, b"\003")
+        w.expect("任务仍在运行")
+        self.assertNotIn("后台运行", w.expect("2. 退出"))
+        os.write(w.master, b"\r")
+        w.expect("已中止")
+        w.expect("busy ›")
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_enter_after_the_last_response_packet_belongs_to_the_next_prompt(self):
+        w = self.window("reply")
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.api.respond = lambda body: (release.wait(5), answer(text="reply-visible\nend"))[1]
+        w.send("first")
+        self.wait(lambda: self.api.requests)
+        # Keep the final signal handshake pending while the completed HTTP
+        # packet is visible. A last busy-editor poll would swallow Enter.
+        os.kill(w.p.pid, signal.SIGSTOP)
+        try:
+            release.set()
+            w.expect("reply-visible", timeout=3)
+            w.send("exit")
+        finally:
+            os.kill(w.p.pid, signal.SIGCONT)
+        self.assertEqual(w.p.wait(timeout=3), 0)
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual([e["payload"]["text"] for e in self.events("reply")
+                          if e["type"] == "assistant_output"], ["reply-visible\nend"])
+
+    def test_task_menu_exit_cancels_before_closing(self):
+        w, _ = self.active_request()
+        os.write(w.master, b"\003\033[A")
+        w.expect("› 3. 退出", timeout=2)
+        os.write(w.master, b"\r")
+        self.assertEqual(w.p.wait(timeout=4), 0)
+        self.assertTrue(any(e["type"] == "turn_error" and e["payload"]["cancelled"]
+                            for e in self.events("busy")))
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_background_keeps_auto_approval_and_accepts_shutdown(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def respond(body):
+            if len(self.api.requests) == 1:
+                release.wait(10)
+                return answer(call("shell", {"command": "touch should-not-run"}))
+            return answer(text='{"decision":"reject","reason":"manual review"}')
+
+        self.api.respond = respond
+        w = self.window("gated", "--mode", "auto")
+        w.send("request a change")
+        self.wait(lambda: self.api.requests)
+        os.write(w.master, b"\003\033[B\r")
+        w.expect("kilncode resume gated", timeout=3)
+        self.assertEqual(w.p.wait(timeout=3), 0)
+        release.set()
+        try:
+            state = self.wait(lambda: self.rpc("gated").get("pending_approvals"))
+            self.assertEqual(state[0]["tool_name"], "shell")
+            self.assertEqual(self.rows("gated")[0]["permission_mode"], "auto")
+            self.assertFalse((self.root / "should-not-run").exists())
+        finally:
+            self.rpc("gated", "control", action="shutdown")
+            self.wait(lambda: not self.rows("gated")[0]["online"])
+        self.assertFalse((self.root / "should-not-run").exists())
+        self.assertEqual(len(self.api.requests), 2)
+
+    def test_request_can_complete_with_its_menu_open(self):
+        w, release = self.active_request()
+        os.write(w.master, b"\003")
+        w.expect("任务仍在运行", timeout=2)
+        release.set()
+        w.expect("superseded", timeout=4)
+        w.expect("busy ›")
+        w.send("exit")
+        self.assertEqual(w.p.wait(timeout=2), 0)
+        self.assertEqual(len(self.api.requests), 1)
+
+    def check_detached_cancel(self, key):
+        w, release = self.active_request()
         os.write(w.master, "下一项工作".encode())
         w.expect("下一项工作", timeout=3)
         if key == signal.SIGINT:
@@ -222,9 +400,11 @@ class TerminalExit(CLI):
         os.write(master, b"work\r")
         drain_until("model request", waiting.is_set, 5)
         os.write(master, b"\003")
+        drain_until("task menu", lambda: "› 1. 取消任务".encode() in output, 3)
+        os.write(master, b"\r")
         drain_until("prompt after cancellation", lambda: prompt in output.partition("已中止".encode())[2], 6)
         release.set()
-        os.write(master, b"\003")
+        os.write(master, b"\003\003")
         drain_until("exit", lambda: p.poll() is not None, 2)
         self.assertEqual(p.returncode, 0, output[-512:].decode(errors="replace"))
         self.assertTrue(any(e["type"] == "turn_error" and e["payload"]["cancelled"]
