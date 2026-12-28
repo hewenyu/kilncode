@@ -244,10 +244,26 @@ class Routing(CLI):
         win = self.window("changed")
         win.send("/login")
         win.expect("输入 API 密钥", timeout=2)
-        self.rpc("changed", "switch_model", role="commander", profile="fast")
-        win.send("mock-discard-me")
-        win.expect("配置已变更")
+        os.write(win.master, b"mock-")
+        win.expect("*****")
+        try:
+            change = self.rpc("changed", "switch_model", role="commander", profile="fast")
+        except AssertionError as exc:
+            # A timed-out RPC may already have taken effect. Inspect local state
+            # without replaying the change or printing the contents of the field.
+            log = next(self.home.glob("workspaces/*/sessions/changed.jsonl"))
+            meta = json.loads((log.parent.parent / "run/changed.meta.json").read_text())
+            recorded = b'"model_switch"' in log.read_bytes()
+            profile = meta["routing"]["commander"]["profile"]
+            raise AssertionError(f"exit={win.p.poll()}, model_switch={recorded}, profile={profile}") from exc
+        self.assertEqual(change["profile"], "fast")
+        win.send("discard-me")
+        self.assertNotIn("discard-me", win.expect("配置已变更"))
         win.send("hello")
+        win.expect("尚未发送 · 未设置 KILNCODE_API_KEY")
+        win.send("/model pair")
+        win.expect("pair (high)")
+        win.send("back on the original profile")
         win.expect("尚未发送 · 未设置 KILNCODE_API_KEY")
         self.assertFalse(self.api.requests)
 
