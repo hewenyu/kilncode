@@ -1,10 +1,12 @@
 #include "corps/commander.hpp"
 #include <algorithm>
+#include <csignal>
 #include <cstdlib>
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/dom/node.hpp>
 #include <ftxui/screen/screen.hpp>
 #include <iostream>
+#include <memory>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -14,6 +16,54 @@ namespace {
 using namespace ftxui;
 auto accent = Color::RGB(239, 157, 88);
 auto teal = Color::RGB(84, 196, 177);
+
+volatile std::sig_atomic_t g_alt_screen = 0;
+volatile std::sig_atomic_t g_alt_resumed = 0;
+struct sigaction g_alt_prev_tstp{};
+struct sigaction g_alt_prev_cont{};
+
+void handle_alt_sigtstp(int) {
+    if (g_alt_screen) {
+        static constexpr char kLeaveAlt[] = "\033[?1049l";
+        auto n = ::write(STDERR_FILENO, kLeaveAlt, sizeof(kLeaveAlt) - 1);
+        (void)n;
+    }
+    signal(SIGTSTP, SIG_DFL);
+    raise(SIGTSTP);
+}
+
+void handle_alt_sigcont(int) {
+    if (g_alt_screen) g_alt_resumed = 1;
+}
+
+void install_alt_tstp_handler() {
+    struct sigaction st{};
+    st.sa_handler = handle_alt_sigtstp;
+    sigemptyset(&st.sa_mask);
+    sigaction(SIGTSTP, &st, nullptr);
+}
+
+void enter_alt_screen_guard() {
+    if (g_alt_screen || !isatty(STDERR_FILENO)) return;
+    g_alt_resumed = 0;
+    struct sigaction st{}, sc{};
+    st.sa_handler = handle_alt_sigtstp;
+    sc.sa_handler = handle_alt_sigcont;
+    sigemptyset(&st.sa_mask);
+    sigemptyset(&sc.sa_mask);
+    sigaction(SIGTSTP, &st, &g_alt_prev_tstp);
+    sigaction(SIGCONT, &sc, &g_alt_prev_cont);
+    g_alt_screen = 1;
+}
+
+void leave_alt_screen_guard() {
+    if (!g_alt_screen) return;
+    g_alt_screen = 0;
+    g_alt_resumed = 0;
+    sigaction(SIGTSTP, &g_alt_prev_tstp, nullptr);
+    sigaction(SIGCONT, &g_alt_prev_cont, nullptr);
+}
+
 int width() {
     winsize size{};
     ioctl(STDERR_FILENO, TIOCGWINSZ, &size);
@@ -28,6 +78,46 @@ std::string route(const Json& spec) {
     auto id = spec.at("reasoning_level");
     return spec.value("profile", "") + "(" +
            (id.is_null() ? std::string("-") : id.get<std::string>()) + ")";
+}
+
+void render_approval(const Json& req) {
+    auto reason = printable(clip(req.value("audit_reason", ""), 800));
+    auto args = printable(clip(dump(req.at("arguments"), 2), 1600));
+    auto task = printable(one_line(req.value("task", ""), 200));
+    if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
+    if (isatty(STDERR_FILENO)) {
+        enter_alt_screen_guard();
+        std::cerr << "\033[?1049h\033[H";
+    }
+    if (std::getenv("NO_COLOR")) {
+        std::cerr << "需要裁决 · " << printable(req.value("actor", "")) << " ("
+                  << printable(req.value("approval_id", "")) << ")\n";
+        if (!task.empty()) std::cerr << "任务: " << task << "\n";
+        std::cerr << "原因: " << reason << "\n";
+        std::cerr << "工具: " << printable(req.value("tool_name", "")) << "\n" << args << "\n";
+        std::cerr << "1 放行一次 | 2 放行并加入白名单 | 3 拒绝，可在数字后补充原因\n";
+        std::cerr << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+        return;
+    }
+    Elements body = {text(" 需要裁决  ·  " + printable(req.value("actor", ""))) | bold | color(accent),
+                     text(" " + printable(req.value("approval_id", ""))) | dim};
+    if (!task.empty()) body.push_back(text(" 任务: " + task) | dim);
+    body.push_back(separator());
+    body.push_back(paragraph(" " + reason));
+    body.push_back(separator());
+    body.push_back(text(" " + printable(req.value("tool_name", ""))) | bold);
+    body.push_back(paragraph(args));
+    body.push_back(separator());
+    body.push_back(text(" 1  放行一次     2  放行并加入白名单") | color(teal));
+    body.push_back(text(" 3  拒绝，可在数字后补充原因"));
+    draw_frame(vbox(std::move(body)) | borderRounded);
+    std::cerr << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+}
+
+void leave_approval_screen() {
+    if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
+    if (isatty(STDERR_FILENO)) std::cerr << "\033[?1049l" << std::flush;
+    leave_alt_screen_guard();
 }
 } // namespace
 
@@ -63,42 +153,26 @@ void render_status(const Json& meta, bool welcome) {
     draw_frame(vbox(std::move(rows)) | borderRounded);
 }
 
-void render_approval(const Json& req) {
-    auto reason = printable(req.value("audit_reason", ""));
-    auto args = printable(dump(req.at("arguments"), 2));
-    auto task = printable(one_line(req.value("task", ""), 200));
-    if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
-    if (isatty(STDERR_FILENO)) std::cerr << "\033[?1049h\033[H";
-    Elements body = {text(" 需要裁决  ·  " + printable(req.value("actor", ""))) | bold | color(accent),
-                     text(" " + printable(req.value("approval_id", ""))) | dim};
-    if (!task.empty()) body.push_back(text(" 任务: " + task) | dim);
-    body.push_back(separator());
-    body.push_back(paragraph(" " + reason));
-    body.push_back(separator());
-    body.push_back(text(" " + printable(req.value("tool_name", ""))) | bold);
-    body.push_back(paragraph(args));
-    body.push_back(separator());
-    body.push_back(text(" 1  放行一次     2  放行并加入白名单") | color(teal));
-    body.push_back(text(" 3  拒绝，可在数字后补充原因"));
-    draw_frame(vbox(std::move(body)) | borderRounded);
-    std::cerr << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
-}
-
-void leave_approval_screen() {
-    if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
-    if (isatty(STDERR_FILENO)) std::cerr << "\033[?1049l";
-}
-
 ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
+    auto last_req = std::make_shared<Json>();
     ApprovalConsoleHooks hooks;
     hooks.interactive = [headless] { return isatty(STDIN_FILENO) && !headless; };
-    hooks.show = [](const Json& req) { render_approval(req); };
-    hooks.clear = [](const std::string& id, const std::string& decision) {
+    hooks.show = [last_req](const Json& req) {
+        *last_req = req;
+        render_approval(req);
+    };
+    hooks.clear = [last_req](const std::string& id, const std::string& decision) {
+        *last_req = Json();
         leave_approval_screen();
         std::cerr << "\r\033[2K  裁决  " << printable(id) << "  " << printable(decision) << "\n"
                   << std::flush;
     };
-    hooks.poll_input = [](std::string& action, std::string& note) -> bool {
+    hooks.poll_input = [last_req](std::string& action, std::string& note) -> bool {
+        if (g_alt_resumed && g_alt_screen) {
+            g_alt_resumed = 0;
+            install_alt_tstp_handler();
+            if (!last_req->is_null()) render_approval(*last_req);
+        }
         pollfd input{STDIN_FILENO, POLLIN, 0};
         if (poll(&input, 1, 0) <= 0) return false;
         if ((input.revents & (POLLHUP | POLLERR | POLLNVAL)) && !(input.revents & POLLIN)) {
@@ -116,9 +190,13 @@ ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
             return true;
         }
         auto text = trim(std::string_view(bytes, static_cast<size_t>(n)));
-        auto end = text.find(' ');
+        if (text.empty()) {
+            action = "reject";
+            note.clear();
+            return true;
+        }
+        auto end = text.find_first_of(" \t\r\n");
         auto raw_action = text.substr(0, end);
-        if (raw_action.empty()) return false;
         note = end == text.npos ? "" : trim(text.substr(end + 1));
         if (raw_action == "y" || raw_action == "Y" || raw_action == "1" ||
             raw_action == "allow_once")
@@ -138,6 +216,19 @@ ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
 }
 
 void render_units(const Json& units) {
+    if (std::getenv("NO_COLOR")) {
+        std::cerr << "蜂群 · " << units.size() << " 名执行者\n";
+        for (auto& unit : units) {
+            std::string id = printable(unit.value("name", ""));
+            auto level = unit.value("reasoning_level", Json(nullptr));
+            auto selected = printable(unit.value("profile", "") + "(" +
+                                      (level.is_null() ? "-" : level.get<std::string>()) + ")");
+            std::cerr << "  " << id << "  " << selected << "  "
+                      << printable(unit.value("status", "")) << "\n";
+        }
+        std::cerr.flush();
+        return;
+    }
     Elements rows = {text("  蜂群  ·  " + std::to_string(units.size()) + " 名执行者") | bold |
                      color(accent)};
     for (auto& unit : units) {

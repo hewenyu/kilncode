@@ -13,7 +13,7 @@ struct AuthSpec {
     std::string primary_env;
     std::vector<std::string> key_envs;
     std::string header_name;
-    std::string header_prefix = "Bearer";
+    std::string header_prefix;
     std::string query_param = "api_key";
     std::map<std::string, std::string> static_headers;
     std::map<std::string, std::string> secret_header_envs;
@@ -28,11 +28,15 @@ struct AuthSpec {
     // Endpoint shaping
     std::string endpoint_path;
     bool append_v1 = true;
+    // Preserved raw auth object for custom providers registered via register_auth_provider().
+    Json raw_config = Json::object();
 
     std::vector<std::string> env_vars() const;
     std::string display_source(const std::string& resolved_env = {}) const;
-    static AuthSpec parse(const std::string& profile_name, const Json& profile_def,
-                          ProtocolKind protocol);
+    static AuthSpec parse(const std::string& profile_name, const Json& profile_def);
+    static AuthSpec parse(const std::string& profile_name, const Json& profile_def, ProtocolKind) {
+        return parse(profile_name, profile_def);
+    }
 };
 
 struct AuthContext {

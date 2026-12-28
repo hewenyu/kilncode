@@ -59,12 +59,17 @@ bool same_origin(const std::string& a, const std::string& b) {
            std::get<2>(pa) == std::get<2>(pb) && std::get<3>(pa) == std::get<3>(pb);
 }
 
+void validate_secret_value(std::string_view val, const std::string& env_name) {
+    for (unsigned char c : val) {
+        if (c <= 0x20 || c >= 0x7f) throw Error("请设置有效的 " + env_name);
+    }
+}
+
 std::string require_secret(const std::string& env_name, const AuthContext& ctx) {
     auto it = ctx.secrets.find(env_name);
     if (it == ctx.secrets.end() || it->second.empty())
         throw Error("missing " + env_name + " for profile " + ctx.profile_name);
-    if (it->second.find_first_of(" \t\r\n") != std::string::npos)
-        throw Error("请设置有效的 " + env_name);
+    validate_secret_value(it->second, env_name);
     return it->second;
 }
 
@@ -93,9 +98,11 @@ std::string env_or_default(const char* name, const char* fallback) {
 }
 
 std::string discover_sprite_url(const AuthSpec& spec, const AuthContext& ctx,
-                                const std::string& gateway) {
+                                const std::string& gateway, bool explicit_gateway) {
     std::string list_url = spec.discovery_url.empty() ? trim_trailing_slash(gateway) + "/list"
                                                       : spec.discovery_url;
+    const std::string& origin_anchor =
+        (!spec.discovery_url.empty() && !explicit_gateway) ? list_url : gateway;
     std::vector<std::pair<std::string, std::string>> headers;
     if (!spec.token_env.empty()) {
         headers.emplace_back("Authorization", "Bearer " + require_secret(spec.token_env, ctx));
@@ -132,7 +139,7 @@ std::string discover_sprite_url(const AuthSpec& spec, const AuthContext& ctx,
         for (const char* field : {"gateway_base_url", "base_url"}) {
             auto candidate = str_or(entry, field);
             if (candidate.empty()) continue;
-            if (!same_origin(gateway, candidate))
+            if (!same_origin(origin_anchor, candidate))
                 throw Error("sprite connector discovery returned cross-origin URL for profile " +
                             ctx.profile_name);
             return candidate;
@@ -158,6 +165,12 @@ void resolve_api_key(const AuthSpec& spec, const AuthContext& ctx, TransportOpti
     out.allow_internal_http = false;
     out.endpoint_path = spec.endpoint_path;
     out.append_v1 = spec.append_v1;
+    if (spec.scheme == "none") {
+        out.anonymous = true;
+        out.auth_label = "none";
+        apply_extra_headers(spec, ctx, out);
+        return;
+    }
 
     std::string chosen_var;
     std::string chosen_key;
@@ -188,8 +201,7 @@ void resolve_api_key(const AuthSpec& spec, const AuthContext& ctx, TransportOpti
                                    : (order.empty() ? std::string("api_key_env") : order.front());
         throw Error("missing " + expected + " for profile " + ctx.profile_name);
     }
-    if (chosen_key.find_first_of(" \t\r\n") != std::string::npos)
-        throw Error("请设置有效的 " + chosen_var);
+    validate_secret_value(chosen_key, chosen_var);
 
     out.api_key = chosen_key;
     out.anonymous = false;
@@ -213,8 +225,6 @@ void resolve_api_key(const AuthSpec& spec, const AuthContext& ctx, TransportOpti
         out.headers.emplace_back(spec.header_name, val);
     } else if (scheme == "query") {
         out.query_suffix = url_encode(spec.query_param) + "=" + url_encode(chosen_key);
-    } else if (scheme == "none") {
-        out.anonymous = true;
     } else {
         throw Error("unsupported auth scheme: " + scheme);
     }
@@ -228,13 +238,14 @@ void resolve_sprite_connector(const AuthSpec& spec, const AuthContext& ctx, Tran
     out.append_v1 = spec.append_v1;
     const char* env_gw = std::getenv("SPRITES_GATEWAY_URL");
     const bool has_env_gw = env_gw && *env_gw;
+    const bool explicit_gateway = !spec.gateway_url.empty() || has_env_gw;
     std::string gateway = spec.gateway_url.empty()
                               ? env_or_default("SPRITES_GATEWAY_URL",
                                                "http://sprite.internal/v1/gateway")
                               : spec.gateway_url;
     if (spec.discover || ctx.base_url == "auto") {
-        out.base_url = discover_sprite_url(spec, ctx, gateway);
-    } else if (!spec.gateway_url.empty() || has_env_gw) {
+        out.base_url = discover_sprite_url(spec, ctx, gateway, explicit_gateway);
+    } else if (explicit_gateway) {
         std::string built = trim_trailing_slash(gateway);
         if (!spec.provider.empty()) built += "/" + spec.provider;
         if (!spec.connection_id.empty()) built += "/" + spec.connection_id;
@@ -338,7 +349,23 @@ void validate_header_value(std::string_view value) {
 
 bool is_internal_http_host(std::string_view host) {
     auto lower = lower_ascii(host);
-    return lower == "sprite.internal" || lower.ends_with(".internal");
+    if (lower == "sprite.internal") return true;
+    static constexpr std::string_view kSuffix = ".internal";
+    if (lower.size() <= kSuffix.size() || !lower.ends_with(kSuffix)) return false;
+    auto prefix = std::string_view(lower).substr(0, lower.size() - kSuffix.size());
+    if (prefix.empty() || prefix.front() == '.' || prefix.back() == '.') return false;
+    bool prev_dot = false;
+    for (unsigned char c : prefix) {
+        if (c == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+        } else if (std::isalnum(c) || c == '-') {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::vector<std::string> AuthSpec::env_vars() const {
@@ -367,7 +394,23 @@ std::string AuthSpec::display_source(const std::string& resolved_env) const {
     return kind;
 }
 
-AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d, ProtocolKind) {
+AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d) {
+    auto check_path = [&](std::string_view p, const char* label) {
+        if (p.find_first_of("?#@\\") != std::string_view::npos ||
+            p.find("..") != std::string_view::npos)
+            throw Error(profile_name + ": invalid " + label);
+        for (unsigned char c : p) {
+            if (c <= 0x20 || c >= 0x7f) throw Error(profile_name + ": invalid " + label);
+        }
+    };
+    auto check_segment = [&](std::string_view s, const char* label) {
+        if (s == "." || s == ".." || s.find("..") != std::string_view::npos ||
+            s.find_first_of("/?#@\\") != std::string_view::npos)
+            throw Error(profile_name + ": invalid " + label);
+        for (unsigned char c : s) {
+            if (c <= 0x20 || c >= 0x7f) throw Error(profile_name + ": invalid " + label);
+        }
+    };
     if (d.contains("api_key") || d.contains("access_token") || d.contains("token"))
         throw Error("invalid profile " + profile_name +
                     "; use api_key_env or auth.api_key_envs instead of inline secrets");
@@ -383,8 +426,7 @@ AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d, Protoco
         if (!d.at("endpoint_path").is_string())
             throw Error(profile_name + ": endpoint_path must be a string");
         spec.endpoint_path = d.at("endpoint_path").get<std::string>();
-        if (spec.endpoint_path.find_first_of("?#@\r\n\t ") != std::string::npos)
-            throw Error(profile_name + ": invalid endpoint_path");
+        if (!spec.endpoint_path.empty()) check_path(spec.endpoint_path, "endpoint_path");
     }
     if (d.contains("append_v1") && !d.at("append_v1").is_null()) {
         if (!d.at("append_v1").is_boolean())
@@ -404,6 +446,7 @@ AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d, Protoco
     if (!auth.is_object()) throw Error(profile_name + ": auth must be an object");
     if (auth.contains("api_key") || auth.contains("access_token") || auth.contains("token"))
         throw Error(profile_name + ": inline secrets are forbidden in auth; use env var names");
+    spec.raw_config = auth;
     spec.kind = auth.contains("kind") && !auth.at("kind").is_null()
                     ? (auth.at("kind").is_string() ? auth.at("kind").get<std::string>()
                                                    : throw Error(profile_name + ": invalid auth.kind"))
@@ -426,7 +469,8 @@ AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d, Protoco
             spec.key_envs.push_back(item.get<std::string>());
         }
     }
-    if (spec.kind == "api_key" && spec.primary_env.empty() && spec.key_envs.empty())
+    if (spec.kind == "api_key" && spec.scheme != "none" && spec.primary_env.empty() &&
+        spec.key_envs.empty())
         throw Error(profile_name + ": auth.kind=api_key requires api_key_env or auth.api_key_envs");
     if (auth.contains("header") && !auth.at("header").is_null()) {
         if (!auth.at("header").is_string()) throw Error(profile_name + ": auth.header must be string");
@@ -474,8 +518,7 @@ AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d, Protoco
         if (!auth.at("endpoint_path").is_string())
             throw Error(profile_name + ": auth.endpoint_path must be string");
         spec.endpoint_path = auth.at("endpoint_path").get<std::string>();
-        if (spec.endpoint_path.find_first_of("?#@\r\n\t ") != std::string::npos)
-            throw Error(profile_name + ": invalid auth.endpoint_path");
+        if (!spec.endpoint_path.empty()) check_path(spec.endpoint_path, "auth.endpoint_path");
     }
     if (auth.contains("append_v1") && !auth.at("append_v1").is_null()) {
         if (!auth.at("append_v1").is_boolean())
@@ -497,12 +540,8 @@ AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d, Protoco
                 *field.second = auth.at(field.first).get<std::string>();
             }
         }
-        if (!spec.provider.empty() &&
-            spec.provider.find_first_of("/?#@\r\n\t ") != std::string::npos)
-            throw Error(profile_name + ": invalid auth.provider");
-        if (!spec.connection_id.empty() &&
-            spec.connection_id.find_first_of("/?#@\r\n\t ") != std::string::npos)
-            throw Error(profile_name + ": invalid auth.connection_id");
+        if (!spec.provider.empty()) check_segment(spec.provider, "auth.provider");
+        if (!spec.connection_id.empty()) check_segment(spec.connection_id, "auth.connection_id");
         if (!spec.token_env.empty() && !is_env_name(spec.token_env))
             throw Error(profile_name + ": invalid auth.token_env");
         if (!spec.api_version.empty()) validate_header_value(spec.api_version);

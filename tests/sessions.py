@@ -288,6 +288,181 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
         self.assertEqual(payload.count("note-one"), 1)
         self.assertEqual(payload.count("board-one"), 1)
 
+    def test_gc_objects_respects_leases_locks_and_preserves_live_sessions(self):
+        import fcntl
+        self.sequence(
+            answer(call("edit_file", {"path": "old.txt", "new_str": "old-content"})),
+            answer(text="old done"),
+            answer(call("edit_file", {"path": "keep.txt", "new_str": "keep-content"})),
+            answer(text="keep done"),
+        )
+        self.cli("--name", "old1", "edit old")
+        self.cli("--name", "keep", "edit keep")
+        space = next(p for p in self.home.glob("workspaces/*") if p.is_dir())
+        objects = space / "objects"
+        leases = space / "run/leases"
+        orphan = objects / ("a" * 64)
+        orphan.write_text("orphan-blob")
+        journal_rows = [json.loads(line) for line in (space / "file_journal.jsonl").read_text().splitlines()]
+        keep_hashes = {r["after_hash"] for r in journal_rows if r["path"] == "keep.txt"}
+        old_hashes = {r["after_hash"] for r in journal_rows if r["path"] == "old.txt"}
+        self.assertTrue(keep_hashes and old_hashes)
+
+        # Negative test 1: holding leases/journal.lock blocks gc_objects() from deleting objects.
+        with (leases / "journal.lock").open("a+") as jlk:
+            fcntl.flock(jlk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.cli("clean", "old1")
+            self.assertTrue(orphan.exists())
+            for h in old_hashes:
+                self.assertTrue((objects / h).exists())
+            fcntl.flock(jlk.fileno(), fcntl.LOCK_UN)
+
+        # Negative test 2: holding leases/scan.lock also blocks gc_objects().
+        self.api.respond = lambda _: answer(text="ok")
+        self.cli("--name", "old2", "noop")
+        with (leases / "scan.lock").open("a+") as slk:
+            fcntl.flock(slk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.cli("clean", "old2")
+            self.assertTrue(orphan.exists())
+            fcntl.flock(slk.fileno(), fcntl.LOCK_UN)
+
+        # Negative test 3: an online corps holding keep.lock prevents GC while active.
+        w = self.window("keep", resume=True)
+        self.cli("--name", "old3", "noop")
+        self.cli("clean", "old3")
+        self.assertTrue(orphan.exists())
+        w.exit()
+
+        # Positive test: once locks are free, GC deletes orphan & cleaned-session objects
+        # while preserving live offline session "keep" so rollback still works.
+        self.cli("--name", "old4", "noop")
+        self.cli("clean", "old4")
+        self.assertFalse(orphan.exists())
+        for h in old_hashes:
+            self.assertFalse((objects / h).exists())
+        for h in keep_hashes:
+            self.assertTrue((objects / h).exists())
+        self.cli("rollback", "keep")
+        self.assertFalse((self.root / "keep.txt").exists())
+
+    def test_high_reserved_task_no_compaction_thrashing_and_completed_goal_accounting(self):
+        self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": 0.8}}}, local=True)
+        big_task = "TASK_HEADER\n" + ("A" * 22000) + "\nTASK_FOOTER"
+        marker = "UNVIEWED_TOOL_OUTPUT_MARKER_12345"
+        self.sequence(
+            answer(call("shell", {"command": f"echo {marker}"})),
+            answer(text="saw marker cleanly"),
+        )
+        self.cli("--name", "thrash", big_task)
+        self.assertEqual(len(self.api.requests), 2)
+        # Step 2 must see the verbatim tool_result before any compaction can crush it.
+        step2_input = json.dumps(self.api.requests[1][2]["input"])
+        self.assertIn(marker, step2_input)
+        self.assertIn("function_call_output", step2_input)
+        events = self.events("thrash")
+        # No mid-turn compaction between user_input and final assistant_output; end-of-turn compaction runs once.
+        comp_indices = [i for i, e in enumerate(events) if e["type"] == "compaction"]
+        final_idx = next(i for i, e in enumerate(events)
+                         if e["type"] == "assistant_output" and e["payload"].get("final"))
+        self.assertEqual(len(comp_indices), 1)
+        self.assertGreater(comp_indices[0], final_idx)
+        self.assertTrue(events[comp_indices[0]]["payload"].get("goal_completed"))
+        # Log::account() must not count the huge completed active_task after goal_completed=true compaction.
+        used_after = self.rows("thrash")[0]["context"]["used"]
+        self.assertLess(used_after, 4500)
+
+    def test_turn_error_closes_goal_visible_in_tail_and_zero_budget_compact_rejected(self):
+        # Step 1 emits assistant narration + tool call, Step 2 fails with 400 -> turn_error.
+        self.sequence(
+            answer(call("shell", {"command": "echo hi"}), text="narration before failure"),
+            (400, {"error": {"message": "bad upstream request detail"}}),
+        )
+        self.cli("--name", "errturn", "aborted goal text", code=1)
+        w = self.window("errturn", resume=True)
+        turns = self.rpc("errturn", "tail_turns")["turns"]
+        self.assertIn("narration before failure", turns[-1]["summary"])
+        self.assertIn("bad upstream request detail", turns[-1]["summary"])
+        # Manual /compact after turn_error must mark goal_completed=true so aborted goal is not resurrected.
+        w.send("/compact")
+        w.expect("已追加压缩")
+        comp = [e for e in self.events("errturn") if e["type"] == "compaction"][-1]
+        self.assertTrue(comp["payload"].get("goal_completed"))
+        self.api.requests.clear()
+        self.api.respond = lambda _: answer(text="fresh ok")
+        w.send("brand new task")
+        w.expect("fresh ok")
+        user_msgs = [m["content"] for m in self.api.requests[-1][2]["input"] if m.get("role") == "user"]
+        self.assertEqual(user_msgs[-1], "brand new task")
+        self.assertNotIn("aborted goal text", user_msgs)
+        w.exit()
+
+        # Negative test: manual /compact with zero remaining budget fails instead of writing empty summary.
+        self.config({"profiles": {"pair": {"context_limit": 200, "compact_ratio": 0.8}}}, local=True)
+        w2 = self.window("errturn", resume=True)
+        before_comps = sum(e["type"] == "compaction" for e in self.events("errturn"))
+        w2.send("/compact")
+        w2.expect("insufficient remaining context budget")
+        w2.exit()
+        after_comps = sum(e["type"] == "compaction" for e in self.events("errturn"))
+        self.assertEqual(before_comps, after_comps)
+
+    def test_crashed_nonfinal_assistant_without_tool_calls_repairs_and_rejects_oversize_event(self):
+        from support import anthropic
+        self.sequence(anthropic(text="initial"))
+        self.cli("--name", "crash", "--commander", "budget", "start")
+        log_path = next(self.home.rglob("crash.jsonl"))
+        rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+        # Simulate crash right after assistant_output(final=false) with zero tool_calls recorded.
+        last_seq = rows[-1]["seq"]
+        rows.append({
+            **rows[-1],
+            "seq": last_seq + 1, "parent_seq": last_seq, "type": "user_input",
+            "payload": {"turn_id": 2, "text": "continue work", "label": "continue", "swarm": False},
+        })
+        rows.append({
+            **rows[-1],
+            "seq": last_seq + 2, "parent_seq": last_seq + 1, "type": "assistant_output",
+            "payload": {"text": "calling tool...", "usage": {}, "final": False},
+        })
+        log_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        meta_path = next(self.home.rglob("crash.meta.json"))
+        meta = json.loads(meta_path.read_text())
+        meta.update(online=False, pid=0, unfinished=True)
+        meta_path.write_text(json.dumps(meta))
+        self.api.requests.clear()
+        self.sequence(anthropic(text="repaired ok"))
+        res = self.cli("resume", "crash")
+        self.assertIn("repaired ok", res.stdout)
+        # Replayed Anthropic messages must end on role="user" (no trailing assistant prefill).
+        sent_msgs = self.api.requests[-1][2]["messages"]
+        self.assertEqual(sent_msgs[-1]["role"], "user")
+
+        # Negative test: >8 MiB event is rejected before writing so log reload is never bricked.
+        huge_text = "Z" * (8 * 1024 * 1024 + 1024)
+        self.sequence(anthropic(text=huge_text))
+        res_big = self.cli("resume", "crash", "trigger huge", code=1)
+        self.assertIn("8 MiB", res_big.stderr)
+        # Log remains readable and valid after rejection.
+        self.assertTrue(len(self.events("crash")) >= 3)
+
+    def test_tui_empty_enter_rejects_approval_by_default_with_no_color(self):
+        self.env["NO_COLOR"] = "1"
+        w = self.window("tui", "--mode", "auto")
+        self.sequence(
+            answer(call("edit_file", {"path": "denied.txt", "new_str": "nope"})),
+            answer(text='{"decision":"reject","reason":"needs human approval"}'),
+            answer(text="rejected cleanly"),
+        )
+        w.send("write denied.txt")
+        w.expect("裁决 [1/2/3] 默认拒绝")
+        # Pressing Enter on an empty line must honor "默认拒绝" and reject immediately.
+        w.send("")
+        w.expect("rejected cleanly")
+        w.exit()
+        self.assertFalse((self.root / "denied.txt").exists())
+        resolved = [e["payload"] for e in self.events("tui") if e["type"] == "approval_resolved"]
+        self.assertEqual(resolved[-1]["decision"], "reject")
+
 
 if __name__ == "__main__":
     unittest.main()

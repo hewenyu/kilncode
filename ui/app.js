@@ -38,11 +38,22 @@ function icon(id, size = 17) {
 }
 document.querySelectorAll("[data-icon]").forEach(e => e.innerHTML = icon(e.dataset.icon));
 
-const token = location.hash.slice(1) || sessionStorage.getItem("kiln-token");
+const token = location.hash.slice(1) || sessionStorage.getItem("kiln-token") || "";
 if (location.hash) {
   sessionStorage.setItem("kiln-token", token);
   history.replaceState(null, "", location.pathname);
 }
+function shortHash(s) {
+  if (!s) return "";
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+const tokenHash = shortHash(token);
 const labels = {
   idle: "待命", thinking: "推理中", tool_running: "执行中", auditing: "审核中",
   paused: "已暂停", halted: "已停机", assigned: "已派发", awaiting_approval: "待审批",
@@ -55,10 +66,10 @@ const status = c => !c.online && c.status !== "halted" ? "offline" : c.status;
 const chip = s => `<span class="state ${tone(s)}"><i class="dot"></i>${esc(labels[s] ?? s)}</span>`;
 const btn = (act, glyph, text, cls = "") => `<button data-action="${act}" class="btn ${cls}">${icon(glyph,15)}${text}</button>`;
 let root, corps = [], selected, scope = "all", section = "tail_turns", refreshSeq = 0;
-let frameId, feedKey, activeDialog, activeToast, lastLog = "", lastFeed = "";
-let pollTimer = null, authFailed = false;
+let frameId, feedKey, lastLogKey = "", activeDialog, activeToast, lastLog = null, lastFeed = "";
+let pollTimer = null, refreshDebounceTimer = null, authFailed = false, reviewCursor = 0;
 const sseChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kiln-events:" + location.host) : null;
-const dismissed = new Set(), events = new Map(), deltas = new Map(), drafts = new Map();
+const dismissed = new Set(), events = new Map(), deltas = new Map(), drafts = new Map(), busyActions = new Map();
 const current = () => corps.find(r => r.corps_id === selected);
 const visible = () => corps.filter(c => scope === "all" || c.root === root);
 const byRecent = (a,b) => Number(b.online) - Number(a.online) || (b.updated_ms - a.updated_ms);
@@ -69,12 +80,23 @@ function notice(text) {
   clearTimeout(activeToast);
   activeToast = setTimeout(() => el.hidden = true, 3600);
 }
-function stopAuth() {
+function scheduleRefresh(delay = 120) {
+  if (authFailed) return;
+  clearTimeout(refreshDebounceTimer);
+  refreshDebounceTimer = setTimeout(() => {
+    refreshDebounceTimer = null;
+    refresh();
+  }, delay);
+}
+function stopAuth(fromBroadcast = false) {
   if (authFailed) return;
   authFailed = true;
   if (pollTimer != null) { clearInterval(pollTimer); pollTimer = null; }
+  if (refreshDebounceTimer != null) { clearTimeout(refreshDebounceTimer); refreshDebounceTimer = null; }
   connection(false);
-  if (sseChannel) sseChannel.postMessage({kind: "auth_failed"});
+  if (!fromBroadcast && sseChannel && token && tokenHash) {
+    sseChannel.postMessage({kind: "auth_failed", tokenHash});
+  }
 }
 if (sseChannel) {
   sseChannel.onmessage = (ev) => {
@@ -82,7 +104,9 @@ if (sseChannel) {
     if (!msg) return;
     if (msg.kind === "event") event(msg.data);
     else if (msg.kind === "connection") connection(Boolean(msg.online));
-    else if (msg.kind === "auth_failed") stopAuth();
+    else if (msg.kind === "auth_failed") {
+      if (msg.tokenHash && tokenHash && msg.tokenHash === tokenHash) stopAuth(true);
+    }
   };
 }
 async function request(url, data) {
@@ -159,7 +183,8 @@ function overview() {
 function frame(c) {
   $("#view")._content = undefined;
   frameId = selected;
-  feedKey = lastFeed = lastLog = "";
+  feedKey = lastFeed = lastLogKey = "";
+  lastLog = null;
   const draft = drafts.get(selected) || {};
   $("#view").innerHTML = `<div id="title"></div><div id="alerts"></div>
     <div class="layout">
@@ -190,13 +215,16 @@ function frame(c) {
 function renderTitle(c) {
   setHTML($("#crumbs"), `${icon("folder",16)}<span title="${esc(c.root)}" class="clip">${esc(basename(c.root))}</span>
     <b>/</b><strong class="clip">${esc(c.corps_id)}</strong>`);
+  const busy = busyActions.get(c.corps_id);
+  const actBtn = (act, glyph, text, cls = "") =>
+    `<button data-action="${act}" class="btn ${cls}" ${busy === act ? "disabled" : ""}>${icon(glyph,15)}${text}</button>`;
   let actions = "";
-  if (!c.online) actions = btn("resume-history","play","续接兵团","primary");
+  if (!c.online) actions = actBtn("resume-history","play","续接兵团","primary");
   else {
-    actions = c.status === "paused" ? btn("resume","play","继续") : btn("pause","pause","暂停");
+    actions = c.status === "paused" ? actBtn("resume","play","继续") : actBtn("pause","pause","暂停");
     if (["thinking","tool_running","auditing","awaiting_approval"].includes(c.status))
-      actions += btn("abort_tool","stop","中止","danger");
-    if (c.headless) actions += btn("shutdown","close","关闭兵团","danger");
+      actions += actBtn("abort_tool","stop","中止","danger");
+    if (c.headless) actions += actBtn("shutdown","close","关闭兵团","danger");
   }
   setHTML($("#title"), `<div class="title"><div class="title-main">
     <div class="identity"><h1>${esc(c.corps_id)}</h1>${chip(status(c))}
@@ -316,13 +344,17 @@ async function feed(c, force = false) {
   setHTML($(".tabs"), Object.entries(tabs).map(([key,label]) =>
     `<button role="tab" data-tab="${key}" aria-selected="${section===key}">${label}</button>`).join(""));
   if (section === "events") { drawFeed(c, {}); return; }
+  const logScope = [c.corps_id, c.session_id, section].join(":");
+  if (lastLogKey !== logScope) {
+    lastLogKey = logScope;
+    lastLog = null;
+  }
   const key = [c.corps_id,c.session_id,section,c.seq,c.revision,c.status].join(":");
   if (!force && feedKey===key) {
     if (lastLog) drawFeed(c, lastLog);
     return;
   }
   feedKey = key;
-  lastLog = null;
   try {
     const data = await rpc(c.corps_id,section);
     if (feedKey!==key || !current()) return;
@@ -334,20 +366,34 @@ async function feed(c, force = false) {
     $(".feed").innerHTML = `<p class="empty">${esc(e.message)}</p>`;
   }
 }
-function approvals(force) {
+function approvals(force, stepNext = false) {
   const dialog = $("#decision");
   const waiting = corps.flatMap(c => c.pending_approvals.map(req => ({id:c.corps_id,req})));
   const active = waiting.find(w => w.req.approval_id === activeDialog);
-  if (active && dialog.open) return;
+  if (active && dialog.open && !stepNext) return;
   if (dialog.open) dialog.close();
   activeDialog = undefined;
-  const next = force ? waiting.find(w => w.id === selected) : waiting.find(w => !dismissed.has(w.req.approval_id));
+  let next;
+  let peerWaiting = [];
+  if (force || stepNext) {
+    peerWaiting = waiting.filter(w => w.id === selected);
+    if (!peerWaiting.length) peerWaiting = waiting;
+    if (peerWaiting.length) {
+      const idx = reviewCursor % peerWaiting.length;
+      next = peerWaiting[idx];
+      reviewCursor = (idx + 1) % peerWaiting.length;
+    }
+  } else {
+    next = waiting.find(w => !dismissed.has(w.req.approval_id));
+    if (next) peerWaiting = waiting.filter(w => w.id === next.id);
+  }
   if (!next) return;
   const {id,req} = next;
+  const pos = Math.max(0, peerWaiting.findIndex(w => w.req.approval_id === req.approval_id));
   activeDialog = req.approval_id;
   dialog.dataset.id = id;
-  dialog.innerHTML = `<div class="dialog-title"><h2 id="approval-title">${icon("alert",20)}需要你裁决</h2>
-      <button class="icon" aria-label="稍后处理" data-action="later">${icon("close")}</button></div>
+  dialog.innerHTML = `<div class="dialog-title"><h2 id="approval-title">${icon("alert",20)}需要你裁决${peerWaiting.length > 1 ? ` (${pos + 1}/${peerWaiting.length})` : ""}</h2>
+      <div class="row">${peerWaiting.length > 1 ? '<button class="btn" data-action="next-approval">下一项</button>' : ""}<button class="icon" aria-label="稍后处理" data-action="later">${icon("close")}</button></div></div>
     <div class="alert waiting">${esc(req.audit_reason)}</div>
     <div class="row"><strong class="mono">${esc(req.actor)}</strong><code>${esc(req.tool_name)}</code></div>
     <pre>${esc(JSON.stringify(req.arguments,null,2))}</pre>
@@ -408,6 +454,12 @@ async function refresh(force = false) {
     root = data.root;
     const previous = new Map(corps.map(row => [row.corps_id, row]));
     corps = data.corps.map(row => mergeSnapshot(previous.get(row.corps_id), row, true)).sort(byRecent);
+    const liveIds = new Set(corps.map(c => c.corps_id));
+    const liveApprovals = new Set(corps.flatMap(c => c.pending_approvals.map(a => a.approval_id)));
+    for (const k of events.keys()) if (!liveIds.has(k)) events.delete(k);
+    for (const k of deltas.keys()) if (!liveIds.has(k)) deltas.delete(k);
+    for (const k of drafts.keys()) if (!liveIds.has(k)) drafts.delete(k);
+    for (const a of dismissed) if (!liveApprovals.has(a)) dismissed.delete(a);
     if (selected === undefined || (selected !== null && !current())) {
       const first = corps.find(c => c.online && c.root === root) || corps[0];
       selected = first ? first.corps_id : null;
@@ -434,6 +486,7 @@ function event(e) {
     const prev = deltas.get(id);
     let nextText = e.text || "";
     if (prev) {
+      if (turnId != null && prev.turn_id != null && turnId < prev.turn_id) return;
       const sameTurn = turnId == null || prev.turn_id == null || prev.turn_id === turnId;
       if (sameTurn) {
         if (attempt < prev.attempt) return;
@@ -442,8 +495,10 @@ function event(e) {
     }
     deltas.set(id, {turn_id: turnId ?? prev?.turn_id ?? null, attempt, text: nextText.slice(-3000)});
     if (id===selected && current()) drawFeed(current(),lastLog||{});
-  } else if (e.type === "offline" || e.type === "subscribed") {
+  } else if (e.type === "offline") {
     refresh();
+  } else if (e.type === "subscribed") {
+    scheduleRefresh(120);
   } else {
     if (e.type==="model_request" || e.type==="user_input" ||
         (e.type==="upstream_retry" && e.actor===id)) {
@@ -462,9 +517,12 @@ function event(e) {
   }
 }
 async function subscribeLoop() {
+  let backoff = 200;
   for (;;) {
     if (authFailed) return;
-    let delay = 50;
+    const startedAt = Date.now();
+    let sawEvent = false;
+    let delay = backoff;
     try {
       const res = await fetch("/api/events", {headers:{"X-Kiln-Token":token || ""}});
       if (res.status===403) { stopAuth(); return; }
@@ -482,15 +540,24 @@ async function subscribeLoop() {
           if (!chunk.startsWith("data: ")) continue;
           let parsed;
           try { parsed = JSON.parse(chunk.slice(6)); } catch { continue; }
+          sawEvent = true;
           event(parsed);
           if (sseChannel) sseChannel.postMessage({kind: "event", data: parsed});
         }
+      }
+      if (Date.now() - startedAt >= 5000 || sawEvent) {
+        backoff = 200;
+        delay = 200;
+      } else {
+        delay = Math.round(backoff * (0.8 + Math.random() * 0.4));
+        backoff = Math.min(backoff * 2, 10000);
       }
     } catch {
       if (authFailed) return;
       connection(false);
       if (sseChannel) sseChannel.postMessage({kind: "connection", online: false});
-      delay = 900;
+      delay = Math.round(Math.max(backoff, 500) * (0.8 + Math.random() * 0.4));
+      backoff = Math.min(Math.max(backoff, 500) * 2, 10000);
     }
     await new Promise(r => setTimeout(r, delay));
   }
@@ -549,12 +616,14 @@ document.addEventListener("click", async ev => {
     }
     return refresh(true);
   }
+  const targetId = selected;
   switch (action) {
     case "refresh": return refresh(true);
     case "inspect": return inspect(c);
     case "overview": return select(null);
     case "close": return $("#detail").close();
     case "review": return approvals(true);
+    case "next-approval": return approvals(true, true);
     case "later": return later();
     case "show-rail": return document.body.classList.add("open");
     case "hide-rail": return document.body.classList.remove("open");
@@ -574,14 +643,16 @@ document.addEventListener("click", async ev => {
     case "pause": case "resume": case "resume-history": break;
     default: return;
   }
+  if (!targetId) return;
   b.disabled = true;
+  busyActions.set(targetId, action);
   try {
     if (action === "resume-history") {
-      await rpc(selected,"resume");
+      await rpc(targetId,"resume");
       notice("已续接历史兵团");
-    } else await rpc(selected,"control",{action});
+    } else await rpc(targetId,"control",{action});
   } catch (err) { notice(err.message); }
-  finally { b.disabled=false; await refresh(true); }
+  finally { busyActions.delete(targetId); b.disabled=false; await refresh(true); }
 });
 
 $("#decision").addEventListener("cancel", ev => {ev.preventDefault();later();});
@@ -602,12 +673,14 @@ document.addEventListener("keydown", ev => {
 });
 document.addEventListener("change", async ev => {
   if (!ev.target.matches("select[data-role]")) return;
+  const targetId = selected;
+  if (!targetId) return;
   const select = ev.target, {role, field} = select.dataset;
   const op = field==="profile" ? "switch_model" : "set_reasoning";
   const row = select.closest(".route");
   select.disabled = true;
   try {
-    const result = await rpc(selected,op,{role,[field]:select.value});
+    const result = await rpc(targetId,op,{role,[field]:select.value});
     notice(result.adjusted ? "已自动对齐思考等级 · "+(result.reasoning_level||"无档位") : "配置已更新，将在下一次请求生效");
   } catch (err) { notice(err.message); }
   finally { select.disabled = false; row._content = ""; row._routeSig = ""; await refresh(true); }

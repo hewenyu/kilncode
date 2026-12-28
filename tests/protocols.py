@@ -340,6 +340,265 @@ class Protocols(CLI):
         res = self.cli("--name", "refuse", "--commander", "budget", "go", code=1)
         self.assertIn("refused", res.stderr)
 
+    def test_provider_opaque_gated_on_same_model(self):
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["profiles"]["fast"]["model"] = "model-v1"
+        self.config(cfg)
+        self.sequence(answer({"type": "reasoning", "encrypted_content": "opaque-v1"}, text="prior"),
+                      answer(text="after switch"))
+        self.cli("--name", "mdl", "--commander", "fast", "one")
+        cfg["profiles"]["fast"]["model"] = "model-v2"
+        self.config(cfg)
+        self.cli("resume", "mdl", "two")
+        body = self.api.requests[-1][2]
+        self.assertEqual(body["model"], "model-v2")
+        self.assertNotIn("opaque-v1", json.dumps(body["input"]))
+
+    def test_sse_error_redacts_secret_spanning_500_byte_clip_boundary(self):
+        secret = "SK_BOUNDARY_TEST_SECRET_99887766"
+        env = {**self.env, "KILNCODE_API_KEY": secret}
+        # Place secret straddling byte 500 of the serialized error payload (prefix is ~37 bytes).
+        payload = {"type": "error", "code": "invalid_request", "message": ("x" * 445) + secret + "tail"}
+        self.sequence(b"event: error\ndata: " + json.dumps(payload).encode() + b"\n\n")
+        res = self.cli("--name", "sec500", "go", code=1, env=env)
+        combined = res.stderr + self.cli("show", "sec500", "--json", env=env).stdout
+        self.assertNotIn(secret, combined)
+        self.assertNotIn(secret[:8], combined)
+        self.assertIn("[REDACTED]", res.stderr)
+
+    def test_responses_parallel_12_tool_calls_numeric_order_and_arg_preservation(self):
+        events = []
+        # 12 parallel calls (indices 0..11) to expose lexicographic ordering bugs ("idx:10" before "idx:2").
+        for i in range(12):
+            events.append({
+                "type": "response.output_item.added", "output_index": i,
+                "item": {"type": "function_call", "id": f"fc_{i}", "call_id": f"call_{i}",
+                         "name": "edit_file", "arguments": ""},
+            })
+            # Stream args via item_id (no output_index on delta) to verify item_id index lookup.
+            events.append({
+                "type": "response.function_call_arguments.delta", "item_id": f"fc_{i}",
+                "delta": json.dumps({"path": f"order_{i:02d}.txt", "new_str": f"val-{i}"}),
+            })
+            events.append({
+                "type": "response.function_call_arguments.done", "item_id": f"fc_{i}",
+                "arguments": json.dumps({"path": f"order_{i:02d}.txt", "new_str": f"val-{i}"}),
+            })
+            # Empty arguments on output_item.done must NOT wipe streamed arguments.
+            events.append({
+                "type": "response.output_item.done", "output_index": i,
+                "item": {"type": "function_call", "id": f"fc_{i}", "call_id": f"call_{i}",
+                         "name": "edit_file", "arguments": ""},
+            })
+        # Also include a reasoning item only in output_item.done (omitted from completed.output).
+        events.append({
+            "type": "response.output_item.done", "output_index": 12,
+            "item": {"type": "reasoning", "id": "rs_done_1", "encrypted_content": "enc_done_blob"},
+        })
+        # completed.output includes call_0 with empty arguments (must preserve streamed args) and omits calls 1..11.
+        events.append({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{"type": "function_call", "id": "fc_0", "call_id": "call_0",
+                            "name": "edit_file", "arguments": "", "status": "completed"}],
+                "usage": {"input_tokens": 10, "output_tokens": 10},
+            },
+        })
+        self.sequence(stream(*events), answer(text="all 12 done"))
+        self.assertEqual(self.cli("--name", "p12", "run all").stdout, "all 12 done\n")
+        ev = self.events("p12")
+        call_ids = [e["payload"]["call_id"] for e in ev if e["type"] == "tool_call"]
+        self.assertEqual(call_ids, [f"call_{i}" for i in range(12)])
+        for i in range(12):
+            self.assertEqual((self.root / f"order_{i:02d}.txt").read_text(), f"val-{i}")
+        out0 = next(e for e in ev if e["type"] == "assistant_output")
+        self.assertIn("enc_done_blob", json.dumps(out0.get("provider_opaque", [])))
+
+    def test_anthropic_midturn_context_note_downgrades_thinking_and_orphan_block_retries(self):
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        self.config(cfg)
+        (self.root / "a.txt").write_text("hi")
+        self.sequence(answer(call("read_file", {"path": "a.txt"}, "c1")),
+                      (500, {}), (500, {}), (500, {}), (500, {}), (500, {}))
+        self.cli("--name", "xnote", "--commander", "fast", "go", code=3)
+        # Inject a context_note right after tool_result (same user message as tool_result on Anthropic).
+        log_path = next(self.home.rglob("xnote.jsonl"))
+        rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+        # Drop corps_halted + upstream_retry tail and append context_note after tool_result.
+        tr_idx = max(i for i, r in enumerate(rows) if r["type"] == "tool_result")
+        rows = rows[:tr_idx + 1]
+        rows.append({
+            **rows[-1],
+            "seq": rows[-1]["seq"] + 1, "parent_seq": rows[-1]["seq"],
+            "type": "context_note", "payload": {"source": "blackboard", "text": "peer note"},
+        })
+        log_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        meta_path = next(self.home.rglob("xnote.meta.json"))
+        meta = json.loads(meta_path.read_text())
+        meta.update(online=False, pid=0, unfinished=True)
+        meta_path.write_text(json.dumps(meta))
+        # First attempt returns orphan content_block_delta index 99 (must retry as TransportError!), second succeeds.
+        orphan_sse = (
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":99,"delta":{"type":"text_delta","text":"bad"}}\n\n'
+        )
+        self.api.requests.clear()
+        self.sequence(orphan_sse, anthropic(text="switched with note ok"))
+        res = self.cli("resume", "xnote", "--commander", "budget")
+        self.assertIn("switched with note ok", res.stdout)
+        self.assertEqual(len(self.api.requests), 2)
+        body = self.api.requests[-1][2]
+        self.assertNotIn("thinking", body)
+        # Verify the last user message actually merged tool_result + text (context_note).
+        last_user = body["messages"][-1]["content"]
+        self.assertEqual([b["type"] for b in last_user], ["tool_result", "text"])
+
+    def test_sse_responses_retryable_errors_flat_payload_done_and_bare_cr(self):
+        # 1. OpenAI Responses SSE error with code=server_error retries cleanly.
+        self.sequence(
+            b'event: error\ndata: {"type":"error","code":"server_error","message":"try again"}\n\n',
+            completed(text="retried ok"),
+        )
+        self.assertEqual(self.cli("--name", "sse_retry", "hi").stdout, "retried ok\n")
+        self.assertEqual(len(self.api.requests), 2)
+
+        # 2. Flat error payload (no nested "error" key) fails immediately and preserves detail.
+        self.api.requests.clear()
+        self.sequence(b'event: error\ndata: {"type":"error","code":"invalid_request","message":"flat detail preserved"}\n\n')
+        res = self.cli("--name", "sse_flat", "hi", code=1)
+        self.assertIn("flat detail preserved", res.stderr)
+        self.assertEqual(len(self.api.requests), 1)
+
+        # 3. Valid response.completed followed by data: [DONE]\n (no blank line) succeeds in 1 request.
+        self.api.requests.clear()
+        done_stream = completed(text="done-ok") + b"data: [DONE]\n"
+        self.sequence(done_stream)
+        self.assertEqual(self.cli("--name", "sse_done", "hi").stdout, "done-ok\n")
+        self.assertEqual(len(self.api.requests), 1)
+
+        # 4. Bare \r terminators + trailing comment at EOF succeed cleanly.
+        self.api.requests.clear()
+        bare_cr = (
+            b'data: {"type":"response.completed","response":{"status":"completed",'
+            b'"output":[{"type":"message","content":[{"type":"output_text","text":"cr-ok"}]}],'
+            b'"usage":{"input_tokens":3,"output_tokens":2}}}\r\r: keepalive'
+        )
+        self.sequence(bare_cr)
+        self.assertEqual(self.cli("--name", "sse_cr", "hi").stdout, "cr-ok\n")
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_sprite_discovery_url_without_gateway_url_and_query_trailing_slash(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        cfg = profiles(url)
+        cfg["profiles"]["fast"].update(base_url="auto", auth={
+            "kind": "sprite_connector", "provider": "example", "discover": True,
+            "discovery_url": url + "/discover?prefix=a/b/"})
+        cfg["roles"]["commander"]["default"] = "fast"
+        self.config(cfg)
+        self.api.get_respond = lambda path, headers: (200, {
+            "connectors": [{"provider": "example", "gateway_base_url": url + "/gw"}]})
+        self.sequence(answer(text="sprite ok"))
+        self.assertEqual(self.cli("--name", "sp_ok", "hi").stdout, "sprite ok\n")
+        self.assertEqual(self.api.requests[0][0], "/discover?prefix=a/b/")
+
+        # Negative test: cross-origin candidate relative to discovery_url is rejected.
+        self.api.get_respond = lambda path, headers: (200, {
+            "connectors": [{"provider": "example", "gateway_base_url": "https://evil.example.com/gw"}]})
+        res = self.cli("--name", "sp_bad", "hi", code=1)
+        self.assertIn("cross-origin", res.stderr)
+
+    def test_retry_after_responses_refusal_header_default_wire_min_and_internal_host(self):
+        import http.server, threading
+        # 1. Retry-After decimal, retry-after-ms, and HTTP-date headers parsed cleanly on 429.
+        hdr_attempts = []
+
+        class RetryHdrHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers["Content-Length"]))
+                n = len(hdr_attempts)
+                hdr_attempts.append(n)
+                if n == 0:
+                    self.send_response(429)
+                    self.send_header("Retry-After-Ms", "5")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                elif n == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0.01")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                elif n == 2:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                else:
+                    data = json.dumps(answer(text="retry-hdr-ok")).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RetryHdrHandler)
+        t = threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.config({"retry": {"base_delay_ms": 1, "max_delay_ms": 20}})
+        res = self.cli("--name", "rhdr", "hi", env={"KILNCODE_BASE_URL": f"http://127.0.0.1:{srv.server_port}"})
+        self.assertEqual(res.stdout, "retry-hdr-ok\n")
+        retries = [e["payload"]["delay_ms"] for e in self.events("rhdr") if e["type"] == "upstream_retry"]
+        self.assertEqual(retries[0], 5)
+        self.assertEqual(retries[1], 10)
+
+        # 2. OpenAI Responses refusal throws error matching Anthropic.
+        self.sequence({"object": "response", "status": "completed",
+                       "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "cannot comply"}]}],
+                       "usage": {"input_tokens": 2, "output_tokens": 2}})
+        self.assertIn("refused", self.cli("--name", "resp_refuse", "hi", code=1).stderr)
+
+        # 3. scheme="header" without prefix defaults to empty prefix (no "Bearer ") + wire.min_output_tokens stripped.
+        url = self.env["KILNCODE_BASE_URL"]
+        cfg = profiles(url)
+        cfg["profiles"]["azure_hdr"] = {
+            "protocol": "anthropic_messages", "model": "m", "base_url": url,
+            "auth": {"kind": "api_key", "scheme": "header", "api_key_envs": ["MOCK_AZ_KEY"], "header": "api-key"},
+            "reasoning": {"default": "deep", "levels": [
+                {"id": "deep", "wire": {"thinking": {"type": "enabled", "budget_tokens": 2000},
+                                        "min_output_tokens": 1000}}]},
+        }
+        cfg["roles"]["commander"]["candidates"].append("azure_hdr")
+        self.config(cfg)
+        self.sequence(anthropic(text="az ok"))
+        self.cli("--name", "az", "--commander", "azure_hdr", "hi", env={"MOCK_AZ_KEY": "az-raw-key-123"})
+        _, h, b = self.api.requests[-1]
+        self.assertEqual(h["api-key"], "az-raw-key-123")
+        self.assertNotIn("min_output_tokens", b)
+
+        # 4. Negative tests: http://.internal rejected, ".." in provider/endpoint_path rejected.
+        cfg_dot = profiles(url)
+        cfg_dot["profiles"]["fast"].update(base_url="http://.internal", auth={
+            "kind": "sprite_connector", "provider": "ex"})
+        cfg_dot["roles"]["commander"]["default"] = "fast"
+        self.config(cfg_dot)
+        self.assertIn("HTTPS", self.cli("hi", code=1).stderr)
+
+        cfg_trav = profiles(url)
+        cfg_trav["profiles"]["fast"]["endpoint_path"] = "/v1/../secret"
+        self.config(cfg_trav)
+        self.assertIn("invalid endpoint_path", self.cli("models", code=1).stderr)
+
+        cfg_prov = profiles(url)
+        cfg_prov["profiles"]["fast"]["auth"] = {"kind": "sprite_connector", "provider": ".."}
+        self.config(cfg_prov)
+        self.assertIn("invalid auth.provider", self.cli("models", code=1).stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

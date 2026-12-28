@@ -175,6 +175,29 @@ class Console(CLI):
         changes = self.fetch("/api/corps/ci", {"op": "journal"})["changes"]
         self.assertEqual(changes[-1]["path"], "note.txt")
 
+    def test_resume_startup_only_session_and_clean_removes_stderr_log(self):
+        # Create a real startup-only session (log with open event, no .meta.json).
+        self.cli("--name", "seed", "init")
+        run = next(self.home.rglob("seed.meta.json")).parent
+        p = subprocess.run(
+            ["/bin/sh", "-c", 'mkdir "$1/boot.meta.json.$$.1.tmp"; shift; exec "$@"',
+             "sh", str(run), BIN, "--name", "boot", "first"],
+            cwd=self.root, env=self.env, capture_output=True, timeout=10,
+        )
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertFalse((run / "boot.meta.json").exists())
+        # Web resume must handle startup-only sessions without crashing on missing "socket".
+        resumed = self.fetch("/api/corps/boot", {"op": "resume"})
+        self.assertTrue(resumed["online"])
+        self.addCleanup(lambda: any(r["corps_id"] == "boot" and r["online"] for r in self.rows())
+                        and self.rpc("boot", "control", action="shutdown"))
+        self.assertTrue((run / "boot.stderr.log").exists())
+        self.fetch("/api/corps/boot", {"op": "control", "action": "shutdown"})
+        self.wait(lambda: not self.rows("boot")[0]["online"])
+        # kilncode clean must remove .stderr.log alongside other run artifacts.
+        self.cli("clean", "boot")
+        self.assertFalse((run / "boot.stderr.log").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

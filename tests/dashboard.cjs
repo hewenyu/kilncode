@@ -70,6 +70,113 @@ async function streamOrdering(browser) {
                               cleared:true,delta:"valid",replacement:"replacement"});
 }
 
+async function authChannelAndStateHygiene(browser) {
+  const ctx = await browser.newContext();
+  try {
+    const authed = await ctx.newPage();
+    await authed.addInitScript(() => {
+      const request = window.fetch;
+      window.fetch = (url, init) => url === "/api/events" ? new Promise(() => {}) : request(url, init);
+      window.setInterval = () => 0;
+    });
+    await authed.goto(process.env.DASHBOARD_URL);
+    await authed.waitForSelector("#title .state");
+
+    // F-23: Opening an unauthenticated tab (bare URL without #token) triggers 403 there,
+    // but must NOT poison the healthy authenticated tab via BroadcastChannel.
+    const bareUrl = process.env.DASHBOARD_URL.split("#")[0];
+    const unauth = await ctx.newPage();
+    await unauth.goto(bareUrl);
+    await unauth.waitForFunction(() => authFailed === true);
+    await authed.waitForTimeout(100);
+    const afterUnauth = await authed.evaluate(() => {
+      // Also test a forged auth_failed with a mismatched tokenHash.
+      const ch = new BroadcastChannel("kiln-events:" + location.host);
+      ch.postMessage({kind: "auth_failed", tokenHash: "deadbeef00000000"});
+      ch.close();
+      return {authFailed, liveText: document.querySelector("#live").textContent};
+    });
+    await authed.waitForTimeout(50);
+    const stillHealthy = await authed.evaluate(() => ({authFailed, liveText: document.querySelector("#live").textContent}));
+    assert.equal(afterUnauth.authFailed, false);
+    assert.equal(stillHealthy.authFailed, false);
+    assert.equal(stillHealthy.liveText, "已连接");
+    await unauth.close();
+
+    // F-45 & F-54: preserve lastLog during streaming, enforce monotonic turnId,
+    // multi-approval reachability, and stale Map/Set pruning on refresh().
+    const hygiene = await authed.evaluate(async () => {
+      const snap = {...current(), status: "thinking", revision: (current().revision || 0) + 50};
+      const id = snap.corps_id;
+      corps = [snap];
+      selected = id;
+      render(true);
+      // Seed lastLog and start an in-flight feed RPC so we can verify streaming does not clear lastLog.
+      lastLog = {turns: [{seq: 1, ts_ms: Date.now(), task: "kept-task", full_task: "kept-task", summary: "kept-answer", full_text: "kept-answer"}]};
+      lastLogKey = [id, snap.session_id, "tail_turns"].join(":");
+      const origFetch = window.fetch;
+      let releaseFeed;
+      window.fetch = (url, init) => {
+        if (url.startsWith("/api/corps/")) return new Promise(r => { releaseFeed = r; });
+        return origFetch(url, init);
+      };
+      const inflight = feed({...snap, revision: snap.revision + 1});
+      event({type: "text_delta", corps_id: id, turn_id: 2, attempt: 1, text: "turn2"});
+      // Out-of-order older turn_id=1 must be ignored (F-54).
+      event({type: "text_delta", corps_id: id, turn_id: 1, attempt: 1, text: "stale-turn1"});
+      const duringInflightHtml = document.querySelector(".feed").textContent;
+      releaseFeed(new Response(JSON.stringify(lastLog)));
+      await inflight;
+
+      // Multi-approval reachability after dismissing both approvals (F-54).
+      const twoApprovals = [
+        {approval_id: "ap_1", actor: id, tool_name: "shell", audit_reason: "r1", arguments: {}},
+        {approval_id: "ap_2", actor: id, tool_name: "edit_file", audit_reason: "r2", arguments: {}},
+      ];
+      corps = [{...snap, pending_approvals: twoApprovals}];
+      dismissed.add("ap_1");
+      dismissed.add("ap_2");
+      approvals(true);
+      const firstOpen = activeDialog;
+      approvals(true, true);
+      const secondOpen = activeDialog;
+      document.querySelector("#decision").close();
+
+      // Stale Map/Set pruning on refresh() (F-54).
+      events.set("ghost-corps", [{type: "x", label: "x", ts_ms: 1}]);
+      deltas.set("ghost-corps", {turn_id: 1, attempt: 1, text: "x"});
+      drafts.set("ghost-corps", {text: "x", urgent: false});
+      dismissed.add("stale_ap");
+      window.fetch = (url, init) => url === "/api/corps"
+        ? Promise.resolve(new Response(JSON.stringify({root: snap.root, corps: [{...snap, pending_approvals: []}]})))
+        : origFetch(url, init);
+      await refresh();
+      return {
+        keptHistoryDuringStream: duringInflightHtml.includes("kept-answer"),
+        streamKeptNewTurn: duringInflightHtml.includes("turn2") && !duringInflightHtml.includes("stale-turn1"),
+        firstOpen,
+        secondOpen,
+        prunedEvents: !events.has("ghost-corps"),
+        prunedDeltas: !deltas.has("ghost-corps"),
+        prunedDrafts: !drafts.has("ghost-corps"),
+        prunedDismissed: !dismissed.has("stale_ap"),
+      };
+    });
+    assert.deepEqual(hygiene, {
+      keptHistoryDuringStream: true,
+      streamKeptNewTurn: true,
+      firstOpen: "ap_1",
+      secondOpen: "ap_2",
+      prunedEvents: true,
+      prunedDeltas: true,
+      prunedDrafts: true,
+      prunedDismissed: true,
+    });
+  } finally {
+    await ctx.close();
+  }
+}
+
 async function run() {
   const errors = [];
   const browser = await chromium.launch({
@@ -78,6 +185,7 @@ async function run() {
   });
   try {
     await streamOrdering(browser);
+    await authChannelAndStateHygiene(browser);
     const page = await browser.newPage({viewport: {width: 1450, height: 960}});
     page.setDefaultTimeout(5000);
     page.on("pageerror", error => errors.push(error.message));
