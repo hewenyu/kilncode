@@ -155,6 +155,36 @@
       "round": 4,
       "command": "python3 tests/kernel.py build/kilncode -v Kernel.test_misreported_token_usage_does_not_disable_compaction",
       "expectOutput": "test_misreported_token_usage_does_not_disable_compaction"
+    },
+    {
+      "id": "v1-rollback-integration",
+      "round": 5,
+      "command": "python3 tests/rollback.py build/kilncode -v",
+      "expectOutput": "test_umask_0077_crlf_patch_and_symlink_pending"
+    },
+    {
+      "id": "v1-scans-integration",
+      "round": 5,
+      "command": "python3 tests/scans.py build/kilncode -v",
+      "expectOutput": "test_concurrent_edit_in_vendor_and_env_example"
+    },
+    {
+      "id": "v1-sessions-integration",
+      "round": 5,
+      "command": "python3 tests/sessions.py build/kilncode -v",
+      "expectOutput": "test_reconcile_restores_board_and_midturn_mail_cursors"
+    },
+    {
+      "id": "v1-protocols-integration",
+      "round": 5,
+      "command": "python3 tests/protocols.py build/kilncode -v",
+      "expectOutput": "test_http_408_retries_501_permanent_and_refusal_error"
+    },
+    {
+      "id": "v1-wave-recovery-integration",
+      "round": 5,
+      "command": "python3 tests/wave_recovery.py build/kilncode -v",
+      "expectOutput": "test_daemon_ignores_notification_and_handles_large_request"
     }
   ],
   "blockers": [],

@@ -1,7 +1,9 @@
 #include "corps/commander.hpp"
 #include <algorithm>
+#include <charconv>
 #include <iostream>
 #include <poll.h>
+#include <sstream>
 
 namespace kilncode {
 void Corps::emit(const Json& event) {
@@ -125,7 +127,7 @@ Json Corps::control(const Json& req) {
     if (op == "snapshot") return meta_;
     if (op == "tail_turns")
         return {{"turns", tail_turns(log_->events(), std::clamp(req.value("limit", 5), 1, 50))}};
-    if (op == "changes" || op == "file_changes")
+    if (op == "changes")
         return {{"changes", journal_view(cfg_.paths, opt_.id, 40)}};
     if (op == "switch_model" || op == "set_reasoning") return switch_route(req);
     if (op == "resolve_approval") {
@@ -220,5 +222,176 @@ void Corps::finish() {
     meta_["active_units"] = Json::array();
     refresh(false);
     emit({{"type", "offline"}, {"corps_id", opt_.id}, {"status", meta_.at("status")}});
+}
+
+namespace {
+std::string next_word(std::istringstream& in) {
+    std::string word;
+    in >> word;
+    return word;
+}
+std::string rest_line(std::istringstream& in) {
+    std::string line;
+    std::getline(in, line);
+    return trim(line);
+}
+void show_levels(const Settings& settings, const std::string& role) {
+    if (role != "commander" && role != "executor")
+        throw Error("role must be commander or executor");
+    auto m = settings.active(role);
+    std::cerr << "  " << role << " · " << m.name << "  ";
+    if (!m.reasoning.supported()) std::cerr << "无思考档位";
+    for (auto& option : m.reasoning.levels)
+        std::cerr << (m.reasoning_level == option.id ? "● " : "○ ") << printable(option.label)
+                  << " [" << option.id << "]  ";
+    if (m.reasoning.is_fixed()) std::cerr << "锁定";
+    std::cerr << "\n";
+}
+template <class T>
+T parse_positive_uint(const std::string& arg, const std::string& error_msg) {
+    if (arg.empty() || arg.find_first_not_of("0123456789") != arg.npos) throw Error(error_msg);
+    T value = 0;
+    auto [ptr, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), value);
+    if (ec != std::errc{} || ptr != arg.data() + arg.size() || value < 1) throw Error(error_msg);
+    return value;
+}
+} // namespace
+
+bool Corps::command(const std::string& line) {
+    if (!line.starts_with('/') && !line.starts_with('@')) return false;
+    std::istringstream input(line);
+    auto cmd = next_word(input);
+    if (cmd == "/help") {
+        std::cerr << R"(  /models                            查看模型池与合法档位
+  /use commander|executor 模型 [档位]   热切换，不影响进行中的请求
+  /effort commander|executor [档位]    查看或调整思考等级
+  /compact   /reload   /plugins       压缩上下文与重载插件
+  /corps [--all]   /status 代号        项目兵团与跨项目状态
+  /swarm 目标                         并行派工
+  @代号 指令   /urgent 代号 指令        普通或紧急协作
+  /msg 代号 留言   /inbox              留言与收件箱
+  /claim 路径…    /post 消息   /board  防区与战情板
+  /pause [代号]   /resume [代号]       暂停或恢复
+  /abort 代号                          中止对方当前操作
+  /stats   /scripts [关键词]  /show    复盘
+  /context [步骤]   /candidates        模型输入与重复脚本
+  /journal [代号]   /rollback [轮次]   变更账本与回滚
+  /forge 哈希 插件名  /clean [代号]    生成插件与清理离线历史
+  /quit   /exit                       退出
+)";
+    } else if (cmd == "/models") {
+        for (auto role : {"commander", "executor"}) {
+            std::cerr << role << "\n";
+            for (const auto& item : cfg_.choices(role))
+                std::cerr << "  " << printable(item.value("profile", "")) << "  "
+                          << printable(item.value("model", "")) << "  "
+                          << printable(dump(item.at("levels"))) << "\n";
+        }
+    } else if (cmd == "/effort" || cmd == "/use") {
+        auto role = next_word(input);
+        if (cmd == "/effort" && role.empty()) {
+            show_levels(cfg_, "commander");
+            show_levels(cfg_, "executor");
+            return true;
+        }
+        Json req = {{"op", cmd == "/use" ? "switch_model" : "set_reasoning"}, {"role", role}};
+        if (cmd == "/use") req["profile"] = next_word(input);
+        auto level = next_word(input);
+        if (!level.empty()) req["reasoning_level"] = level;
+        if (!next_word(input).empty()) throw Error("unexpected routing argument");
+        if (cmd == "/effort" && level.empty())
+            show_levels(cfg_, role);
+        else
+            switch_route(req);
+    } else if (cmd == "/compact") {
+        std::cerr << (log_->compact(true) ? "已追加压缩锚点。" : "还没有可压缩的对话。") << "\n";
+        refresh();
+        render_status(meta_);
+    } else if (cmd == "/reload" || cmd == "/plugins") {
+        if (cmd == "/reload") plugins_.reload();
+        std::cerr << "插件  " << printable(dump(plugins_.list())) << "\n";
+    } else if (cmd == "/corps" || cmd == "/board") {
+        if (cmd == "/corps") show_status(discover(cfg_.paths, next_word(input) == "--all"), false);
+        auto board = lines(cfg_.paths.space / "blackboard.jsonl");
+        if (board.size() > 8) board.erase(board.begin(), board.end() - 8);
+        for (auto& entry : board)
+            std::cout << "  @" << printable(entry.value("actor", "")) << "  "
+                      << printable(one_line(entry.value("content", ""), 300)) << "\n";
+    } else if (cmd == "/status") {
+        auto id = next_word(input);
+        show_status(Json::array({id.empty() ? meta_ : find_corps(cfg_.paths, id)}), false);
+    } else if (cmd == "/post") {
+        post_board(rest_line(input));
+        std::cerr << "已发送到战情板。\n";
+    } else if (cmd == "/claim") {
+        auto globs = Json::array();
+        for (std::string pattern; input >> pattern;) {
+            if (pattern == "-") continue;
+            if (pattern.starts_with('/') || pattern.find("..") != pattern.npos)
+                throw Error("use a relative glob");
+            globs.push_back(pattern);
+        }
+        auto note = "防区变更 " + dump(globs);
+        post_board(note, "territory");
+        meta_["territory"] = globs;
+        refresh();
+        std::cerr << printable(note) << "\n";
+    } else if (cmd.starts_with('@') || cmd == "/urgent" || cmd == "/msg") {
+        auto to = cmd.starts_with('@') ? cmd.substr(1) : next_word(input);
+        auto result = send(to, rest_line(input), cmd == "/urgent" ? "urgent" : "normal",
+                           cmd == "/msg" ? "note" : "instruction");
+        std::cerr << "  → @" << printable(to)
+                  << (result.at("online") == true ? " 已送达" : " 离线，已排队") << "\n";
+    } else if (cmd == "/inbox") {
+        for (auto& e : lines(cfg_.paths.run / (opt_.id + ".inbox.jsonl")))
+            std::cerr << "  @" << printable(e.value("from", "")) << "  "
+                      << printable(e.value("content", "")) << "\n";
+    } else if (cmd == "/pause" || cmd == "/resume" || cmd == "/abort") {
+        auto to = next_word(input);
+        Json req = {{"op", "control"}, {"action", cmd == "/abort" ? "abort_tool" : cmd.substr(1)}};
+        auto result = to.empty() || to == opt_.id
+                          ? control(req)
+                          : rpc(find_corps(cfg_.paths, to).at("socket").get<std::string>(), req);
+        std::cerr << "  " << printable(dump(result)) << "\n";
+    } else if (cmd == "/rollback") {
+        auto arg = rest_line(input);
+        uint64_t turn = arg.empty() ? 0 : parse_positive_uint<uint64_t>(arg, "invalid turn ID");
+        std::cerr << "  " << printable(files_.rollback(opt_.id, turn).content) << "\n";
+    } else if (cmd == "/journal" || cmd == "/forge" || cmd == "/clean") {
+        Options query;
+        query.command = cmd.substr(1);
+        if (cmd == "/journal") {
+            auto who = next_word(input);
+            query.args.push_back(who.empty() ? opt_.id : who);
+        } else if (cmd == "/forge") {
+            auto hash = next_word(input);
+            auto name = next_word(input);
+            if (hash.empty() || name.empty() || !next_word(input).empty())
+                throw Error("use /forge <command hash> <plugin name>");
+            query.args = {hash, name};
+        } else {
+            auto who = next_word(input);
+            if (!who.empty()) {
+                if (who == opt_.id) throw Error("cannot clean the active corps");
+                query.args.push_back(who);
+            }
+        }
+        history(cfg_, query);
+    } else if (cmd == "/stats" || cmd == "/scripts" || cmd == "/show" || cmd == "/context" ||
+               cmd == "/candidates") {
+        Options query;
+        query.command = cmd.substr(1);
+        if (cmd == "/context" || cmd == "/show") query.args.push_back(opt_.id);
+        if (cmd == "/context") {
+            auto arg = rest_line(input);
+            if (!arg.empty())
+                query.step = parse_positive_uint<int>(arg, "expected positive step integer");
+        }
+        if (cmd == "/scripts") query.args.push_back(rest_line(input));
+        history(cfg_, query);
+    } else
+        throw Error("unknown command; see /help");
+    std::cout.flush();
+    return true;
 }
 } // namespace kilncode

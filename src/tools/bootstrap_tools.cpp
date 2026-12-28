@@ -432,7 +432,9 @@ Result ToolDispatcher::dispatch(const Json& call) {
         }
         result.content = corps_.cfg_.clean(result.content + note);
         if (result.content.size() > output_limit && Json::accept(result.content)) {
-            result.content = dump({{"truncated", true}, {"preview", clip(result.content, 3000)}});
+            result.content = dump({{"truncated", true},
+                                   {"bytes", result.content.size()},
+                                   {"preview", clip(result.content, 16384)}});
         }
         result.content = clip(result.content);
         return result;

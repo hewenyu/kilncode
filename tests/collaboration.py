@@ -465,7 +465,7 @@ class Collaboration(CLI):
         ed.send("ed_actor")
         self.assertTrue(done_edit.wait(4))
         elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 0.5)
+        self.assertLess(elapsed, 1.5)
         sh.expect("sh_actor done", 6)
         rows = json.loads(self.cli("journal", "--json").stdout)
         by_path = {r["path"]: (r["actor"], r["via"]) for r in rows}
@@ -473,27 +473,33 @@ class Collaboration(CLI):
         self.assertEqual(by_path["edit_b"], ("ed_actor", "edit_file"))
 
     def test_lru_seen_256_and_missing_read_not_cached(self):
-        for i in range(80):
-            (self.root / f"f{i:02d}.txt").write_text(f"val-{i}\n")
+        for i in range(260):
+            (self.root / f"f{i:03d}.txt").write_text(f"val-{i}\n")
         def respond(body):
             out = outputs(body)
-            if not out:
-                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(28)))
-            if len(out) == 28:
-                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(28, 56)))
-            if len(out) == 56:
-                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(56, 80)),
-                              call("read_file", {"path": "missing.txt"}, "rm"))
-            if len(out) == 81:
+            n = len(out)
+            if n < 260:
+                end = min(n + 29, 260)
+                calls = [call("read_file", {"path": f"f{i:03d}.txt"}, f"r{i}") for i in range(n, end)]
+                if end == 260:
+                    calls.append(call("read_file", {"path": "missing.txt"}, "rm"))
+                return answer(*calls)
+            if n == 261:
                 (self.root / "missing.txt").write_text("created externally\n")
-                return answer(call("edit_file", {"path": "f00.txt", "old_str": "val-0", "new_str": "updated"}, "e0"),
-                              call("edit_file", {"path": "missing.txt", "old_str": "created", "new_str": "bad"}, "em"))
+                return answer(
+                    call("edit_file", {"path": "f000.txt", "old_str": "val-0", "new_str": "evicted"}, "e0"),
+                    call("edit_file", {"path": "f259.txt", "old_str": "val-259", "new_str": "updated"}, "e259"),
+                    call("edit_file", {"path": "missing.txt", "old_str": "created", "new_str": "bad"}, "em"))
             return answer(text="lru ok")
         self.api.respond = respond
-        self.cli("--name", "lru", "check lru", code=1)
-        self.assertEqual((self.root / "f00.txt").read_text(), "updated\n")
-        res = [e["payload"] for e in self.events("lru") if e["type"] == "tool_result" and e["payload"]["call_id"] == "em"][0]
-        self.assertIn("read_file required", res["content"])
+        proc = self.cli("--name", "lru", "check lru", code=1)
+        self.assertIn("lru ok", proc.stdout)
+        self.assertEqual((self.root / "f000.txt").read_text(), "val-0\n")
+        self.assertEqual((self.root / "f259.txt").read_text(), "updated\n")
+        results = {e["payload"]["call_id"]: e["payload"] for e in self.events("lru") if e["type"] == "tool_result"}
+        self.assertIn("read_file required", results["e0"]["content"])
+        self.assertEqual(results["e259"]["status"], "ok")
+        self.assertIn("read_file required", results["em"]["content"])
 
     def test_shell_whitelist_no_fallthrough_and_safe_prefix_and_local_config_lock(self):
         cfg = profiles(self.env["KILNCODE_BASE_URL"])

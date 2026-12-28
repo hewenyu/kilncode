@@ -88,6 +88,15 @@ Paths::Paths(const fs::path& dir) {
     run = space / "run";
     sessions = space / "sessions";
 }
+Paths Paths::from_space(const fs::path& home, const fs::path& space, const fs::path& root_hint) {
+    Paths p;
+    p.home = home;
+    p.space = space;
+    p.run = space / "run";
+    p.sessions = space / "sessions";
+    p.root = root_hint.empty() ? space : root_hint;
+    return p;
+}
 void Paths::init() const {
     // A pre-existing home may contain public configuration. Keep all runtime data private.
     if (!fs::exists(home)) private_dir(home);
@@ -107,7 +116,7 @@ void check_id(std::string_view id) {
 
 std::string state_name(CorpsState state) {
     static const char* names[] = {
-        "idle", "thinking", "tool_running", "auditing", "awaiting_approval", "paused", "halted"};
+        "idle", "thinking", "tool_running", "auditing", "awaiting_approval", "halted"};
     return names[static_cast<unsigned>(state)];
 }
 

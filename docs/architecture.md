@@ -4,7 +4,7 @@
 
 ## 请求和事件
 
-`src/core` 解析工作区、模型配置、显式角色（`RoleKind`）和每个角色的选择。`src/protocol` 提供可扩展认证注册表（`auth.{hpp,cpp}`）与 libcurl multi HTTPS/JSON/SSE 传输，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障最多发出五次请求，默认间隔为 1、2、4、8 秒。认证和参数错误直接返回。自动发现和模型调用共享重试次数。管道只输出已确认的最终答复。交互终端提示失败尝试的草稿作废，网页按重试事件清除草稿。指挥官微内核按职责委托给 `ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks`。
+`src/core` 解析工作区、模型配置、显式角色（`RoleKind`）和每个角色的选择。`src/protocol` 提供可扩展认证注册表（`auth.{hpp,cpp}`）与 libcurl multi HTTPS/JSON/SSE 传输，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障最多发出五次请求，默认间隔为 1、2、4、8 秒。认证和参数错误直接返回。自动发现和模型调用共享重试次数。管道只输出已确认的最终答复。交互终端提示失败尝试的草稿作废，网页按重试事件清除草稿。指挥官微内核按职责委托给 `ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks`；交互斜杠命令分发（`Corps::command`）归入 `src/corps/control.cpp`，`src/tui/app_ui.cpp` 仅负责终端渲染与按键读取。
 
 同一用户状态目录下，每个项目由真实根路径的 SHA-256 前 16 个十六进制字符标识。Git 子目录会回溯到最近的仓库根。其他目录以启动目录为根。不会创建额外的 Git 工作树。
 

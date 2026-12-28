@@ -12,7 +12,7 @@ using Clock = std::chrono::steady_clock;
 using Pump = std::function<void()>;
 enum class PermissionMode { Full, Auto };
 enum class RoleKind { Commander, Executor, Auditor };
-enum class CorpsState { Idle, Thinking, ToolRunning, Auditing, AwaitingApproval, Paused, Halted };
+enum class CorpsState { Idle, Thinking, ToolRunning, Auditing, AwaitingApproval, Halted };
 
 struct InvalidEffort : Error {
     Json available;
@@ -57,7 +57,10 @@ struct ModelProfile {
 
 struct Paths {
     fs::path root, home, space, run, sessions;
+    Paths() = default;
     explicit Paths(const fs::path& dir);
+    static Paths from_space(const fs::path& home, const fs::path& space,
+                            const fs::path& root_hint = {});
     void init() const;
     fs::path meta(const std::string& id) const { return run / (id + ".meta.json"); }
     fs::path socket(const std::string& id) const { return run / (id + ".sock"); }

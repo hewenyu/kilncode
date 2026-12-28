@@ -19,9 +19,7 @@ class ApprovalBroker {
   public:
     ApprovalBroker(const Settings& cfg, std::string corps_id, std::string actor,
                    int unit_channel, ApprovalConsoleHooks console);
-    const Json& pending() const { return pending_; }
     bool empty() const { return pending_.empty(); }
-    bool contains(const std::string& id) const { return pending_.contains(id); }
     Json pending_array() const;
     void enqueue_external(const Json& request);
     std::string first_pending_id() const;

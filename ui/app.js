@@ -32,7 +32,6 @@ const icons = {
   file: "M14 2H5v20h14V7Zm0 0v5h5M8 12h8m-8 4h5",
   alert: "M12 3 2 21h20ZM12 9v5m0 3v.1",
   chevron: "m6 9 6 6 6-6",
-  clock: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 2",
 };
 function icon(id, size = 17) {
   return `<svg aria-hidden="true" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="${icons[id]}"/></svg>`;
@@ -55,8 +54,10 @@ const tone = s => (["halted","interrupted","error"].includes(s) ? "error"
 const status = c => !c.online && c.status !== "halted" ? "offline" : c.status;
 const chip = s => `<span class="state ${tone(s)}"><i class="dot"></i>${esc(labels[s] ?? s)}</span>`;
 const btn = (act, glyph, text, cls = "") => `<button data-action="${act}" class="btn ${cls}">${icon(glyph,15)}${text}</button>`;
-let root, corps = [], selected, scope = "all", section = "tail_turns", loading = false, refreshSeq = 0;
+let root, corps = [], selected, scope = "all", section = "tail_turns", refreshSeq = 0;
 let frameId, feedKey, activeDialog, activeToast, lastLog = "", lastFeed = "";
+let pollTimer = null, authFailed = false;
+const sseChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kiln-events:" + location.host) : null;
 const dismissed = new Set(), events = new Map(), deltas = new Map(), drafts = new Map();
 const current = () => corps.find(r => r.corps_id === selected);
 const visible = () => corps.filter(c => scope === "all" || c.root === root);
@@ -68,13 +69,32 @@ function notice(text) {
   clearTimeout(activeToast);
   activeToast = setTimeout(() => el.hidden = true, 3600);
 }
+function stopAuth() {
+  if (authFailed) return;
+  authFailed = true;
+  if (pollTimer != null) { clearInterval(pollTimer); pollTimer = null; }
+  connection(false);
+  if (sseChannel) sseChannel.postMessage({kind: "auth_failed"});
+}
+if (sseChannel) {
+  sseChannel.onmessage = (ev) => {
+    const msg = ev.data;
+    if (!msg) return;
+    if (msg.kind === "event") event(msg.data);
+    else if (msg.kind === "connection") connection(Boolean(msg.online));
+    else if (msg.kind === "auth_failed") stopAuth();
+  };
+}
 async function request(url, data) {
   const res = await fetch(url, {
     method: data ? "POST" : "GET",
     headers: {"X-Kiln-Token": token || "", ...(data ? {"Content-Type":"application/json"} : {})},
     body: data ? JSON.stringify(data) : undefined
   });
-  if (res.status === 403) throw Error("连接凭据已失效，请重新打开终端中显示的完整地址。");
+  if (res.status === 403) {
+    stopAuth();
+    throw Error("连接凭据已失效，请重新打开终端中显示的完整地址。");
+  }
   const json = await res.json();
   if (!res.ok || json.ok === false) throw Error(json.error || "操作失败");
   return json;
@@ -96,7 +116,7 @@ function renderList() {
       <em>${icon("commander",18)}</em>
       <span class="text"><strong>${esc(c.corps_id)}</strong><small>${esc(c.label || basename(c.root))}</small></span>
       ${c.pending_approvals.length ? '<span class="badge">审批</span>' : ""}
-      <i class="dot ${tone(status(c))}" title="${labels[status(c)]}"></i></button>`).join("") : "";
+      <i class="dot ${tone(status(c))}" title="${esc(labels[status(c)] || status(c))}"></i></button>`).join("") : "";
   setHTML($("#list"), group("在线", online) + group("历史", rows.filter(r => !r.online))
     || `<p class="empty">${q ? "没有匹配的兵团" : "尚无兵团"}</p>`);
 }
@@ -226,18 +246,30 @@ function renderRoutes(c) {
       : (route.auth_source || "Key");
     const option = (value, label, chosen) =>
       `<option value="${esc(value)}" ${chosen?"selected":""}>${esc(label)}</option>`;
-    setHTML($("#"+role), `<div class="row"><label for="${role}-profile">${title}</label>
-      <small>${route.protocol === "openai_responses"?"Responses":"Messages"} · ${esc(authTag)}</small></div>
-      <div class="selects">
-        <select data-role="${role}" data-field="profile" id="${role}-profile" aria-label="${title}模型" ${c.online?"":"disabled"}>
-          ${choices.map(p => option(p.profile,p.profile,p.profile===route.profile)).join("")}
-        </select>
-        <select data-role="${role}" data-field="reasoning_level" id="${role}-effort" aria-label="${title}思考等级"
-          title="${levels.length===1?"上游锁定此档位":levels.length?"思考等级":"上游未声明推理档位"}" ${c.online&&levels.length>1?"":"disabled"}>
-          ${levels.length?levels.map(id => option(id,(profile?.labels?.[id] || id)
-            + (levels.length===1?" · 固定":""),id===route.reasoning_level)).join(""):option("","无档位",true)}
-        </select>
-      </div><div class="model clip" title="${esc(route.model)}">${esc(route.model)}</div>`);
+    const routeEl = $("#"+role);
+    const routeSig = JSON.stringify({
+      online: c.online,
+      profile: route.profile,
+      level: route.reasoning_level,
+      levels,
+      choices: choices.map(p => [p.profile, p.levels])
+    });
+    const activeInRoute = routeEl && routeEl.contains(document.activeElement) && document.activeElement.tagName === "SELECT";
+    if (!activeInRoute || routeEl._routeSig !== routeSig) {
+      routeEl._routeSig = routeSig;
+      setHTML(routeEl, `<div class="row"><label for="${role}-profile">${title}</label>
+        <small>${route.protocol === "openai_responses"?"Responses":"Messages"} · ${esc(authTag)}</small></div>
+        <div class="selects">
+          <select data-role="${role}" data-field="profile" id="${role}-profile" aria-label="${title}模型" ${c.online?"":"disabled"}>
+            ${choices.map(p => option(p.profile,p.profile,p.profile===route.profile)).join("")}
+          </select>
+          <select data-role="${role}" data-field="reasoning_level" id="${role}-effort" aria-label="${title}思考等级"
+            title="${levels.length===1?"上游锁定此档位":levels.length?"思考等级":"上游未声明推理档位"}" ${c.online&&levels.length>1?"":"disabled"}>
+            ${levels.length?levels.map(id => option(id,(profile?.labels?.[id] || id)
+              + (levels.length===1?" · 固定":""),id===route.reasoning_level)).join(""):option("","无档位",true)}
+          </select>
+        </div><div class="model clip" title="${esc(route.model)}">${esc(route.model)}</div>`);
+    }
   }
   const {used,limit,compact_ratio} = c.context;
   const ratio = Math.round(used/limit*1000)/10 || 0, threshold = Math.round(compact_ratio*100);
@@ -255,8 +287,8 @@ function diff(patch) {
 function drawFeed(c, log) {
   let html = "";
   const latest = deltas.get(c.corps_id);
-  if (latest && c.status==="thinking" && (section==="events" || section==="tail_turns"))
-    html += `<article class="stream"><small>正在输出</small><p>${esc(latest)}</p></article>`;
+  if (latest && latest.text && c.status==="thinking" && (section==="events" || section==="tail_turns"))
+    html += `<article class="stream"><small>正在输出</small><p>${esc(latest.text)}</p></article>`;
   if (section === "tail_turns") {
     html += (log.turns||[]).slice().reverse().map(t => `<article>
       <div class="row"><span class="eyebrow">#${fmt(t.seq)}</span><time>${stamp(t.ts_ms)}</time></div>
@@ -284,7 +316,7 @@ async function feed(c, force = false) {
   setHTML($(".tabs"), Object.entries(tabs).map(([key,label]) =>
     `<button role="tab" data-tab="${key}" aria-selected="${section===key}">${label}</button>`).join(""));
   if (section === "events") { drawFeed(c, {}); return; }
-  const key = [c.corps_id,c.session_id,section,c.seq,c.status].join(":");
+  const key = [c.corps_id,c.session_id,section,c.seq,c.revision,c.status].join(":");
   if (!force && feedKey===key) {
     if (lastLog) drawFeed(c, lastLog);
     return;
@@ -367,8 +399,8 @@ function mergeSnapshot(previous, incoming, fromList) {
   return newer > 0 || (newer === 0 && fromList) ? incoming : previous;
 }
 async function refresh(force = false) {
+  if (authFailed) return;
   const seq = ++refreshSeq;
-  loading = true;
   try {
     const data = await request("/api/corps");
     if (seq !== refreshSeq) return;
@@ -378,7 +410,7 @@ async function refresh(force = false) {
     corps = data.corps.map(row => mergeSnapshot(previous.get(row.corps_id), row, true)).sort(byRecent);
     if (selected === undefined || (selected !== null && !current())) {
       const first = corps.find(c => c.online && c.root === root) || corps[0];
-      selected = first?.corps_id;
+      selected = first ? first.corps_id : null;
     }
     render(force || section==="board");
   } catch (err) {
@@ -386,8 +418,6 @@ async function refresh(force = false) {
     connection(false);
     if (!root) $("#view").innerHTML = `<div class="alert error">${esc(err.message)}</div>`;
     else if (force) notice(err.message);
-  } finally {
-    if (seq === refreshSeq) loading = false;
   }
 }
 function event(e) {
@@ -399,7 +429,18 @@ function event(e) {
     if (e.status !== "thinking") deltas.delete(id);
     render();
   } else if (e.type === "text_delta") {
-    deltas.set(id, ((deltas.get(id)||"")+e.text).slice(-3000));
+    const turnId = e.turn_id ?? null;
+    const attempt = e.attempt ?? 1;
+    const prev = deltas.get(id);
+    let nextText = e.text || "";
+    if (prev) {
+      const sameTurn = turnId == null || prev.turn_id == null || prev.turn_id === turnId;
+      if (sameTurn) {
+        if (attempt < prev.attempt) return;
+        if (attempt === prev.attempt) nextText = (prev.text + nextText).slice(-3000);
+      }
+    }
+    deltas.set(id, {turn_id: turnId ?? prev?.turn_id ?? null, attempt, text: nextText.slice(-3000)});
     if (id===selected && current()) drawFeed(current(),lastLog||{});
   } else if (e.type === "offline" || e.type === "subscribed") {
     refresh();
@@ -416,17 +457,20 @@ function event(e) {
     list.unshift({label, type:e.type, ts_ms:e.ts_ms || Date.now()});
     events.set(id, list.slice(0,60));
     if (id===selected && section==="events" && current()) drawFeed(current(),{});
-    if (e.type==="approval_requested" || e.type==="approval_resolved") refresh();
+    if (e.type==="approval_requested" || e.type==="approval_resolved" ||
+        (e.type==="blackboard" && section==="board")) refresh();
   }
 }
-async function subscribe() {
+async function subscribeLoop() {
   for (;;) {
+    if (authFailed) return;
     let delay = 50;
     try {
       const res = await fetch("/api/events", {headers:{"X-Kiln-Token":token || ""}});
-      if (res.status===403) return;
+      if (res.status===403) { stopAuth(); return; }
       if (!res.ok) throw Error();
       connection(true);
+      if (sseChannel) sseChannel.postMessage({kind: "connection", online: true});
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = "";
       for (;;) {
@@ -434,13 +478,28 @@ async function subscribe() {
         if (done) break;
         const chunks = (pending+value).split("\n\n");
         pending = chunks.pop();
-        for (const chunk of chunks) if (chunk.startsWith("data: ")) event(JSON.parse(chunk.slice(6)));
+        for (const chunk of chunks) {
+          if (!chunk.startsWith("data: ")) continue;
+          let parsed;
+          try { parsed = JSON.parse(chunk.slice(6)); } catch { continue; }
+          event(parsed);
+          if (sseChannel) sseChannel.postMessage({kind: "event", data: parsed});
+        }
       }
     } catch {
+      if (authFailed) return;
       connection(false);
+      if (sseChannel) sseChannel.postMessage({kind: "connection", online: false});
       delay = 900;
     }
     await new Promise(r => setTimeout(r, delay));
+  }
+}
+function subscribe() {
+  if (navigator.locks && navigator.locks.request) {
+    navigator.locks.request("kiln-sse:" + location.host, () => subscribeLoop());
+  } else {
+    subscribeLoop();
   }
 }
 function detail(title, html) {
@@ -450,7 +509,9 @@ function detail(title, html) {
   d.showModal();
 }
 function inspect(c, index) {
+  if (!c) return;
   const u = index != null ? (c.active_units.length ? c.active_units : c.last_units)[index] : c;
+  if (!u) return;
   const m = u.routing?.commander || u;
   const state = u === c ? status(c) : u.status;
   detail(u.actor || u.corps_id, `${chip(state)} <code>${esc(m.profile)} / ${esc(m.reasoning_level || "无档位")}</code>
@@ -466,6 +527,7 @@ document.addEventListener("click", async ev => {
   const c = current();
   if (peer) return select(peer);
   if (tab) {
+    if (!c) return;
     section = tab;
     feedKey = "";
     return feed(c);
@@ -548,7 +610,7 @@ document.addEventListener("change", async ev => {
     const result = await rpc(selected,op,{role,[field]:select.value});
     notice(result.adjusted ? "已自动对齐思考等级 · "+(result.reasoning_level||"无档位") : "配置已更新，将在下一次请求生效");
   } catch (err) { notice(err.message); }
-  finally { row._content = ""; await refresh(true); }
+  finally { select.disabled = false; row._content = ""; row._routeSig = ""; await refresh(true); }
 });
 document.addEventListener("submit", async ev => {
   ev.preventDefault();
@@ -567,4 +629,4 @@ document.addEventListener("submit", async ev => {
 });
 refresh();
 subscribe();
-setInterval(() => refresh(), 3000);
+pollTimer = setInterval(() => { if (!authFailed) refresh(); }, 3000);
