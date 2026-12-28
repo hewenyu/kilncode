@@ -21,6 +21,7 @@ const binDst = join(outDir, "bin", "kilncode.js");
 copyFileSync(join(repoRoot, "npm", "bin", "kilncode.js"), binDst);
 chmodSync(binDst, 0o755);
 copyFileSync(join(repoRoot, "README.md"), join(outDir, "README.md"));
+copyFileSync(join(repoRoot, "README.zh-CN.md"), join(outDir, "README.zh-CN.md"));
 copyFileSync(join(repoRoot, "THIRD_PARTY.md"), join(outDir, "THIRD_PARTY.md"));
 
 const manifest = {

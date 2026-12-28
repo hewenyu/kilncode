@@ -1,7 +1,7 @@
 # Agent Note: macOS 原生依赖收敛、APFS 大小写保护与 Kiln 多平台发布
 
 Status: implemented
-Touches: AGENTS.md, CMakeLists.txt, src/core/workspace.cpp, src/harness/**, tests/**, tools/verify-v1.mjs, npm/**, .kiln/**, .github/workflows/verify.yml, README.md, THIRD_PARTY.md, docs/architecture.md
+Touches: AGENTS.md, CMakeLists.txt, src/core/workspace.cpp, src/harness/**, tests/**, tools/verify-v1.mjs, npm/**, .kiln/**, .github/workflows/verify.yml, README.md, README.zh-CN.md, THIRD_PARTY.md, docs/architecture.md
 
 ## Problem
 

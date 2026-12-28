@@ -1,38 +1,73 @@
-# <img src="docs/assets/kilncode.svg" alt="kilncode" width="207">
+<div align="center">
 
-用 C++20 写的终端编程助手。你可以在一个项目里同时启动几个兵团，也可以分别打开 CI、CD 项目，再用第三个终端查看进展、分派任务。每个指挥官都有自己的上下文，可以在原目录并发派出一次性执行者。
+<img src="docs/assets/kilncode.svg" alt="kilncode" width="207" />
 
-先让模型用读文件、改文件和 Shell 做事。使用一段时间后，从真实会话里找反复出现的命令，把值得保留的流程生成插件。
+**English** · [简体中文](README.zh-CN.md)
 
-## 安装
+**A C++20 terminal coding agent with multi-corps coordination, in-place parallel waves, and crash-safe rollback.**
 
-### 通过 npm 安装（推荐）
+[![Latest Release](https://img.shields.io/github/v/release/hewenyu/kilncode?sort=semver&style=flat-square)](https://github.com/hewenyu/kilncode/releases/latest)
+[![npm](https://img.shields.io/npm/v/%40yuebanlaosiji%2Fkilncode?style=flat-square)](https://www.npmjs.com/package/@yuebanlaosiji/kilncode)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20WSL-0969da?style=flat-square)](#installation)
 
-支持 macOS（Apple Silicon / Intel）和 Linux（x86_64 / arm64），需要 Node.js 18+：
+</div>
+
+KilnCode runs one or more independent coding commanders directly in your terminal. Start multiple commanders inside the same repository, or open separate CI and CD projects and inspect or dispatch work from a third terminal—without extra Git worktrees or background daemons.
+
+Let models work with built-in file reading, versioned file editing, and shell tools first. Over time, mine repeated commands from your real session logs and forge them into personal plugins.
+
+## Highlights
+
+- **Multi-corps coordination without inference overhead**: Each commander owns an isolated Unix domain socket, inbox, and session log. Query status across workspaces locally with `/corps --all` and `/status`, or exchange durable messages and instructions via `@corps` and `/msg`.
+- **Two-level parallel waves in one directory**: Dispatch parallel one-shot executors (`/swarm` / `spawn_unit`) that collaborate inside a wave without creating extra Git worktrees. Restrict members to exact file paths or leave them unrestricted under CAS version checks.
+- **Versioned edits and crash-safe rollback**: Built-in edits require `read_file` first and check nanosecond mtime and SHA-256 under per-path locks. Every managed and scanned change is journaled so `kilncode rollback` can undo a turn or a specific worker safely.
+- **Cross-protocol sessions and explicit reasoning levels**: Switch live between OpenAI Responses and Anthropic Messages over one canonical local JSONL log, with per-profile reasoning levels, extensible auth, and Fly.io Sprite Connectors support.
+- **Two permission modes and embedded web console**: Choose `full` or `auto` (whitelist + independent model auditor + first-wins terminal/web approval before acquiring resource leases). Run `kilncode ui` for a loopback-only browser dashboard.
+- **Forge plugins from real history**: Cluster repeated shell commands across commander and executor archives (`kilncode candidates`), generate reviewed tool plugins (`kilncode forge`), and hot-reload with `/reload`.
+
+## Installation
+
+### Install via npm or npx (Recommended)
+
+Supports **macOS** (Apple Silicon / Intel) and **Linux** (`x86_64` / `arm64`). Requires Node.js 18+. On Windows, run inside WSL.
 
 ```sh
 npm install -g @yuebanlaosiji/kilncode
 kilncode --version
 ```
 
-也可以免安装直接运行：
+Or run directly without a global install:
 
 ```sh
 npx @yuebanlaosiji/kilncode --help
 ```
 
-### 下载预编译二进制
+### Install via curl
 
-从 [GitHub Releases](https://github.com/hewenyu/kilncode/releases/latest) 下载对应平台的单文件二进制（`kilncode-darwin-arm64`、`kilncode-darwin-amd64`、`kilncode-linux-arm64`、`kilncode-linux-amd64`），核对 `SHA256SUMS` 后赋予执行权限：
+Download the prebuilt binary for your platform from [GitHub Releases](https://github.com/hewenyu/kilncode/releases/latest) and verify its SHA-256 checksum against `SHA256SUMS`:
 
 ```sh
-chmod +x kilncode-darwin-arm64
-mv kilncode-darwin-arm64 "$HOME/.local/bin/kilncode"
+os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+arch="$(uname -m)"
+case "$arch" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; esac
+asset="kilncode-${os}-${arch}"
+base="https://github.com/hewenyu/kilncode/releases/latest/download"
+mkdir -p "$HOME/.local/bin"
+tmpdir="$(mktemp -d)"
+curl -fsSL "$base/$asset" -o "$tmpdir/$asset"
+curl -fsSL "$base/SHA256SUMS" -o "$tmpdir/SHA256SUMS"
+(cd "$tmpdir" && grep "  ${asset}\$" SHA256SUMS | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -))
+install -m 0755 "$tmpdir/$asset" "$HOME/.local/bin/kilncode"
+rm -rf "$tmpdir"
+export PATH="$HOME/.local/bin:$PATH"
+kilncode --version
 ```
 
-### 从源码编译
+> **macOS note**: Installing via `npm`, `npx`, or `curl` does not attach browser quarantine attributes, so the binary runs immediately with no Gatekeeper prompt. If you manually download a binary in Safari or Chrome, clear quarantine once with `xattr -d com.apple.quarantine kilncode-darwin-*`. Linux prebuilt binaries target glibc >= 2.36 (Debian 12+, Ubuntu 24.04+, Fedora, Arch) and system `libcurl.so.4` / `libcrypto.so.3`.
 
-需要 Linux 或 macOS、支持 C++20 的编译器和 CMake 3.25+；Linux 另需 libcurl、OpenSSL 和 nlohmann/json。下列命令适用于 Ubuntu 24.04 或 Debian 12+。
+### Build from Source
+
+Requires Linux or macOS, a C++20 compiler, and CMake 3.25+. Linux also needs `libcurl`, OpenSSL, and `nlohmann/json` (example for Ubuntu 24.04 / Debian 12+):
 
 ```sh
 sudo apt-get install -y g++ cmake ninja-build libcurl4-openssl-dev libssl-dev nlohmann-json3-dev python3
@@ -45,11 +80,13 @@ cmake --install build --prefix "$HOME/.local" --strip
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-macOS 只需安装 Xcode 命令行工具和 CMake（`brew install cmake ninja`），无需额外安装 OpenSSL 或 nlohmann/json：SHA-256 使用系统 CommonCrypto，缺失系统头文件时 CMake 会自动下载已固定摘要的 nlohmann/json、FTXUI 和 cpp-httplib。Python 只用于测试和 Python 插件，图形控制台随可执行文件一起安装。
+On macOS, Xcode Command Line Tools and CMake (`brew install cmake ninja`) are enough—no Homebrew OpenSSL or `nlohmann-json` needed. SHA-256 uses Apple's system CommonCrypto, and CMake automatically fetches hash-pinned `nlohmann/json`, FTXUI, and cpp-httplib when system headers are absent. Python is only required for tests and Python plugins; the embedded web UI compiles directly into the binary.
 
-## 第一次使用
+## Quick Start
 
-默认使用 `https://2api.i6dc.com` 和 `deepseek-v4.1-flash`。优先读取 `KILNCODE_API_KEY`，未设置时自动回退至 `ANTHROPIC_AUTH_TOKEN`（地址也兼容 `KILN_BASE_URL`）。同时支持手动填写任意 URL/API Key/自定义请求头，以及 Fly.io Sprite Connectors 免密网关，见[认证与模型配置](docs/configuration.md)。在可信项目目录里运行下列命令。用隐藏输入读取密钥，避免它进入终端命令历史。
+By default KilnCode uses `https://2api.i6dc.com` and `deepseek-v4.1-flash`. It reads `KILNCODE_API_KEY` first and falls back to `ANTHROPIC_AUTH_TOKEN` when unset (`KILN_BASE_URL` is also recognized). Custom endpoints, auth headers/query parameters, and Fly.io Sprite Connectors are documented in [Configuration & Auth](docs/configuration.md) and [defaults.json](config/defaults.json).
+
+Run the following inside a trusted project directory (using hidden input so your key stays out of shell history):
 
 ```sh
 read -rs KILNCODE_API_KEY
@@ -58,20 +95,20 @@ kilncode models
 kilncode --name dev --mode auto
 ```
 
-**不指定权限时默认使用 `full`。** 这会直接执行模型的写入、Shell 和协作指令。`auto` 对白名单外操作调用独立审核模型，审核拒绝或不可用时再请你裁决。两种模式都使用当前系统用户权限，项目配置与插件必须可信。密钥放在环境变量中，别把密钥写进配置或对话。
+**When `--mode` is omitted, KilnCode defaults to `full`**, executing file writes, shell commands, and peer instructions directly. In `auto` mode, actions outside the whitelist go to an independent auditor model and fall back to interactive approval if rejected or unavailable. Both modes run with your current OS user privileges—only run KilnCode in trusted workspaces and keep credentials in environment variables, never in configs or prompts.
 
-在会话里直接输入任务，例如“读一下构建配置，定位第一个失败测试，修复后重新跑”。也可以单次调用。
+Type tasks directly in the TUI, or invoke one-shot runs from the command line:
 
 ```sh
 kilncode --commander flash-messages --commander-effort high \
-  --executor flash --executor-effort low "检查刚才的修改并运行相关测试"
+  --executor flash --executor-effort low "Inspect recent edits and run the relevant tests"
 kilncode ls --all
 kilncode resume dev
 ```
 
-### 两层协作
+## Multi-Corps & Parallel Waves
 
-用三个终端分别启动。`-C` 后的路径换成本机项目目录。多个终端也能使用同一目录。
+Launch three terminals pointing at different (or the same) project directories:
 
 ```sh
 kilncode -C ~/src/ci --name ci --mode auto
@@ -79,27 +116,35 @@ kilncode -C ~/src/cd --name cd --mode auto
 kilncode -C ~/src/ci --name hub --mode auto
 ```
 
-在 `hub` 中输入以下指令。前三条只读本机状态，不调用模型。`@ci` 会让对方按自己的权限模式处理并回复。`/msg` 只留消息，离线时会排队。
+In `hub`, inspect state locally without calling a model, dispatch instructions, or leave queued notes:
 
 ```text
 /corps --all
 /status ci
 /status cd
-@ci 这轮构建生成的制品名是什么？
-/msg cd 等 CI 确认制品名后再发布
+@ci What artifact name did this build produce?
+/msg cd Wait for CI to confirm the artifact name before publishing
 ```
 
-在任意一个终端内输入 `/swarm 并行检查构建、测试、文档，分别写入三个报告文件，最后汇总`。指挥官可在同一波里派出多名执行者，默认最多四名。执行者可在这一波内互相留言，不能继续派工。任务结束后只留下归档与变更账本。
+In any terminal, run a parallel wave inside the current workspace (default limit: 4 concurrent executors):
+
+```text
+/swarm Check build, tests, and docs in parallel, write three reports, then summarize
+```
+
+Executors can message peers within their wave, cannot delegate further, and leave structured reports and file journals when done.
+
+Launch the local-only browser console at any time:
 
 ```sh
 kilncode ui
 ```
 
-打开该命令打印的本机地址，即可查看所有项目、各兵团的执行者与文件变更，切换模型和思考档位，处理审批或续接历史兵团。地址带有本次控制凭据，请勿转发。关闭浏览器不会关闭后台兵团。
+Open the printed loopback URL (which contains a per-run token—do not share it) to monitor projects, active waves, and diffs, switch models or reasoning levels, resolve approvals, or resume offline commanders. Closing the browser leaves running commanders untouched.
 
-### 模型与思考等级
+## Models, Reasoning & Plugins
 
-`flash` 走 OpenAI Responses，`flash-messages` 走 Anthropic Messages。它们是同一模型的两个独立配置。每个模型只提供自己声明的档位，支持自定义名称、锁定单档或完全不传推理参数。
+`flash` uses OpenAI Responses and `flash-messages` uses Anthropic Messages. Each profile declares only the reasoning levels supported upstream, including custom labels, locked single-level profiles, or profiles with no reasoning payload:
 
 ```text
 /models
@@ -109,9 +154,9 @@ kilncode ui
 /compact
 ```
 
-切换模型时保留同名档位，否则采用新模型默认档。无档位时清空选择。可用等级以配置表为准。参见[模型配置与协议](docs/configuration.md)和[内置配置](config/defaults.json)。
+Switching profiles preserves a matching level ID or selects the target profile's default.
 
-### 从会话生成工具
+Mine repeated shell commands from commander and executor history and turn them into personal plugins:
 
 ```sh
 kilncode sessions
@@ -119,20 +164,29 @@ kilncode stats
 kilncode scripts
 kilncode context dev --step 2
 kilncode candidates
-read -r HASH  # 粘贴上一步选中的命令哈希，回车
+read -r HASH  # paste a command hash from the previous step
 kilncode forge "$HASH" check_project
 ```
 
-`candidates` 合并当前项目的主会话和执行者归档，按完整命令分组，列出重复出现的命令。`forge` 只生成脚本和清单，不执行。检查 `~/.kilncode/plugins/check_project/` 后，在运行中的 TUI 输入 `/reload`。详见[插件示例](docs/plugins.md)。
+`forge` generates `~/.kilncode/plugins/check_project/` without executing it. Review the generated script, then run `/reload` inside an active TUI. See [Plugins & Hooks](docs/plugins.md).
 
-### 遇到冲突或中断
+## Recovery & Rollback
 
-- 用 `kilncode journal dev` 核对当前会话的变更和补丁。`kilncode rollback dev` 撤销最近一轮尚未回滚的修改，也可以指定 `dev/wave-01/unit-1` 与轮次号。文件版本已变化、旧内容无法确认时会拒绝覆盖。若撤销中断，排除错误后按提示重试该轮，只处理未完成的文件。净改动为零的轮次显示撤销 0 个文件，下次默认回滚会继续向前。
-- `kilncode clean dev` 只清理离线会话。重新使用 `dev` 不会撤销上一代的文件。用 `kilncode journal --json` 查看项目历史。旧版未标记会话的记录仅供查阅，续接后的新修改可以回滚。
-- 若内置编辑报告 `journal pending`，先修复状态目录的写入问题，再运行 `kilncode journal --json`。程序会核对磁盘内容并补记已完成的修改。若文件又被改动，保留现场并手动核对，避免直接重试。
-- 内置编辑工具写前检查修改时间和 SHA-256。已有文件必须先读。给执行者分配具体的 `files` 后会限制其写入路径并移除 Shell。同一工作区内依靠扫描记账的 Shell 和可写插件会排队执行，内置编辑仍可并行。外部编辑器仍可能造成逻辑冲突，建议给并行修改划分文件并由指挥官复查。
-- 若编辑报告 `post_file_edit` 失败且 `changed=true`，先核对已经保存的文件，只处理失败的后置步骤。不要直接重复写入。
-- 上游断流、超时、429 或 5xx 最多尝试五次。指挥官失败后会保存现场并停机，不自动换模型。用 `kilncode resume dev` 续接，必要时显式指定 `--commander`。
-- 会话、补丁和文件快照保存在 `~/.kilncode/workspaces/`，可能含你的源码、命令和工具输出。分享前先检查内容。
+- Use `kilncode journal dev` to review diffs and `kilncode rollback dev` (or specify `dev/wave-01/unit-1` and a turn ID) to undo the latest unrolled turn. Rollback refuses to overwrite files whose version changed or whose pre-image cannot be verified; interrupted rollbacks can be safely retried to finish only remaining paths.
+- `kilncode clean dev` removes offline sessions without undoing files. Reusing a corps name never rolls back a prior generation.
+- If a managed edit reports `journal pending`, fix state-directory permissions and run `kilncode journal --json` to reconcile disk state against the pending record before retrying.
+- Built-in edits verify mtime and SHA-256 before writing. Assigning `files` to an executor restricts writes to those exact paths and removes the shell tool. Scan-tracked shell and writable plugins serialize per workspace while managed edits remain concurrent.
+- If `post_file_edit` fails with `changed=true`, inspect the already-saved file and handle only the failed hook step rather than repeating the write.
+- Retryable upstream failures (stream drop, timeout, 429, 5xx) attempt up to five times, then halt cleanly without silently switching models. Resume with `kilncode resume dev` (optionally overriding `--commander`).
+- Session logs, patches, and file snapshots live under `~/.kilncode/workspaces/` and may contain source code and tool output—review before sharing.
 
-更多细节见[实现边界与测试](docs/architecture.md)、[控制接口](docs/control.md)、[需求原文](docs/requirements.md)和[第三方声明](THIRD_PARTY.md)。
+## Documentation
+
+| Topic | Document |
+| --- | --- |
+| Implementation boundaries, storage & testing | [Architecture & Testing](docs/architecture.md) |
+| Model profiles, reasoning levels, auth & permissions | [Configuration & Auth](docs/configuration.md) · [Built-in Defaults](config/defaults.json) |
+| Local UDS RPC, streaming events & dashboard API | [Control Plane](docs/control.md) |
+| Writing tools, hooks, presets & forging plugins | [Plugins & Hooks](docs/plugins.md) |
+| Original v1 product specification | [Requirements](docs/requirements.md) |
+| Third-party licenses & notices | [Third-Party Notices](THIRD_PARTY.md) |

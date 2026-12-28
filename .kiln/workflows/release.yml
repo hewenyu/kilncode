@@ -106,7 +106,7 @@ jobs:
     needs: [linux]
     runs-on: linux/arm64
     container: docker.io/library/node@sha256:b7087bc4d973034b30854b378ba107f9fab622b47514cb7e2592e41b8bab8d49
-    inputs: [npm/, README.md, THIRD_PARTY.md]
+    inputs: [npm/, README.md, README.zh-CN.md, THIRD_PARTY.md]
     fetch:
       - from: linux.bin
         to: dist/test-bin/

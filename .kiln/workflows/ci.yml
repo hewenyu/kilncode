@@ -34,7 +34,7 @@ jobs:
           checks=/tmp/dsh-osc/skills/sustainable-engineering/scripts
           node "$checks/verify-agent-notes.mjs"
           node "$checks/verify-md-links.mjs"
-          node "$checks/verify-governance-tree.mjs"
+          node "$checks/verify-governance-tree.mjs" --bilingual README.md:README.zh-CN.md
           node npm/test-launcher.mjs
       - name: Verify notes, links, governance tree, and npm launcher (pull request)
         if: github.event_name == 'pull_request'
@@ -43,7 +43,7 @@ jobs:
           BASE="origin/${{ github.base_ref }}"
           node "$checks/verify-agent-notes.mjs" --base "$BASE"
           node "$checks/verify-md-links.mjs"
-          node "$checks/verify-governance-tree.mjs" --base "$BASE"
+          node "$checks/verify-governance-tree.mjs" --bilingual README.md:README.zh-CN.md --base "$BASE"
           node npm/test-launcher.mjs
 
   linux:
