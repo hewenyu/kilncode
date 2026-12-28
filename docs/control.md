@@ -41,10 +41,12 @@ kilncode rpc ci '{"op":"control","action":"resume"}'
 ```
 
 - `snapshot` 含 `routing`、`candidates`、`context`、`territory`、`active_units`、`last_units`、`changes` 和 `pending_approvals`。非法档位的 UDS 错误对象包含 `available_levels`，客户端 `rpc()` 抛出的 `RpcRejected` 亦完整保留该字段（直接 UDS 客户端可据此展示合法档位列表）。
-- 同一 `session_id` 内按 `revision` 比较快照新旧。每次刷新都会递增，即使日志序号和毫秒时间戳都未变化。控制台用列表确认代号对应的会话，丢弃较旧的状态和上一会话迟到的推送。
+- 同一 `session_id` 内按 `revision` 比较快照新旧。每次刷新都会递增，即使日志序号和毫秒时间戳都未变化。控制台用列表确认代号对应的会话，丢弃较旧的状态和上一会话迟到的状态快照。网页请求携带所显示会话的 `target_session_id`。Web 查找和在线接收者在执行前核对会话，不匹配时返回 HTTP 409。旧客户端可省略该字段。
 - `subscribe` 除日志事件外还会推送 `state`、`offline`、`unit_state`、`urgent` 和 `blackboard` 控制事件。`text_delta` 含 `turn_id` 与从 1 开始的 `attempt`；收到指挥官的 `upstream_retry` 后丢弃本次显示的草稿，再从下一次尝试接收片段。
 - `control` 支持 `pause`、`resume`、`abort_tool`。`shutdown` 只适用于后台兵团。已关闭的兵团需要 `kilncode resume <代号>`。关闭后仍可以 `send` 投递离线消息。交互终端支持 `/quit` 与 `/exit` 退出。
 - `send_msg` 含 `from`、`content`、`priority` 和可选 `kind`。优先级为 `normal` 或 `urgent`。默认 `instruction` 会进入收件方的审核与任务循环，`note` 仅提供上下文，`reply` 用 `in_reply_to` 关联原始请求。发送方名称用于协作寻址，同一系统用户下的进程彼此信任。
+- `sender_kind` 区分 `operator`（本机用户）与 `corps`（真实兵团，代号也可以是 `operator`）。`sender_session_id` 可限定回执归属，`target_session_id` 防止消息送达旧代号下的新会话。旧客户端省略发送方类别时保留对 `operator` 的旧解释。
+- `queued` 表示收件箱追加已完成文件与目录同步。同步失败不会返回入队成功。若写入后同步失败，记录有可能仍在，重试应沿用消息编号。入队并不表示模型已经处理消息。
 - `approval_requested` 的 `payload` 包含 `approval_id`、执行者、参数、目标和审核原因。取最新快照中的编号发 `{"op":"resolve_approval","approval_id":"…","decision":"reject","note":"请缩小范围"}`。裁决可为 `allow_once`、`allow_and_whitelist`、`reject`。第一份有效裁决生效，重复提交返回错误。
 
 ```python

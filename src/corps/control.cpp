@@ -192,6 +192,8 @@ Json Corps::switch_route(const Json& req, bool announce) {
 }
 Json Corps::control(const Json& req) {
     auto op = req.at("op").get<std::string>();
+    if (req.contains("target_session_id") && req.at("target_session_id") != opt_.session_id)
+        throw Error("session changed: " + opt_.id);
     if (op == "snapshot") return meta_;
     if (op == "tail_turns")
         return {{"turns", log_->recent_turns(std::clamp(req.value("limit", 5), 1, 50))}};
@@ -210,8 +212,6 @@ Json Corps::control(const Json& req) {
         return {{"approval_id", id}, {"resolved", true}};
     }
     if (op == "send_msg") {
-        if (req.contains("target_session_id") && req.at("target_session_id") != opt_.session_id)
-            throw Error("session changed before delivery: " + opt_.id);
         auto message = req;
         cfg_.scrub(message);
         auto id = enqueue(cfg_.paths.run, opt_.id, message);

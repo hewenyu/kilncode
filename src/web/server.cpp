@@ -290,9 +290,15 @@ int web(Settings cfg, Options options, const fs::path& program) {
             std::string id = req.matches[1].str();
             auto op = Json::parse(req.body);
             auto name = op.at("op").get<std::string>();
+            auto check_target = [&](const Json& row) {
+                if (op.contains("target_session_id") &&
+                    op.at("target_session_id") != row.value("session_id", ""))
+                    throw Error("session changed: " + id);
+            };
             if (name == "resume") {
                 std::lock_guard guard(resume_mutex);
                 auto existing = find_corps(cfg.paths, id, true);
+                check_target(existing);
                 if (existing.value("online", false)) throw Error("corps already online");
                 fs::path sock_dir =
                     (existing.contains("socket") && existing.at("socket").is_string() &&
@@ -346,6 +352,7 @@ int web(Settings cfg, Options options, const fs::path& program) {
                                 : msg);
             }
             auto row = find_corps(cfg.paths, id);
+            check_target(row);
             fs::path sock = row.at("socket").get<std::string>();
             if (name == "journal") {
                 auto p = Paths::from_space(cfg.paths.home, sock.parent_path().parent_path(),
@@ -372,9 +379,9 @@ int web(Settings cfg, Options options, const fs::path& program) {
             if (name == "send_msg") {
                 op["from"] = "operator";
                 op["sender_kind"] = "operator";
-                if (!op.contains("target_session_id"))
-                    op["target_session_id"] = row.value("session_id", "");
             }
+            // The name can be reassigned between discovery and the socket call.
+            op["target_session_id"] = row.value("session_id", "");
             reply(res, rpc(sock, op));
         } catch (const std::exception& e) {
             reply(res, {{"error", cfg.clean(e.what())}}, 409);
