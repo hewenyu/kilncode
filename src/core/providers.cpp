@@ -285,9 +285,9 @@ void Settings::save_default(const std::string& profile, const std::string& effor
     set_default(data["roles"], role, profile, effort);
 }
 
-void Settings::set_context(uint32_t limit, double ratio, bool persist) {
+void Settings::set_context(const std::string& name, uint32_t limit, double ratio, bool persist) {
     validate_window(limit, ratio);
-    auto& profile = profiles.at(commander);
+    auto& profile = profiles.at(name);
     if (persist) {
         UserConfig file(paths);
         file.check_target(Settings(paths, {}, true), profile);

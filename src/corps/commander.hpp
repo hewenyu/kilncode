@@ -70,7 +70,7 @@ class Corps {
     bool decide(const std::string& id, const std::string& decision, const std::string& note);
     Json turn(std::string user, bool swarm = false, bool continuing = false,
               const Json* inbound = nullptr);
-    void pick_route(const std::string& command);
+    void pick_route(const std::string& command, const std::string& target_role = {});
     bool command(const std::string& line);
     void halt(const std::string& reason);
     void finish();

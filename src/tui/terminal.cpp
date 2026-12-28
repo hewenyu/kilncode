@@ -271,8 +271,25 @@ std::string lower(std::string text) {
     return text;
 }
 
+size_t visible_start(const std::string& text, size_t begin, size_t caret, int room, int& col);
+
+// IDs from a shared namespace often differ only in their final component.
+// Fit both ends in display cells. The underlying value is never shortened.
+std::string menu_text(const std::string& text, int cols) {
+    if (width(text) <= cols) return text;
+    if (cols < 5 || text.find("://") != text.npos) return line(text, cols);
+    int tail;
+    auto start = visible_start(text, 0, text.size(), cols * 3 / 5, tail);
+    if (auto slash = text.find('/', start); slash != text.npos) {
+        start = slash;
+        tail = width(text.substr(start));
+    }
+    return text.substr(0, fit(text, cols - tail - 1)) + "…" + text.substr(start);
+}
+
 using Items = std::vector<MenuItem>;
 struct Menu {
+    static constexpr int max_rows = 7;
     const Items& items;
     std::vector<size_t> matches;
     size_t selected = 0;
@@ -303,7 +320,7 @@ struct Menu {
             out.push_back("  没有匹配项");
             return -1;
         }
-        auto count = std::min<size_t>({matches.size(), size_t(budget), 7});
+        auto count = std::min<size_t>({matches.size(), size_t(budget), max_rows});
         auto first = std::min(matches.size() - count, selected > count / 2 ? selected - count / 2 : 0);
         int column = 0;
         for (auto i : matches)
@@ -314,7 +331,13 @@ struct Menu {
             auto index = matches[j];
             const auto& item = items[index];
             std::string label = item.label;
-            if (index == current) label = line(label, cols - 10) + " (当前)";
+            int room = cols - (index == current ? 10 : 2);
+            if (width(label) > room) {
+                auto alias = " · " + item.value;
+                if (!item.value.empty() && label.ends_with(alias)) label.resize(label.size() - alias.size());
+                label = menu_text(label, room);
+            }
+            if (index == current) label += " (当前)";
             if (!item.description.empty() && width(label) + 7 < cols)
                 label += std::string(std::max(2, column - width(label)), ' ') + item.description;
             out.push_back((j == selected ? "› " : "  ") + label);
@@ -417,8 +440,8 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
     Menu menu(items);
     menu.filter(query);
     // Backtracking restores the pending choice, while the check mark stays on the active setting.
-    if (highlight < items.size()) menu.selected = highlight;
-    else if (current < items.size()) menu.selected = current;
+    const size_t initial = highlight < items.size() ? highlight : current;
+    if (initial < items.size()) menu.selected = initial;
     const bool picker = !items.empty();
     const std::string prefix = picker ? "筛选  " : "› ";
     size_t cursor = query.size();
@@ -448,11 +471,14 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
             const int spare = std::max(0, size.rows - 3 - std::min(2, int(items.size())));
             const int shown = std::min(spare, int(completed.size()));
             std::vector<std::string> rows(completed.end() - shown, completed.end());
-            rows.push_back(title);
+            if (picker)
+                for (auto& row : rows) row = menu_text(row, size.cols);
+            rows.push_back(picker ? menu_text(title, size.cols) : title);
             rows.push_back(prefix + display.substr(start, fit(view, room)));
             int active = -1;
+            int budget = size.rows - 3 - shown;
             if (picker)
-                active = menu.rows(rows, size.rows - 3 - shown, size.cols, mark_current ? current : items.size());
+                active = menu.rows(rows, budget, size.cols, mark_current ? current : items.size());
             if (!warning.empty()) rows.push_back(warning);
             else if (!picker) {
                 if (masked && can_back)
@@ -461,6 +487,10 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
                 else if (masked) rows.emplace_back("Enter 确认 · Esc 取消");
                 else if (can_back) rows.emplace_back("Enter / Tab 下一步 · Esc 返回 · Shift+Tab 上一步 · Ctrl+C 取消");
                 else rows.emplace_back("Enter / Tab 下一步 · Esc 取消");
+            } else if (menu.matches.empty()) rows.emplace_back("Ctrl+U 清空筛选 · Esc 返回");
+            else if (int(menu.matches.size()) > std::min(budget, Menu::max_rows)) {
+                rows.push_back("↑↓ " + std::to_string(menu.selected + 1) + "/" +
+                               std::to_string(menu.matches.size()) + "  Enter 确认  Esc 返回");
             } else rows.push_back(size.cols >= 34 ? "↑↓ 选择 · Enter 确认 · Esc 返回" : "↑↓ 选择 · Enter · Esc");
             panel.show(rows, size, shown + 1, width(prefix) + col, active);
             dirty = false;
@@ -514,6 +544,7 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
         else if (key == "\005" || key == "\033[F") cursor = query.size();
         else {
             if (key == "\177" || key == "\b" || key == "\025") {
+                if (picker && key == "\025") cursor = query.size();
                 auto start = key == "\025" ? 0 : previous(query, cursor);
                 query.erase(start, cursor - start);
                 cursor = start;
@@ -525,7 +556,10 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
                     cursor += key.size();
                 }
             }
-            if (picker) menu.filter(query);
+            if (picker) {
+                menu.filter(query);
+                if (query.empty() && initial < items.size()) menu.selected = initial;
+            }
         }
     }
 }
