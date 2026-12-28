@@ -73,6 +73,7 @@ bool alive(Json& row, const fs::path& run) {
         auto latest = load_json(file);
         if (latest.value("pid", 0) == pid && latest.value("online", false)) {
             unlink((run / (id + ".sock")).c_str());
+            latest["revision"] = latest.value("revision", uint64_t{}) + 1;
             latest["online"] = false;
             latest["pending_approvals"] = Json::array();
             latest["active_units"] = Json::array();

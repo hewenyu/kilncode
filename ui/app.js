@@ -284,7 +284,7 @@ async function feed(c, force = false) {
   setHTML($(".tabs"), Object.entries(tabs).map(([key,label]) =>
     `<button role="tab" data-tab="${key}" aria-selected="${section===key}">${label}</button>`).join(""));
   if (section === "events") { drawFeed(c, {}); return; }
-  const key = [c.corps_id,section,c.seq,c.status].join(":");
+  const key = [c.corps_id,c.session_id,section,c.seq,c.status].join(":");
   if (!force && feedKey===key) {
     if (lastLog) drawFeed(c, lastLog);
     return;
@@ -352,6 +352,20 @@ function connection(online) {
   $("#live").className = "state " + (online ? "running" : "error");
   $("#live").innerHTML = '<i class="dot"></i>' + (online ? "已连接" : "连接中断");
 }
+// List responses establish membership. Within a session, both transports use
+// the persisted revision, including state changes with no new log event.
+function mergeSnapshot(previous, incoming, fromList) {
+  if (!previous) return incoming;
+  if (previous.session_id !== incoming.session_id) {
+    if (!fromList) return previous;
+    events.delete(incoming.corps_id);
+    deltas.delete(incoming.corps_id);
+    return incoming;
+  }
+  const newer = previous.revision != null && incoming.revision != null
+    ? incoming.revision - previous.revision : incoming.updated_ms - previous.updated_ms;
+  return newer > 0 || (newer === 0 && fromList) ? incoming : previous;
+}
 async function refresh(force = false) {
   const seq = ++refreshSeq;
   loading = true;
@@ -360,7 +374,8 @@ async function refresh(force = false) {
     if (seq !== refreshSeq) return;
     connection(true);
     root = data.root;
-    corps = data.corps.sort(byRecent);
+    const previous = new Map(corps.map(row => [row.corps_id, row]));
+    corps = data.corps.map(row => mergeSnapshot(previous.get(row.corps_id), row, true)).sort(byRecent);
     if (selected === undefined || (selected !== null && !current())) {
       const first = corps.find(c => c.online && c.root === root) || corps[0];
       selected = first?.corps_id;
@@ -379,7 +394,8 @@ function event(e) {
   const id = e.corps_id;
   if (e.type === "state") {
     const i = corps.findIndex(c => c.corps_id === id);
-    if (i !== -1 && corps[i].updated_ms <= e.snapshot.updated_ms) corps[i] = e.snapshot;
+    if (i === -1 || mergeSnapshot(corps[i], e.snapshot, false) !== e.snapshot) return;
+    corps[i] = e.snapshot;
     if (e.status !== "thinking") deltas.delete(id);
     render();
   } else if (e.type === "text_delta") {
@@ -388,7 +404,10 @@ function event(e) {
   } else if (e.type === "offline" || e.type === "subscribed") {
     refresh();
   } else {
-    if (e.type==="model_request" || e.type==="user_input") deltas.delete(id);
+    if (e.type==="model_request" || e.type==="user_input" ||
+        (e.type==="upstream_retry" && e.actor===id)) {
+      if (deltas.delete(id) && id===selected && current()) drawFeed(current(),lastLog||{});
+    }
     if (e.type==="model_request" || e.type==="session_meta" || e.type==="unit_state") return;
     const p = e.payload || {};
     const label = [e.actor, p.name || p.tool_name, p.path, p.status, p.decision, p.text || p.summary || p.reason || p.content]

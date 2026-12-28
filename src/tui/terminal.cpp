@@ -161,6 +161,13 @@ void Terminal::draw() const {
 Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
     RawInput raw;
     bool paste = false;
+    auto reset = [&] {
+        paste = false;
+        buffer_.clear();
+        draft_.clear();
+        cursor_ = 0;
+        position_ = history_.size();
+    };
     draw();
     for (;;) {
         if (g_resumed) {
@@ -170,12 +177,10 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
             raw.apply_raw();
             draw();
         }
+        if (terminating) return Input::Exit;
         if (interrupted) {
             interrupted = 0;
-            buffer_.clear();
-            draft_.clear();
-            cursor_ = 0;
-            position_ = history_.size();
+            reset();
             std::cerr << "\r\033[2K^C\n";
             draw();
         }
@@ -235,10 +240,7 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
                     if (history_.size() == 100) history_.erase(history_.begin());
                     history_.push_back(prompt);
                 }
-                position_ = history_.size();
-                cursor_ = 0;
-                buffer_.clear();
-                draft_.clear();
+                reset();
                 std::cerr << "\r\033[2K" << prefix_ << " › " << printable(prompt) << "\n";
                 return Input::Line;
             }

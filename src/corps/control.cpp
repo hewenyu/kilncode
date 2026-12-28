@@ -32,6 +32,7 @@ void Corps::refresh(bool notify) {
                   {"context_tokens", log_->tokens()}});
         return;
     }
+    meta_["revision"] = meta_.value("revision", uint64_t{}) + 1;
     meta_["updated_ms"] = now_ms();
     meta_["status"] = status;
     auto active_profile = cfg_.active(role_);
