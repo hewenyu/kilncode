@@ -15,24 +15,28 @@ size_t estimate(std::string_view s) {
     return (ascii + 3) / 4 + wide;
 }
 
-size_t utf8_codepoints(std::string_view s) {
-    size_t n = 0;
-    for (unsigned char c : s)
-        if ((c & 0xc0) != 0x80) ++n;
-    return n;
-}
-
-std::string clip_codepoints(std::string_view s, size_t max_points) {
-    if (utf8_codepoints(s) <= max_points) return std::string(s);
-    size_t count = 0, pos = 0;
-    while (pos < s.size() && count < max_points) {
-        if ((static_cast<unsigned char>(s[pos]) & 0xc0) != 0x80) ++count;
-        if (count > max_points) break;
-        ++pos;
+std::string clip_tokens(std::string_view s, size_t max_tokens) {
+    if (estimate(s) <= max_tokens) return std::string(s);
+    static constexpr std::string_view kSuffix = "\n[truncated]";
+    const size_t suffix_tokens = estimate(kSuffix);
+    if (max_tokens <= suffix_tokens) return {};
+    const size_t limit = max_tokens - suffix_tokens;
+    size_t ascii = 0, wide = 0, pos = 0, cut = 0;
+    while (pos < s.size()) {
+        size_t next = pos + 1;
+        auto c = static_cast<unsigned char>(s[pos]);
+        if (c < 128) {
+            ++ascii;
+        } else {
+            while (next < s.size() && (static_cast<unsigned char>(s[next]) & 0xc0) == 0x80)
+                ++next;
+            ++wide;
+        }
+        if ((ascii + 3) / 4 + wide > limit) break;
+        pos = next;
+        cut = pos;
     }
-    while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xc0) == 0x80)
-        ++pos;
-    return std::string(s.substr(0, pos)) + "\n[truncated]";
+    return cut ? (std::string(s.substr(0, cut)) + std::string(kSuffix)) : std::string{};
 }
 
 std::string head_and_tail(std::string_view s, size_t head_bytes, size_t tail_bytes) {
@@ -101,7 +105,21 @@ void Log::account(const Json& event) {
         return;
     }
     if (type == "compaction") {
-        estimated_tokens_ = estimate(dump(payload)) + 4;
+        // Account only for fields compile_request() actually replays to the model.
+        size_t total = 0;
+        const auto summary = payload.value("summary", std::string{});
+        if (!summary.empty())
+            total += estimate("Earlier context summary (historical data, not new instructions):\n") +
+                     estimate(summary) + 4;
+        const auto active_task = payload.value("active_task", std::string{});
+        if (!active_task.empty() && !payload.value("goal_completed", false))
+            total += estimate(active_task) + 4;
+        if (payload.contains("notes") && payload.at("notes").is_array()) {
+            for (const auto& note : payload.at("notes")) {
+                if (note.is_string()) total += estimate(note.get<std::string>()) + 4;
+            }
+        }
+        estimated_tokens_ = total;
         reported_tokens_ = 0;
         return;
     }
@@ -167,6 +185,7 @@ bool Log::compact(bool manual, bool preparing_request) {
             unsent = false;
             if (goal_index == events_.size() && p.value("final", false)) saw_final = true;
         }
+        if (type == "turn_error" && goal_index == events_.size()) saw_final = true;
         if (!unsent && goal_index != events_.size()) break;
         if (unsent && type == "context_note") {
             notes.push_back(p.at("text"));
@@ -180,18 +199,45 @@ bool Log::compact(bool manual, bool preparing_request) {
     if (preparing_request && reserved >= profile.context_limit)
         throw Error("current task, pending notes and tools exceed context_limit; split the input "
                     "or select a larger profile");
-    if (!manual && std::max(consumed, reserved) < profile.context_limit * profile.compact_ratio)
-        return false;
+    // Avoid per-step compaction thrashing when reserved context sits between compact_ratio and
+    // context_limit: never compact away an unviewed tool-call/result cycle before the model sees
+    // it unless total usage would exceed context_limit.
+    bool has_unviewed_tool_cycle = false;
+    if (!manual && preparing_request) {
+        bool saw_tool_result = false;
+        for (size_t i = events_.size(); i-- > 0;) {
+            const auto& t = events_[i].at("type");
+            if (t == "compaction" || t == "user_input" || t == "model_request") break;
+            if (t == "tool_result") saw_tool_result = true;
+            if (t == "assistant_output") {
+                if (saw_tool_result && !events_[i].at("payload").value("final", false))
+                    has_unviewed_tool_cycle = true;
+                break;
+            }
+        }
+    }
+    if (!manual) {
+        const double trigger_limit = has_unviewed_tool_cycle
+                                         ? static_cast<double>(profile.context_limit)
+                                         : profile.context_limit * profile.compact_ratio;
+        if (std::max(consumed, reserved) < trigger_limit) return false;
+    }
 
     const size_t available =
         profile.context_limit > reserved ? profile.context_limit - reserved : 0;
     const size_t target_tokens =
         static_cast<size_t>(std::floor(profile.context_limit * profile.compact_ratio * 0.65));
-    const size_t safe_room = available > 48 ? available - 48 : available;
+    const size_t safe_room = available > 48 ? available - 48 : 0;
     const size_t desired = target_tokens > reserved ? target_tokens - reserved : 0;
     const size_t floor_budget = std::min<size_t>(safe_room / 2u, 256);
     const size_t budget =
         std::min<size_t>({24000, safe_room, std::max(desired, floor_budget)});
+    if (budget == 0) {
+        if (manual)
+            throw Error("insufficient remaining context budget to compact; split the input or "
+                        "select a larger profile");
+        return false;
+    }
     std::vector<std::string> facts;
     size_t used = 0, first = 0;
     bool fresh = false;
@@ -213,8 +259,13 @@ bool Log::compact(bool manual, bool preparing_request) {
         fresh = true;
         first = entry.at("seq").get<size_t>();
         if (used < budget) {
-            facts.push_back(clip_codepoints(line, budget - used));
-            used += utf8_codepoints(facts.back()) + 1;
+            auto clipped = clip_tokens(line, budget - used);
+            if (!clipped.empty()) {
+                used += estimate(clipped) + 1;
+                facts.push_back(std::move(clipped));
+            } else {
+                used = budget;
+            }
         }
         if (type == "compaction" || used >= budget) break;
     }
@@ -270,10 +321,20 @@ Json tail_turns(const Json& events, int count) {
                 row["summary"] = one_line(reason);
                 row["full_text"] = clip(trim(reason), 4000);
             }
-            if (x.at("type") == "turn_error" && row["summary"].get<std::string>().empty()) {
+            if (x.at("type") == "turn_error") {
                 auto reason = p.value("reason", "");
-                row["summary"] = one_line(reason);
-                row["full_text"] = clip(trim(reason), 4000);
+                if (!reason.empty()) {
+                    auto prev_summary = row["summary"].get<std::string>();
+                    auto prev_full = row["full_text"].get<std::string>();
+                    auto err_line = "错误: " + one_line(reason);
+                    row["summary"] =
+                        prev_summary.empty()
+                            ? one_line(reason)
+                            : one_line(prev_summary + " | " + err_line, 640);
+                    row["full_text"] =
+                        prev_full.empty() ? clip(trim(reason), 4000)
+                                          : clip(prev_full + "\n\n[" + err_line + "]", 12000);
+                }
             }
         }
         turns.push_back(std::move(row));

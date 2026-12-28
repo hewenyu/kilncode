@@ -1,11 +1,54 @@
 #include "event/log.hpp"
 #include "protocol/protocol.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 
 namespace kilncode {
+namespace {
+constexpr size_t kMaxEventLine = 8 * 1024 * 1024;
+
+Json read_lines_from_fd(int fd, const fs::path& path, uint64_t end, uint64_t& from) {
+    Json rows = Json::array();
+    if (from >= end) return rows;
+    std::string pending;
+    char buf[16384];
+    uint64_t pos = from;
+    while (pos < end) {
+        auto want = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), end - pos));
+        auto got = pread(fd, buf, want, static_cast<off_t>(pos));
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) system_error("read " + path.string());
+        if (got == 0) break;
+        pending.append(buf, static_cast<size_t>(got));
+        pos += static_cast<uint64_t>(got);
+        size_t start = 0;
+        for (;;) {
+            auto nl = pending.find('\n', start);
+            if (nl == std::string::npos) break;
+            if (nl - start > kMaxEventLine)
+                throw Error("record too large at byte " + std::to_string(from) + " in " +
+                            path.string());
+            auto line = std::string_view(pending.data() + start, nl - start);
+            auto item = Json::parse(line, nullptr, false);
+            if (!item.is_object())
+                throw Error("invalid record at byte " + std::to_string(from) + " in " +
+                            path.string());
+            from += (nl - start) + 1;
+            rows.push_back(std::move(item));
+            start = nl + 1;
+        }
+        pending.erase(0, start);
+        if (pending.size() > kMaxEventLine)
+            throw Error("record too large at byte " + std::to_string(from) + " in " +
+                        path.string());
+    }
+    return rows;
+}
+} // namespace
+
 Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& path, bool resume,
          RoleKind role)
     : cfg_(cfg), corps_(std::move(corps)), actor_(std::move(actor)), role_(role) {
@@ -16,17 +59,21 @@ Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& pa
         system_error(resume ? "open corps history"
                             : "create corps history (use kilncode resume for an existing ID)");
     if (flock(fd_.get(), LOCK_EX | LOCK_NB) != 0) throw Error("corps session is already in use");
+    struct stat st{};
+    if (fstat(fd_.get(), &st) < 0) system_error("stat corps history");
+    if (!S_ISREG(st.st_mode)) throw Error("corps history is not a regular file");
     if (!resume) created_path_ = path;
     if (resume) {
+        const auto size = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
         uint64_t offset = 0;
-        events_ = lines(path, offset);
+        events_ = read_lines_from_fd(fd_.get(), path, size, offset);
         uint64_t n = 0;
         for (auto& row : events_) {
             if (row.at("seq") != ++n || row.at("corps_id") != corps_)
                 throw Error("inconsistent canonical event sequence");
             account(row);
         }
-        if (fs::file_size(path) > offset) preserve_line_tail(fd_.get(), path, offset);
+        if (size > offset) preserve_line_tail(fd_.get(), path, static_cast<off_t>(offset));
         committed_offset_ = offset;
     }
 }
@@ -40,9 +87,24 @@ Log::~Log() {
 }
 
 void Log::append(std::string type, Json payload, Json opaque, const ModelProfile* used) {
+    if (poisoned_) throw Error("session log is poisoned after a failed rewind");
     auto model = used ? *used : cfg_.active(role_);
     cfg_.scrub(payload);
-    cfg_.scrub(opaque);
+    if (opaque.is_array()) {
+        // Drop thinking blocks modified by redaction so stale cryptographic signatures never cause
+        // upstream HTTP 400 on replay.
+        Json cleaned = Json::array();
+        for (auto& item : opaque) {
+            auto before = item;
+            cfg_.scrub(item);
+            if (item.is_object() && item.value("type", "") == "thinking" && item != before)
+                continue;
+            cleaned.push_back(std::move(item));
+        }
+        opaque = std::move(cleaned);
+    } else {
+        cfg_.scrub(opaque);
+    }
     const auto& usage = payload.value("usage", Json::object());
     auto tokens = [&](const char* key) {
         return std::clamp(usage.value(key, 0LL), 0LL, 1000000000LL);
@@ -69,17 +131,23 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
                 {"payload", std::move(payload)}};
     if (!opaque.empty()) row["provider_opaque"] = std::move(opaque);
     auto bytes = dump(row) + "\n";
+    if (bytes.size() - 1 > kMaxEventLine)
+        throw Error("session event exceeds 8 MiB record limit");
     try {
         write_all(fd_.get(), bytes);
-        if (type == "user_input" || type == "assistant_output" || type == "tool_result" ||
-            type == "compaction" || type == "corps_halted" || type == "turn_error" ||
-            type == "session_meta") {
+        if (type == "user_input" || type == "assistant_output" || type == "tool_call" ||
+            type == "tool_result" || type == "compaction" || type == "corps_halted" ||
+            type == "turn_error" || type == "session_meta") {
             if (fsync(fd_.get()) < 0) system_error("sync session log");
         }
         committed_offset_ += bytes.size();
     } catch (...) {
         // Rewind any partial unterminated JSON write so future O_APPEND rows stay valid JSONL.
-        if (ftruncate(fd_.get(), static_cast<off_t>(committed_offset_)) != 0) {}
+        int rc = 0;
+        do {
+            rc = ftruncate(fd_.get(), static_cast<off_t>(committed_offset_));
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0) poisoned_ = true;
         throw;
     }
     events_.push_back(std::move(row));
@@ -160,10 +228,13 @@ void Log::repair() {
     std::map<std::string, const Json*> reports;
     std::map<std::string, std::string> waves;
     size_t dispatches = 0;
+    bool saw_tool_call = false;
+    bool saw_post_boundary = false;
     for (size_t i = start; i < events_.size(); ++i) {
         const auto& e = events_[i];
         const auto& p = e.at("payload");
         if (e.at("type") == "tool_call") {
+            saw_tool_call = true;
             open[p.at("call_id")] = i;
             if (p.at("name") == "spawn_unit") ++dispatches;
         } else if (e.at("type") == "tool_result")
@@ -175,6 +246,9 @@ void Log::repair() {
             waves[p.value("call_id", "")] = actor.substr(begin, actor.rfind('/') - begin);
         } else if (e.at("type") == "subagent_result")
             reports[p.at("actor")] = &p;
+        else if (e.at("type") == "user_input" || e.at("type") == "turn_error" ||
+                 (e.at("type") == "context_note" && p.value("source", "") == "repair"))
+            saw_post_boundary = true;
     }
     // Assemble repairs before appending: appending can invalidate event references.
     Json repairs = Json::array();
@@ -208,14 +282,24 @@ void Log::repair() {
         repairs.push_back(std::move(row));
     }
     for (auto& row : repairs) append("tool_result", std::move(row));
+    if (start > 0 && events_[start - 1].at("type") == "assistant_output" &&
+        !events_[start - 1].at("payload").value("final", true) && !saw_tool_call &&
+        !saw_post_boundary) {
+        append("context_note",
+               {{"source", "repair"},
+                {"text", "Previous assistant response was interrupted before any tool call was "
+                         "recorded. Check workspace state before retrying."}});
+    }
     if (role_ == RoleKind::Commander && fs::is_directory(cfg_.paths.run)) {
         const std::string prefix = corps_ + ".wave-";
         std::error_code ec;
         for (const auto& entry : fs::directory_iterator(cfg_.paths.run, ec)) {
             if (ec) break;
             if (entry.is_symlink() || !entry.is_directory()) continue;
-            if (entry.path().filename().string().starts_with(prefix))
-                fs::remove_all(entry.path(), ec);
+            if (entry.path().filename().string().starts_with(prefix)) {
+                std::error_code rm_ec;
+                fs::remove_all(entry.path(), rm_ec);
+            }
         }
     }
 }
@@ -244,24 +328,26 @@ Json compile_request(const Json& events, size_t index) {
     const auto& request = events.at(index);
     const auto origin = request.at("protocol_origin").get<std::string>();
     const auto req_profile = request.value("profile", std::string{});
+    const auto req_model = request.value("model", std::string{});
     const auto anthropic = origin == "anthropic_messages";
     const auto req_wire = request.at("payload").value("wire", Json::object());
     size_t start = 0, setup = 0;
+    bool found_setup = false;
     for (size_t pos = index; pos-- > 0;) {
         const auto& event = events.at(pos);
         if (!start && event.at("type") == "compaction") start = pos;
-        if (!setup && event.at("type") == "session_meta" &&
-            event.at("payload").value("kind", "") == "setup")
+        if (!found_setup && event.at("type") == "session_meta" &&
+            event.at("payload").value("kind", "") == "setup") {
             setup = pos;
-        if (setup && start) break;
+            found_setup = true;
+        }
+        if (found_setup && start) break;
     }
+    if (!found_setup) throw Error("session log missing setup metadata before model request");
     const auto& header = events.at(setup).at("payload");
     Events projected{{{"type", "setup"},
                       {"instructions", header.at("instructions")},
                       {"tools", header.at("tools")}}};
-    Json names = Json::array();
-    for (auto& spec : header.at("tools"))
-        names.push_back(spec.at("name"));
     size_t last = 0;
     std::map<std::string, std::string> ids;
     std::set<std::string> assigned;
@@ -287,14 +373,36 @@ Json compile_request(const Json& events, size_t index) {
             else
                 deferred_notes.push_back(std::move(note));
         } else if (type == "assistant_output") {
+            if (!deferred_notes.empty()) {
+                for (auto& note : deferred_notes)
+                    projected.push_back(std::move(note));
+                deferred_notes.clear();
+            }
+            // Skip crashed non-final assistant_output with zero recorded tool_calls so replay
+            // never ends on an invalid assistant prefill.
+            if (!p.value("final", true)) {
+                bool has_call = false;
+                for (size_t k = j + 1; k < index; ++k) {
+                    const auto& nt = events[k].at("type");
+                    if (nt == "tool_call") {
+                        has_call = true;
+                        break;
+                    }
+                    if (nt == "assistant_output" || nt == "user_input" || nt == "compaction" ||
+                        nt == "turn_error")
+                        break;
+                }
+                if (!has_call) continue;
+            }
             last = projected.size();
             projected.push_back({{"type", "assistant"},
                                  {"text", p.value("text", "")},
                                  {"calls", Json::array()},
                                  {"protocol_origin", event.at("protocol_origin")}});
             bool same_profile = req_profile.empty() || event.value("profile", "") == req_profile;
+            bool same_model = req_model.empty() || event.value("model", "") == req_model;
             if (event.contains("provider_opaque") && event.at("protocol_origin") == origin &&
-                same_profile)
+                same_profile && same_model)
                 projected.back()["provider_opaque"] = event.at("provider_opaque");
         } else if (type == "tool_call") {
             auto raw = p.at("call_id").get<std::string>();
@@ -326,11 +434,9 @@ Json compile_request(const Json& events, size_t index) {
     for (auto& note : deferred_notes)
         projected.push_back(std::move(note));
     Json req_item = {{"type", "request"},
-                     {"available", names},
                      {"protocol", anthropic ? "anthropic" : "responses"},
                      {"model", request.at("model")},
                      {"from", 1},
-                     {"omit_before", 0},
                      {"extra", request.at("payload").value("extra", Json::object())},
                      {"wire", req_wire}};
     if (request.at("payload").contains("max_output_tokens"))

@@ -1,4 +1,4 @@
-#include "event/log.hpp"
+#include "core/types.hpp"
 #include "protocol/protocol.hpp"
 #include <algorithm>
 #include <optional>
@@ -16,7 +16,8 @@ int jittered_delay(int base_ms, int max_ms) {
 } // namespace
 
 Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json& body,
-                    const Pump& pump, const TextSink& delta, const Emitter& on_retry) {
+                    const Pump& pump, const TextSink& delta,
+                    const std::function<void(const Json&)>& on_retry) {
     std::optional<TransportOptions> io;
     int delay = std::min(cfg.base_delay, cfg.max_delay);
     for (int attempt = 1;; ++attempt) {

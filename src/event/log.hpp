@@ -11,6 +11,7 @@ class Log {
     Fd fd_;
     fs::path created_path_;
     uint64_t committed_offset_ = 0;
+    bool poisoned_ = false;
     Json events_ = Json::array();
     size_t setup_tokens_ = 0, estimated_tokens_ = 0, reported_tokens_ = 0;
     void account(const Json& event);

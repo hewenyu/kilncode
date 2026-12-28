@@ -12,6 +12,7 @@
 namespace kilncode {
 namespace {
 volatile std::sig_atomic_t g_resumed = 0;
+volatile std::sig_atomic_t g_resized = 0;
 termios g_saved_term{};
 volatile std::sig_atomic_t g_raw_active = 0;
 
@@ -30,10 +31,15 @@ void handle_sigcont(int) {
     g_resumed = 1;
 }
 
+void handle_sigwinch(int) {
+    g_resized = 1;
+}
+
 class RawInput {
     termios saved_{};
     struct sigaction prev_tstp_{};
     struct sigaction prev_cont_{};
+    struct sigaction prev_winch_{};
 
   public:
     void apply_raw() const {
@@ -55,19 +61,25 @@ class RawInput {
         g_saved_term = saved_;
         g_raw_active = 1;
         g_resumed = 0;
-        struct sigaction st{}, sc{};
+        g_resized = 0;
+        struct sigaction st{}, sc{}, sw{};
         st.sa_handler = handle_sigtstp;
         sc.sa_handler = handle_sigcont;
+        sw.sa_handler = handle_sigwinch;
         sigemptyset(&st.sa_mask);
         sigemptyset(&sc.sa_mask);
+        sigemptyset(&sw.sa_mask);
         sigaction(SIGTSTP, &st, &prev_tstp_);
         sigaction(SIGCONT, &sc, &prev_cont_);
+        sigaction(SIGWINCH, &sw, &prev_winch_);
         apply_raw();
     }
     ~RawInput() {
         g_raw_active = 0;
+        g_resized = 0;
         sigaction(SIGTSTP, &prev_tstp_, nullptr);
         sigaction(SIGCONT, &prev_cont_, nullptr);
+        sigaction(SIGWINCH, &prev_winch_, nullptr);
         tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
         std::cerr << "\033[?2004l" << std::flush;
     }
@@ -156,9 +168,32 @@ void Terminal::draw() const {
 }
 
 Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
+    constexpr size_t kMaxInputBytes = 128 * 1024;
     RawInput raw;
     bool paste = false;
     bool paste_cr = false;
+    auto can_insert_byte = [&](unsigned char u) -> bool {
+        if (u < 0x80) return buffer_.size() + 1 <= kMaxInputBytes;
+        if ((u & 0xC0) == 0x80) {
+            if (buffer_.size() >= kMaxInputBytes || cursor_ == 0) return false;
+            size_t start = cursor_;
+            while (start > 0 && (static_cast<unsigned char>(buffer_[start - 1]) & 0xC0) == 0x80)
+                --start;
+            if (start == 0) return false;
+            unsigned char lead = static_cast<unsigned char>(buffer_[start - 1]);
+            size_t expected = (lead & 0xE0) == 0xC0   ? 2
+                              : (lead & 0xF0) == 0xE0 ? 3
+                              : (lead & 0xF8) == 0xF0 ? 4
+                                                      : 0;
+            size_t have = cursor_ - (start - 1);
+            return expected > 1 && have < expected;
+        }
+        size_t need = (u & 0xE0) == 0xC0   ? 2
+                      : (u & 0xF0) == 0xE0 ? 3
+                      : (u & 0xF8) == 0xF0 ? 4
+                                           : 0;
+        return need > 0 && buffer_.size() + need <= kMaxInputBytes;
+    };
     auto reset = [&] {
         paste = false;
         paste_cr = false;
@@ -171,8 +206,13 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
     for (;;) {
         if (g_resumed) {
             g_resumed = 0;
+            g_resized = 0;
             raw.install_tstp();
             raw.apply_raw();
+            draw();
+        }
+        if (g_resized) {
+            g_resized = 0;
             draw();
         }
         if (terminating) return Input::Exit;
@@ -203,14 +243,14 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
                 if (seq == "[201~") paste = false;
             } else if (ch == '\r') {
                 paste_cr = true;
-                if (buffer_.size() < 128 * 1024) buffer_.insert(cursor_++, 1, '\n');
+                if (buffer_.size() < kMaxInputBytes) buffer_.insert(cursor_++, 1, '\n');
             } else if (ch == '\n') {
-                if (!paste_cr && buffer_.size() < 128 * 1024) buffer_.insert(cursor_++, 1, '\n');
+                if (!paste_cr && buffer_.size() < kMaxInputBytes) buffer_.insert(cursor_++, 1, '\n');
                 paste_cr = false;
             } else {
                 paste_cr = false;
-                if ((static_cast<unsigned char>(ch) >= 32 || ch == '\t') &&
-                    buffer_.size() < 128 * 1024) {
+                auto uch = static_cast<unsigned char>(ch);
+                if (((uch >= 32 && uch != 127) || ch == '\t') && can_insert_byte(uch)) {
                     buffer_.insert(cursor_++, 1, ch);
                 }
             }
@@ -220,7 +260,7 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
         if (ch == 27) {
             auto seq = escape_sequence();
             if (seq == "\n") {
-                if (buffer_.size() < 128 * 1024) buffer_.insert(cursor_++, 1, '\n');
+                if (buffer_.size() < kMaxInputBytes) buffer_.insert(cursor_++, 1, '\n');
             } else if (seq == "[200~") {
                 paste = true;
                 paste_cr = false;
@@ -286,9 +326,11 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
                 --p;
             buffer_.erase(p, cursor_ - p);
             cursor_ = p;
-        } else if ((static_cast<unsigned char>(ch) >= 32 || ch == '\t') &&
-                   buffer_.size() < 128 * 1024) {
-            buffer_.insert(cursor_++, 1, ch);
+        } else {
+            auto uch = static_cast<unsigned char>(ch);
+            if (((uch >= 32 && uch != 127) || ch == '\t') && can_insert_byte(uch)) {
+                buffer_.insert(cursor_++, 1, ch);
+            }
         }
         if (poll(&fd, 1, 0) == 0) draw();
     }

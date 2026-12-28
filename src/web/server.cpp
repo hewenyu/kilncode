@@ -64,8 +64,8 @@ Spawned resume_process(const fs::path& binary, const std::string& id, const fs::
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
     posix_spawnattr_setpgroup(&attr, 0);
     std::vector<char*> args{program.data(), const_cast<char*>("resume"),
-                            const_cast<char*>(id.c_str()), const_cast<char*>("--headless"),
-                            nullptr};
+                            const_cast<char*>("--headless"), const_cast<char*>("--"),
+                            const_cast<char*>(id.c_str()), nullptr};
     pid_t pid = -1;
     auto code = posix_spawn(&pid, program.c_str(), &actions, &attr, args.data(), envp.data());
     posix_spawn_file_actions_destroy(&actions);
@@ -87,7 +87,52 @@ struct Subscription {
     std::string input;
 };
 
-bool stream_events(const Paths& paths, httplib::DataSink& sink) {
+struct DiscoveryCache {
+    std::mutex mu;
+    Clock::time_point updated{};
+    Json rows = Json::array();
+
+    Json get(const Paths& paths, int ttl_ms = 500) {
+        std::lock_guard lock(mu);
+        auto now = Clock::now();
+        if (updated == Clock::time_point{} ||
+            now - updated >= std::chrono::milliseconds(ttl_ms)) {
+            rows = discover(paths);
+            updated = now;
+        }
+        return rows;
+    }
+};
+
+void write_bounded(int fd, std::string_view data, int timeout_ms = 500) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    size_t sent = 0;
+    while (sent < data.size()) {
+        if (interrupted) throw Cancelled("interrupted");
+        auto n = ::write(fd, data.data() + sent, data.size() - sent);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           deadline - Clock::now())
+                           .count();
+            if (rem <= 0) throw Error("timed out writing to corps socket");
+            pollfd pfd{fd, POLLOUT, 0};
+            int rc = poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem, 100)));
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc <= 0 && Clock::now() >= deadline)
+                throw Error("timed out writing to corps socket");
+            continue;
+        }
+        if (n == 0) errno = EIO;
+        system_error("write corps subscribe");
+    }
+}
+
+bool stream_events(const Paths& paths, DiscoveryCache& cache, httplib::DataSink& sink) {
     std::map<std::string, Subscription> peers;
     auto refresh = Clock::time_point{};
     auto heartbeat = Clock::time_point{};
@@ -96,21 +141,25 @@ bool stream_events(const Paths& paths, httplib::DataSink& sink) {
         if (!sink.write(": connected\n\n", 13)) return false;
         while (!interrupted && Clock::now() < end) {
             if (Clock::now() >= refresh) {
-                auto rows = discover(paths);
-                for (auto& row : rows) {
-                    auto id = row.value("corps_id", "");
-                    if (!row.at("online")) {
-                        peers.erase(id);
-                        continue;
+                try {
+                    auto rows = cache.get(paths);
+                    for (auto& row : rows) {
+                        auto id = row.value("corps_id", "");
+                        if (!row.at("online")) {
+                            peers.erase(id);
+                            continue;
+                        }
+                        if (peers.contains(id)) continue;
+                        try {
+                            auto sock = connect_socket(row.at("socket").get<std::string>());
+                            write_bounded(sock.get(), "{\"op\":\"subscribe\"}\n");
+                            peers.emplace(id, Subscription{std::move(sock), {}});
+                        } catch (const std::exception&) {
+                            continue;
+                        }
                     }
-                    if (peers.contains(id)) continue;
-                    try {
-                        auto sock = connect_socket(row.at("socket").get<std::string>());
-                        write_all(sock.get(), "{\"op\":\"subscribe\"}\n");
-                        peers.emplace(id, Subscription{std::move(sock), {}});
-                    } catch (const std::exception&) {
-                        continue;
-                    }
+                } catch (const std::exception&) {
+                    // Keep SSE stream alive across transient discovery I/O errors.
                 }
                 refresh = Clock::now() + std::chrono::seconds(1);
             }
@@ -166,6 +215,7 @@ int web(Settings cfg, Options options, const fs::path& program) {
     auto address = host + ":" + std::to_string(port);
     auto token = sha256(new_id() + new_id() + new_id() + new_id());
     std::atomic<int> active_sse{0};
+    DiscoveryCache sse_discovery_cache;
     std::mutex reap_mutex;
     std::vector<pid_t> reap_pids;
     auto enqueue_reap = [&](pid_t pid) {
@@ -230,7 +280,7 @@ int web(Settings cfg, Options options, const fs::path& program) {
         res.set_chunked_content_provider(
             "text/event-stream",
             [&, release](size_t, httplib::DataSink& sink) {
-                return stream_events(cfg.paths, sink);
+                return stream_events(cfg.paths, sse_discovery_cache, sink);
             },
             [release](bool) { release(); });
     });
@@ -243,35 +293,52 @@ int web(Settings cfg, Options options, const fs::path& program) {
             if (name == "resume") {
                 std::lock_guard guard(resume_mutex);
                 auto existing = find_corps(cfg.paths, id, true);
-                if (existing.at("online")) throw Error("corps already online");
-                fs::path sock_dir = fs::path(existing.at("socket").get<std::string>()).parent_path();
+                if (existing.value("online", false)) throw Error("corps already online");
+                fs::path sock_dir =
+                    (existing.contains("socket") && existing.at("socket").is_string() &&
+                     !existing.at("socket").get<std::string>().empty())
+                        ? fs::path(existing.at("socket").get<std::string>()).parent_path()
+                        : cfg.paths.run;
                 auto spawned = resume_process(program, id, cfg.paths.home, sock_dir);
-                for (int i = 0; i < 60; ++i) {
-                    auto row = find_corps(cfg.paths, id);
-                    if (row.at("online")) {
-                        enqueue_reap(spawned.pid);
-                        reply(res, row);
-                        return;
+                struct ChildGuard {
+                    pid_t pid;
+                    const std::function<void(pid_t)>& enqueue;
+                    ~ChildGuard() {
+                        if (pid <= 0) return;
+                        kill(-pid, SIGTERM);
+                        for (int i = 0; i < 10; ++i) {
+                            if (waitpid(pid, nullptr, WNOHANG) == pid) return;
+                            poll(nullptr, 0, 15);
+                        }
+                        kill(-pid, SIGKILL);
+                        enqueue(pid);
                     }
+                    pid_t release() {
+                        pid_t out = pid;
+                        pid = -1;
+                        return out;
+                    }
+                };
+                std::function<void(pid_t)> enqueue_fn = enqueue_reap;
+                ChildGuard child_guard{spawned.pid, enqueue_fn};
+                for (int i = 0; i < 60; ++i) {
                     int status = 0;
                     if (waitpid(spawned.pid, &status, WNOHANG) == spawned.pid) {
+                        child_guard.release();
                         auto msg = cfg.clean(read_stderr_log(spawned.err_log));
                         throw Error(msg.empty() ? ("resume failed for " + id) : msg);
                     }
-                    poll(nullptr, 0, 40);
-                }
-                // Stop timed-out resume child before returning 409 so it cannot appear as a ghost.
-                kill(-spawned.pid, SIGTERM);
-                for (int i = 0; i < 10; ++i) {
-                    if (waitpid(spawned.pid, nullptr, WNOHANG) == spawned.pid) {
-                        spawned.pid = -1;
-                        break;
+                    try {
+                        auto row = find_corps(cfg.paths, id);
+                        if (row.value("online", false)) {
+                            enqueue_reap(child_guard.release());
+                            reply(res, row);
+                            return;
+                        }
+                    } catch (const std::exception&) {
+                        // Startup-only sessions lack .meta.json until the child publishes it.
                     }
-                    poll(nullptr, 0, 15);
-                }
-                if (spawned.pid > 0) {
-                    kill(-spawned.pid, SIGKILL);
-                    enqueue_reap(spawned.pid);
+                    poll(nullptr, 0, 40);
                 }
                 auto msg = cfg.clean(read_stderr_log(spawned.err_log));
                 throw Error(msg.empty()
@@ -311,10 +378,10 @@ int web(Settings cfg, Options options, const fs::path& program) {
     std::cout << "kilncode · 本机控制台\nhttp://" << address << "/#" << token << std::endl;
     std::atomic_bool done{false};
     std::thread shutdown([&] {
-        auto reap_all = [&](bool block) {
+        auto reap_all = [&] {
             std::lock_guard lock(reap_mutex);
             for (auto it = reap_pids.begin(); it != reap_pids.end();) {
-                auto rc = waitpid(*it, nullptr, block ? 0 : WNOHANG);
+                auto rc = waitpid(*it, nullptr, WNOHANG);
                 if (rc == *it || (rc < 0 && errno == ECHILD))
                     it = reap_pids.erase(it);
                 else
@@ -322,11 +389,11 @@ int web(Settings cfg, Options options, const fs::path& program) {
             }
         };
         while (!done && !interrupted) {
-            reap_all(false);
+            reap_all();
             poll(nullptr, 0, 100);
         }
         if (interrupted) server.stop();
-        reap_all(false);
+        reap_all();
     });
     auto ok = server.listen_after_bind();
     done = true;

@@ -3,7 +3,6 @@
 
 namespace kilncode {
 void render_status(const Json& meta, bool welcome = false);
-void render_approval(const Json& req);
 void render_units(const Json& active);
 void show_status(const Json& rows, bool json);
 
@@ -15,5 +14,4 @@ struct ApprovalConsoleHooks {
 };
 
 ApprovalConsoleHooks terminal_approval_hooks(bool headless);
-void leave_approval_screen();
 } // namespace kilncode

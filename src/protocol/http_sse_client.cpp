@@ -4,6 +4,9 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <curl/curl.h>
 #include <memory>
 #include <mutex>
@@ -20,19 +23,36 @@ void ensure_curl_init() {
     });
 }
 
-std::string redact_many(std::string text, const std::string& primary,
-                        const std::vector<std::string>& extras) {
-    for (const auto& secret : extras)
-        text = redact(std::move(text), secret);
-    if (!primary.empty()) text = redact(std::move(text), primary);
-    return text;
-}
-
 std::string lower_ascii(std::string_view s) {
     std::string out(s);
     std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return out;
+}
+
+std::string redact_variant(std::string text, std::string_view secret) {
+    if (secret.size() < 4) return text;
+    text = redact(std::move(text), secret);
+    auto encoded = url_encode(secret);
+    if (encoded != secret && encoded.size() >= 4) {
+        text = redact(std::move(text), encoded);
+        auto lower_enc = lower_ascii(encoded);
+        if (lower_enc != encoded) text = redact(std::move(text), lower_enc);
+    }
+    auto escaped = dump(Json(std::string(secret)));
+    if (escaped.size() >= 6) {
+        auto inner = std::string_view(escaped).substr(1, escaped.size() - 2);
+        if (inner != secret) text = redact(std::move(text), inner);
+    }
+    return text;
+}
+
+std::string redact_many(std::string text, const std::string& primary,
+                        const std::vector<std::string>& extras) {
+    for (const auto& secret : extras)
+        text = redact_variant(std::move(text), secret);
+    if (!primary.empty()) text = redact_variant(std::move(text), primary);
+    return text;
 }
 
 bool is_retryable_status(long status) {
@@ -85,6 +105,7 @@ std::string endpoint(const TransportOptions& config) {
         std::string path = config.endpoint_path;
         if (!path.starts_with('/')) path.insert(path.begin(), '/');
         url += path;
+        validate_url(url, config.allow_internal_http, false);
     } else {
         if (config.append_v1 && !url.ends_with("/v1")) url += "/v1";
         url += (config.protocol == ProtocolKind::OpenAIResponses ? "/responses" : "/messages");
@@ -93,20 +114,60 @@ std::string endpoint(const TransportOptions& config) {
     return url;
 }
 
+bool parse_nonneg_double(std::string_view sv, double& out) {
+    if (sv.empty() || sv.size() > 32) return false;
+    bool dot = false, digit = false;
+    for (unsigned char c : sv) {
+        if (c >= '0' && c <= '9') {
+            digit = true;
+        } else if (c == '.' && !dot) {
+            dot = true;
+        } else {
+            return false;
+        }
+    }
+    if (!digit) return false;
+    std::string s(sv);
+    char* end = nullptr;
+    double val = std::strtod(s.c_str(), &end);
+    if (!end || *end != '\0' || !std::isfinite(val) || val < 0.0) return false;
+    out = val;
+    return true;
+}
+
 struct RetryAfterHeader {
     int retry_after_ms = 0;
     static size_t write(char* ptr, size_t size, size_t count, void* userdata) noexcept {
-        auto& self = *static_cast<RetryAfterHeader*>(userdata);
         size_t bytes = size * count;
-        std::string_view line(ptr, bytes);
-        if (line.size() > 12 && lower_ascii(line.substr(0, 12)) == "retry-after:") {
-            auto val = trim(line.substr(12));
-            long secs = 0;
-            auto pr = std::from_chars(val.data(), val.data() + val.size(), secs);
-            if (pr.ec == std::errc{} && pr.ptr == val.data() + val.size() && secs >= 0) {
-                long ms = std::min<long>(secs, 120) * 1000L;
-                self.retry_after_ms = static_cast<int>(ms);
+        try {
+            auto& self = *static_cast<RetryAfterHeader*>(userdata);
+            std::string_view line(ptr, bytes);
+            auto colon = line.find(':');
+            if (colon == std::string_view::npos) return bytes;
+            auto name = lower_ascii(trim(line.substr(0, colon)));
+            auto val = trim(line.substr(colon + 1));
+            if (name == "retry-after-ms") {
+                double ms_val = 0.0;
+                if (parse_nonneg_double(val, ms_val)) {
+                    self.retry_after_ms = static_cast<int>(std::clamp(std::ceil(ms_val), 0.0, 120000.0));
+                }
+            } else if (name == "retry-after") {
+                double secs = 0.0;
+                if (parse_nonneg_double(val, secs)) {
+                    double ms = std::clamp(secs * 1000.0, 0.0, 120000.0);
+                    self.retry_after_ms = static_cast<int>(std::ceil(ms));
+                } else if (!val.empty()) {
+                    time_t target = curl_getdate(val.c_str(), nullptr);
+                    if (target != static_cast<time_t>(-1)) {
+                        double diff = std::difftime(target, std::time(nullptr));
+                        if (diff > 0.0) {
+                            double ms = std::clamp(diff * 1000.0, 0.0, 120000.0);
+                            self.retry_after_ms = static_cast<int>(std::ceil(ms));
+                        }
+                    }
+                }
             }
+        } catch (...) {
         }
         return bytes;
     }
@@ -114,13 +175,15 @@ struct RetryAfterHeader {
 
 struct Stream {
     CURL* curl;
-    std::function<void(const Json&)> receive;
+    std::function<void(const Json&, const std::string&)> receive;
     std::exception_ptr failure;
     std::string buffer;
     std::string data;
     std::string event_type;
     size_t total = 0;
+    size_t scan_offset = 0;
     bool plain = false;
+    bool sse_started = false;
     bool bom_checked = false;
     bool has_data = false;
     SteadyClock::time_point last_data_at = SteadyClock::now();
@@ -135,26 +198,11 @@ struct Stream {
         if (!had || ev_data.empty() || ev_data == "[DONE]") return;
         last_data_at = SteadyClock::now();
         auto parsed = Json::parse(ev_data);
-        if (ev_type == "error") {
-            std::string kind;
-            if (parsed.is_object()) {
-                if (parsed.contains("error") && parsed["error"].is_object()) {
-                    auto it = parsed["error"].find("type");
-                    if (it != parsed["error"].end() && it->is_string()) kind = it->get<std::string>();
-                }
-                if (kind.empty()) {
-                    auto it = parsed.find("type");
-                    if (it != parsed.end() && it->is_string()) kind = it->get<std::string>();
-                }
-            }
-            if (kind == "overloaded_error" || kind == "rate_limit_error" || kind == "api_error")
-                throw TransportError("stream error: " + kind);
-            throw Error("API error: " + clip(dump(parsed), 500));
-        }
-        receive(parsed);
+        receive(parsed, ev_type);
     }
 
     void process_line(std::string_view line) {
+        sse_started = true;
         if (line.empty()) {
             dispatch();
         } else if (line.starts_with("event:")) {
@@ -177,7 +225,11 @@ struct Stream {
         buffer.append(chunk);
         long status = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-        if (status < 200 || status >= 300 || plain) return;
+        if (status < 200 || status >= 300) return;
+        if (plain) {
+            last_data_at = SteadyClock::now();
+            return;
+        }
         if (!bom_checked) {
             if (buffer.size() < 3) {
                 if (buffer.starts_with("\xEF") &&
@@ -189,18 +241,23 @@ struct Stream {
                 bom_checked = true;
             }
         }
-        auto first = buffer.find_first_not_of("\r\n\t ");
-        if (first != buffer.npos && buffer[first] == '{') {
-            plain = true;
-            last_data_at = SteadyClock::now();
-            return;
+        if (!sse_started) {
+            auto first = buffer.find_first_not_of("\r\n\t ");
+            if (first != buffer.npos && buffer[first] == '{') {
+                plain = true;
+                last_data_at = SteadyClock::now();
+                return;
+            }
         }
         size_t start = 0;
+        size_t search_from = scan_offset;
+        bool deferred_cr = false;
         while (start < buffer.size()) {
-            auto pos = buffer.find_first_of("\r\n", start);
+            auto pos = buffer.find_first_of("\r\n", search_from);
             if (pos == buffer.npos) break;
             if (buffer[pos] == '\r' && pos + 1 == buffer.size()) {
                 // Wait for the next chunk so a split CRLF does not double-dispatch.
+                deferred_cr = true;
                 break;
             }
             std::string_view line(buffer.data() + start, pos - start);
@@ -209,8 +266,44 @@ struct Stream {
                 start = pos + 2;
             else
                 start = pos + 1;
+            search_from = start;
         }
-        buffer.erase(0, start);
+        if (start > 0) buffer.erase(0, start);
+        scan_offset = deferred_cr ? (buffer.size() - 1) : buffer.size();
+    }
+
+    void flush_eof() {
+        // At EOF no further chunk can arrive, so flush any trailing bare '\r'.
+        size_t start = 0;
+        while (start < buffer.size()) {
+            auto pos = buffer.find_first_of("\r\n", start);
+            if (pos == buffer.npos) break;
+            process_line(std::string_view(buffer.data() + start, pos - start));
+            if (buffer[pos] == '\r' && pos + 1 < buffer.size() && buffer[pos + 1] == '\n')
+                start = pos + 2;
+            else
+                start = pos + 1;
+        }
+        if (start > 0) buffer.erase(0, start);
+        scan_offset = 0;
+        if (!buffer.empty()) {
+            auto tail = trim(buffer);
+            if (tail.empty() || buffer.starts_with(':') || tail == "data: [DONE]" ||
+                tail == "data:[DONE]") {
+                buffer.clear();
+            } else {
+                throw TransportError("truncated SSE frame at EOF");
+            }
+        }
+        if (has_data) {
+            if (data == "[DONE]") {
+                has_data = false;
+                data.clear();
+                event_type.clear();
+            } else {
+                throw TransportError("truncated SSE frame at EOF");
+            }
+        }
     }
 
     static size_t write(char* ptr, size_t size, size_t count, void* userdata) noexcept {
@@ -252,6 +345,9 @@ int progress(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 
 struct Headers {
     curl_slist* head = nullptr;
+    Headers() = default;
+    Headers(const Headers&) = delete;
+    Headers& operator=(const Headers&) = delete;
     ~Headers() { curl_slist_free_all(head); }
     void add(const std::string& line) {
         auto* next = curl_slist_append(head, line.c_str());
@@ -294,18 +390,20 @@ Json http_get_json(const std::string& url,
                    const std::function<void()>& pump) {
     ensure_curl_init();
     std::string clean_url = url;
-    while (clean_url.ends_with('/'))
-        clean_url.pop_back();
+    if (clean_url.find('?') == std::string::npos) {
+        while (clean_url.ends_with('/'))
+            clean_url.pop_back();
+    }
     validate_url(clean_url, allow_internal_http, true);
     Headers headers;
     headers.add("Accept: application/json");
     for (const auto& [name, val] : extra_headers)
         headers.add(name + ": " + val);
+    RawBuffer buf;
+    RetryAfterHeader retry_after;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     auto* curl = handle.get();
     if (!curl) throw Error("curl initialization failed");
-    RawBuffer buf;
-    RetryAfterHeader retry_after;
     curl_easy_setopt(curl, CURLOPT_URL, clean_url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "kilncode/" KILNCODE_VERSION);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.head);
@@ -342,11 +440,15 @@ Json http_get_json(const std::string& url,
 }
 
 void post(const TransportOptions& config, const Json& body,
-          const std::function<void(const Json&)>& receive) {
+          const std::function<void(const Json&, const std::string&)>& receive) {
     ensure_curl_init();
     auto url = endpoint(config);
-    if ((!config.anonymous && config.api_key.empty()) ||
-        config.api_key.find_first_of(" \t\r\n") != std::string::npos)
+    auto has_bad_secret_char = [](std::string_view s) {
+        for (unsigned char c : s)
+            if (c <= 0x20 || c >= 0x7f) return true;
+        return false;
+    };
+    if ((!config.anonymous && config.api_key.empty()) || has_bad_secret_char(config.api_key))
         throw Error(config.auth_label.empty() ? "请设置有效的 KILNCODE_API_KEY"
                                               : "请设置有效的 " + config.auth_label);
     Headers headers;
@@ -355,12 +457,13 @@ void post(const TransportOptions& config, const Json& body,
     headers.add("Expect:");
     for (const auto& [name, val] : config.headers)
         headers.add(name + ": " + val);
+    auto payload = dump(body);
+    Stream stream{nullptr, receive, {}, {}, {}, {}};
+    RetryAfterHeader retry_after;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     auto* curl = handle.get();
     if (!curl) throw Error("curl initialization failed");
-    auto payload = dump(body);
-    Stream stream{curl, receive, {}, {}, {}, {}};
-    RetryAfterHeader retry_after;
+    stream.curl = curl;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "kilncode/" KILNCODE_VERSION);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str());
@@ -403,9 +506,9 @@ void post(const TransportOptions& config, const Json& body,
     }
     try {
         if (stream.plain) {
-            receive(Json::parse(stream.buffer));
-        } else if (stream.has_data || !trim(stream.buffer).empty()) {
-            throw TransportError("truncated SSE frame at EOF");
+            receive(Json::parse(stream.buffer), "");
+        } else {
+            stream.flush_eof();
         }
     } catch (const Json::exception&) {
         throw TransportError("invalid or incomplete API response");

@@ -44,6 +44,15 @@ void print(const Json& data, bool json) {
             std::cout << dump(item) << "\n";
 }
 Json resolve(const Paths& p, const std::string& actor) {
+    if (actor != "last" && identifier(actor)) {
+        std::error_code ec;
+        auto direct = p.sessions / (actor + ".jsonl");
+        auto st = fs::symlink_status(direct, ec);
+        if (!ec && fs::is_regular_file(st)) {
+            auto rows = lines(direct);
+            if (!rows.empty() && rows[0].value("actor", "") == actor) return rows;
+        }
+    }
     auto files = session_files(p);
     for (const auto& file : files) {
         if (file.at("actor") == actor) return lines(file.at("file").get<std::string>());
@@ -68,7 +77,12 @@ void forge(const Settings& cfg, const std::string& name, const Json& candidate) 
     auto root = cfg.paths.home / "plugins";
     if (!fs::exists(root)) private_dir(root);
     auto dest = root / name;
-    if (fs::exists(dest)) throw Error("plugin already exists: " + name);
+    {
+        std::error_code ec;
+        auto st = fs::symlink_status(dest, ec);
+        if (!ec && st.type() != fs::file_type::not_found)
+            throw Error("plugin already exists: " + name);
+    }
     auto dir = root / (".forge-" + new_id());
     private_dir(dir);
     struct TempGuard {
@@ -101,6 +115,12 @@ void forge(const Settings& cfg, const std::string& name, const Json& candidate) 
         {"harness", {{"lease", lease_for(code)}, {"mutates_files", true}, {"timeout_sec", 120}}}};
     write_new(dir / "run.py", script, 0700);
     write_new(dir / "plugin.json", dump(plugin, 2) + "\n", 0600);
+    {
+        std::error_code ec;
+        auto st = fs::symlink_status(dest, ec);
+        if (!ec && st.type() != fs::file_type::not_found)
+            throw Error("plugin already exists: " + name);
+    }
     fs::rename(dir, dest);
     guard.committed = true;
     std::cout << "已生成 " << dest << "，尚未执行。检查脚本后使用 /reload 加载。\n";
@@ -136,16 +156,23 @@ bool is_hex64(std::string_view s) {
 void gc_objects(const Paths& paths) {
     auto objects = paths.space / "objects";
     if (!fs::is_directory(objects) || fs::is_symlink(objects)) return;
-    auto journal_lock = lock_file(paths.run / "journal.lock", LOCK_EX | LOCK_NB);
+    auto leases = paths.run / "leases";
+    if (!fs::is_directory(leases) || fs::is_symlink(leases)) return;
+    auto journal_lock = lock_file(leases / "journal.lock", LOCK_EX | LOCK_NB);
     if (!journal_lock) return;
+    auto scan_lock = lock_file(leases / "scan.lock", LOCK_EX | LOCK_NB);
+    if (!scan_lock) return;
     if (fs::exists(paths.space / "file_journal.pending")) return;
+    std::vector<Fd> held_locks;
     std::set<std::string> live_sessions;
     if (fs::is_directory(paths.run)) {
         for (const auto& entry : fs::directory_iterator(paths.run)) {
             if (entry.is_symlink()) continue;
             auto name = entry.path().filename().string();
             if (name.ends_with(".lock") && name != "journal.lock" && name != "scan.lock") {
-                if (!lock_file(entry.path(), LOCK_EX | LOCK_NB)) return;
+                auto lk = lock_file(entry.path(), LOCK_EX | LOCK_NB);
+                if (!lk) return;
+                held_locks.push_back(std::move(lk));
             }
             if (name.ends_with(".meta.json")) {
                 try {
@@ -197,7 +224,10 @@ void gc_objects(const Paths& paths) {
         if (ec) break;
         if (entry.is_symlink() || !entry.is_regular_file()) continue;
         auto name = entry.path().filename().string();
-        if (is_hex64(name) && !keep.contains(name)) fs::remove(entry.path(), ec);
+        if (is_hex64(name) && !keep.contains(name)) {
+            std::error_code rm_ec;
+            fs::remove(entry.path(), rm_ec);
+        }
     }
 }
 }
@@ -229,7 +259,7 @@ int history(const Settings& cfg, const Options& opt) {
                     continue;
                 }
                 // Never unlink the lock inode. Keep the discovery record until cleanup succeeds.
-                for (const char* ext : {".sock", ".whitelist.json", ".policy.lock"})
+                for (const char* ext : {".sock", ".whitelist.json", ".policy.lock", ".stderr.log"})
                     fs::remove(paths.run / (cid + ext));
                 remove_wave_dirs(paths.run, cid);
                 remove_log(paths.run / (cid + ".inbox.jsonl"));
@@ -257,7 +287,8 @@ int history(const Settings& cfg, const Options& opt) {
                             if (!id.empty()) throw Error("cannot clean an online corps: " + id);
                             continue;
                         }
-                        for (const char* ext : {".sock", ".whitelist.json", ".policy.lock"})
+                        for (const char* ext :
+                             {".sock", ".whitelist.json", ".policy.lock", ".stderr.log"})
                             fs::remove(paths.run / (cid + ext));
                         remove_wave_dirs(paths.run, cid);
                         remove_log(paths.run / (cid + ".inbox.jsonl"));
