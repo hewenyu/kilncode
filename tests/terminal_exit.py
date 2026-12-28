@@ -6,7 +6,6 @@ import select
 import signal
 import subprocess
 import sys
-import termios
 import threading
 import time
 import unittest
@@ -161,19 +160,31 @@ class TerminalExit(CLI):
         self.addCleanup(os.close, slave)
         self.addCleanup(os.close, master)
         os.set_blocking(master, False)
-        saved = termios.tcgetattr(slave)
-        launch = ("import fcntl, os, signal, sys, termios\n"
+        # Like a shell, the session leader must outlive the CLI. Darwin revokes
+        # access to the slave when the controlling session leader exits, so
+        # compare the complete attributes inside that still-live session.
+        launch = ("import fcntl, os, signal, subprocess, sys, termios\n"
                   "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
                   "if os.tcgetpgrp(0) != os.getpgrp():\n"
                   "    old = signal.signal(signal.SIGTTOU, signal.SIG_IGN)\n"
                   "    os.tcsetpgrp(0, os.getpgrp())\n"
                   "    signal.signal(signal.SIGTTOU, old)\n"
                   "if os.tcgetpgrp(0) != os.getpgrp(): sys.exit('no foreground group')\n"
-                  "os.execv(sys.argv[1], sys.argv[1:])")
+                  "saved = termios.tcgetattr(0)\n"
+                  "result = subprocess.run(sys.argv[1:], timeout=22)\n"
+                  "if termios.tcgetattr(0) != saved: sys.exit('terminal settings changed')\n"
+                  "sys.exit(result.returncode)")
         p = subprocess.Popen([sys.executable, "-c", launch, BIN, "--name", "foreground"],
                              stdin=slave, stdout=slave, stderr=slave, cwd=self.root,
                              env=self.env, start_new_session=True)
-        self.addCleanup(p.kill)
+        def stop_group():
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        self.addCleanup(stop_group)
         waiting, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
@@ -208,8 +219,7 @@ class TerminalExit(CLI):
         release.set()
         os.write(master, b"\003")
         drain_until("exit", lambda: p.poll() is not None, 2)
-        self.assertEqual(p.returncode, 0)
-        self.assertEqual(termios.tcgetattr(slave), saved)
+        self.assertEqual(p.returncode, 0, output[-512:].decode(errors="replace"))
         self.assertTrue(any(e["type"] == "turn_error" and e["payload"]["cancelled"]
                             for e in self.events("foreground")))
 
