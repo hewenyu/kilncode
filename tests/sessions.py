@@ -38,12 +38,22 @@ class Sessions(CLI):
         self.assertFalse(row["unfinished"])
 
     def test_user_input_before_first_thinking_snapshot_runs_once(self):
+        self.check_pending_task(inbound=False)
+
+    def test_inbox_user_input_commits_cursor_before_snapshot(self):
+        self.check_pending_task(inbound=True)
+
+    def check_pending_task(self, inbound):
         w = self.window("dev")
         meta = next(self.home.rglob("dev.meta.json"))
         old = json.loads(meta.read_text())
-        w.send("pending task")
+        if inbound:
+            self.cli("send", "dev", "pending task")
+        else:
+            w.send("pending task")
         w.expect("成功")
         w.exit()
+        # Keep the real committed task but roll its index back to the idle prompt.
         log = next(self.home.rglob("dev.jsonl"))
         rows = log.read_bytes().splitlines(keepends=True)
         end = next(i + 1 for i, r in enumerate(rows) if json.loads(r)["type"] == "user_input")
@@ -54,12 +64,12 @@ class Sessions(CLI):
         self.cli("resume", "dev")
         self.cli("resume", "dev")
         self.assertEqual(len(self.api.requests), 1)
-        self.assertIn("pending task", json.dumps(self.api.requests[0][2]))
+        self.assertEqual(json.dumps(self.api.requests[0][2]["input"]).count("pending task"), 1)
         self.assertEqual([e["type"] for e in self.events("dev")].count("user_input"), 1)
 
     def check_interruption(self, action, sender):
         tx = self.window("tx")
-        self.window("rx")
+        rx = self.window("rx")
         self.sequence(answer(call("shell", {"command": "touch started; exec sleep 30"})))
         mid = json.loads(self.cli("send", "--name", "tx", "rx", "work").stdout)["id"]
         self.wait(lambda: (self.root / "started").exists())
@@ -68,6 +78,7 @@ class Sessions(CLI):
             tx.exit()
         elif sender == "disconnected":
             sock.rename(sock.with_suffix(".away"))
+        old = self.rpc("rx")
         self.rpc("rx", "control", action=action)
         self.wait(lambda: any(e["type"] == "turn_error" for e in self.events("rx")))
         inbox = sock.with_suffix(".inbox.jsonl")
@@ -78,6 +89,7 @@ class Sessions(CLI):
         self.assertFalse(self.rpc("rx").get("reply_pending"))
         if sender == "online":
             tx.expect("未完成")
+        return rx, old, inbox
 
     def test_abort_delivers_to_online_sender(self):
         self.check_interruption("abort_tool", "online")
@@ -87,6 +99,24 @@ class Sessions(CLI):
 
     def test_abort_delivers_to_offline_sender(self):
         self.check_interruption("abort_tool", "offline")
+
+    def test_queued_reply_not_duplicated_while_continuing(self):
+        rx, old, inbox = self.check_interruption("abort_tool", "offline")
+        rx.exit()
+        delivered = inbox.read_bytes()
+        # Stop immediately after the inbox append, before the local receipt
+        # and turn_error were committed. Resume sees an unfinished tool turn.
+        log = next(self.home.rglob("rx.jsonl"))
+        rows = log.read_bytes().splitlines(keepends=True)
+        end = next(i for i, r in enumerate(rows) if json.loads(r)["type"] == "corps_msg_out")
+        log.write_bytes(b"".join(rows[:end]))
+        old.update(online=False, pid=0)
+        inbox.with_name("rx.meta.json").write_text(json.dumps(old))
+        self.sequence(answer(text="continued"))
+        # The interrupted shell still counts as unresolved.
+        self.assertIn("continued", self.cli("resume", "rx", code=1).stdout)
+        self.assertEqual(inbox.read_bytes(), delivered)
+        self.assertFalse(self.rows("rx")[0].get("reply_pending"))
 
     def test_reply_survives_failed_enqueue_and_stale_pending_snapshot(self):
         self.cli("--name", "tx", "init")

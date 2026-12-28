@@ -25,11 +25,15 @@ class Waves(CLI):
         meta = json.loads(snapshot.read_text())
         meta.update(seq=cut, status="tool_running", tool="spawn_unit", unfinished=True,
                     summary="", last_units=[])
+        if boundary == "complete":
+            # A stale snapshot may also predate wave assignment.
+            meta.update(seq=next(e["seq"] for e in events if e["type"] == "tool_call"), wave=0)
         snapshot.write_text(json.dumps(meta))
 
         self.sequence(answer(text="reviewed"))
         self.cli("resume", "lead", code=1 if boundary == "missing" else 0)
         self.assertEqual(len(self.api.requests), 5)
+        self.assertEqual(self.rows("lead")[0]["wave"], 1)
         body = self.api.requests[-1][2]
         self.assertNotIn("MUST call spawn_unit", body["instructions"])
         row, = [e["payload"] for e in self.events("lead") if e["type"] == "tool_result"]
@@ -181,6 +185,7 @@ print(json.dumps("done"))""", harness={"mutates_files": False})
         if ok:
             self.assertEqual(report["risks"], [])
         else:
+            self.assertTrue(report["process_ok"])
             self.assertIn("build_report", str(report["risks"]))
             self.assertIn("first", str(report["risks"]))
 
