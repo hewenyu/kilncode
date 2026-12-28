@@ -71,6 +71,38 @@ roles:
                 self.cli("models", code=1)
                 self.assertEqual(self.file.read_text(), bad)
 
+    def test_project_cannot_retarget_a_saved_key_even_after_trust(self):
+        self.file.write_text(f"""trusted_workspaces: [{json.dumps(str(self.root.resolve()))}]
+providers:
+  lab: {{base_url: "{self.url}/v1", api_key: "{KEY}"}}
+profiles:
+  lab: {{provider: lab, model: example}}
+roles:
+  commander: {{default: lab}}
+  executor: {{default: lab}}
+""")
+        self.config({"profiles": {"lab": {"base_url": self.url + "/other"}}}, local=True)
+        self.assertIn("base_url", self.cli("models", code=1).stderr)
+        self.assertFalse(self.api.requests)
+
+    def test_model_catalog_duplicate_and_similar_ids_never_shadow_real_selection(self):
+        self.api.get_respond = lambda *_: (200, {"data": [
+            {"id": "vendor/a"}, {"id": "custom"}, {"id": "vendor/a"}, {"id": "model-3"}]})
+        win = self.window("catalog")
+        for label, value in [("Enter 开始配置", ""), ("Base URL", self.url), ("输入 API 密钥", KEY),
+                             ("选择模型", "vendor/a"), ("选择推理强度", "auto"),
+                             ("执行模型", "单独选择"), ("选择模型", "custom"),
+                             ("选择推理强度", "low"), ("上下文窗口", "128K"),
+                             ("自动压缩比例", "80%"), ("确认提供商", "")]:
+            win.expect(label)
+            win.send(value)
+        win.expect("已保存")
+        result = json.loads(self.cli("models", "--model", "custom").stdout)
+        self.assertEqual(len(result["candidates"]["commander"]), 3)
+        for role in ("commander", "executor"):
+            self.assertEqual(result["routing"][role]["model"], "custom")
+        self.assertEqual(len(self.api.requests), 1)
+
     def test_workspace_cannot_override_provider(self):
         self.config({"providers": {"local": {"base_url": self.url}}}, local=True)
         self.assertIn("providers", self.cli("models", code=1).stderr)
@@ -106,10 +138,16 @@ class Runtime(CLI):
         os.write(win.master, b"\x1b[B\r")
         win.expect("kilncode resume detached")
         self.assertEqual(win.p.wait(timeout=3), 0)
-        self.assertTrue(self.rows("detached")[0]["headless"])
+        win.exit()  # Close the terminal completely before allowing the HTTP response.
+        state = self.rpc("detached")
+        self.assertTrue(state["headless"])
+        self.assertNotEqual(state["pid"], win.p.pid)
+        self.assertEqual(os.getsid(state["pid"]), state["pid"])
+        self.assertEqual(os.getpgid(state["pid"]), state["pid"])
         gate.set()
-        self.wait(lambda: not self.rows())
-        self.assertIn("background-result", str(self.events("detached")))
+        self.wait(lambda: not self.rows("detached")[0]["online"])
+        self.assertEqual([e["payload"]["text"] for e in self.events("detached")
+                          if e["type"] == "assistant_output"], ["background-result"])
         self.assertEqual(len(self.api.requests), 1)
         self.window("detached", resume=True)
 

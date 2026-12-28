@@ -630,8 +630,10 @@ class Protocols(CLI):
         t.start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
+        self.config({"retry": {"base_delay_ms": 1, "max_delay_ms": 20},
+                     "profiles": {"flash": {"base_url": f"http://127.0.0.1:{srv.server_port}"}}})
+        res = self.cli("--name", "rhdr", "hi")
         self.config({"retry": {"base_delay_ms": 1, "max_delay_ms": 20}})
-        res = self.cli("--name", "rhdr", "hi", env={"KILNCODE_BASE_URL": f"http://127.0.0.1:{srv.server_port}"})
         self.assertEqual(res.stdout, "retry-hdr-ok\n")
         retries = [e["payload"]["delay_ms"] for e in self.events("rhdr") if e["type"] == "upstream_retry"]
         self.assertEqual(retries[0], 5)

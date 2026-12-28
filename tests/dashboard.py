@@ -5,7 +5,7 @@ import subprocess
 import threading
 import unittest
 
-from support import answer, call, outputs, profiles
+from support import mock_routes, answer, call, outputs, profiles
 from web import Console as HTTPConsole
 
 
@@ -14,6 +14,7 @@ class Dashboard(HTTPConsole):
         lab = self.base / "release-kit"
         lab.mkdir()
         profile = profiles(self.env["KILNCODE_BASE_URL"])
+        profile["profiles"].update(mock_routes(self.env["KILNCODE_BASE_URL"])["profiles"])
         profile["roles"]["commander"]["candidates"].insert(0, "flash")
         profile["roles"]["executor"]["candidates"].insert(0, "flash-messages")
         self.config(profile)
