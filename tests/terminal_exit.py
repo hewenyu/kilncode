@@ -170,9 +170,16 @@ class TerminalExit(CLI):
                   "    os.tcsetpgrp(0, os.getpgrp())\n"
                   "    signal.signal(signal.SIGTTOU, old)\n"
                   "if os.tcgetpgrp(0) != os.getpgrp(): sys.exit('no foreground group')\n"
-                  "saved = termios.tcgetattr(0)\n"
+                  # Darwin sets PENDIN when ICANON returns. A read readiness
+                  # query lets the line discipline finish that transition
+                  # without consuming input. Compare every flag and control key.
+                  "def settings():\n"
+                  "    if sys.platform == 'darwin': fcntl.ioctl(0, termios.FIONREAD, bytes(4))\n"
+                  "    return termios.tcgetattr(0)\n"
+                  "saved = settings()\n"
                   "result = subprocess.run(sys.argv[1:], timeout=22)\n"
-                  "if termios.tcgetattr(0) != saved: sys.exit('terminal settings changed')\n"
+                  "restored = settings()\n"
+                  "if restored != saved: sys.exit(f'tty changed: {saved!r} to {restored!r}')\n"
                   "sys.exit(result.returncode)")
         p = subprocess.Popen([sys.executable, "-c", launch, BIN, "--name", "foreground"],
                              stdin=slave, stdout=slave, stderr=slave, cwd=self.root,
