@@ -4,7 +4,7 @@ import os
 import subprocess
 import unittest
 
-from support import BIN, CLI, answer, call
+from support import BIN, CLI, answer, call, outputs
 
 
 def create(path):
@@ -214,6 +214,7 @@ class Rollback(CLI):
         journal.write_bytes(b"".join(rows[:3]))
         (self.root / "a").write_text("external")
         (self.root / "b").write_text("b")
+        os.chmod(self.root / "b", json.loads(rows[1])["after_mode"])
         self.assertIn("rolled back 1 files", self.cli("rollback", "dev").stdout)
         self.assertEqual((self.root / "a").read_text(), "external")
         self.assertFalse((self.root / "b").exists())
@@ -258,16 +259,144 @@ class Rollback(CLI):
         cr_row = self.journal("cr")[0]
         self.assertIn("-bar", cr_row["patch"])
         self.assertIn("+Xbar", cr_row["patch"])
-        # Pending conflict when target file became a symlink reports clean conflict error.
+        # Pending conflict when target file became a symlink: rollback rejects, journal stays readable.
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
         pending = journal.with_name("file_journal.pending")
         target = self.root / "sym_target"
         target.symlink_to("missing")
         fake = dict(row, path="sym_target", after_hash="0" * 64, before_hash="")
         pending.write_text(json.dumps({"offset": len(journal.read_bytes()), "change": fake}))
-        self.assertIn("symbolic link", self.cli("journal", "--json", code=1).stderr)
+        self.assertIn("symbolic link", self.cli("rollback", "um", code=1).stderr)
+        jproc = self.cli("journal", "--json")
+        self.assertIn("symbolic link", jproc.stderr)
+        self.assertEqual([r["path"] for r in json.loads(jproc.stdout)], ["secret_mode.txt", "win.txt"])
         self.assertTrue(pending.exists())
         pending.unlink()
+        # CRLF edit with old_str == "\n" must not produce \r\r\n.
+        crlf2 = self.root / "win2.txt"
+        crlf2.write_bytes(b"alpha\r\nbeta")
+        self.sequence(
+            answer(call("read_file", {"path": "win2.txt"})),
+            answer(call("edit_file", {"path": "win2.txt", "old_str": "\n", "new_str": "\nmid\n"})),
+            answer(text="ok"))
+        self.cli("--name", "cr2", "edit crlf newline")
+        self.assertEqual(crlf2.read_bytes(), b"alpha\r\nmid\r\nbeta")
+
+    def test_journal_view_nonblocking_and_pending_conflict_triage(self):
+        import fcntl, threading
+        self.sequence(create("base.txt"), answer(text="done"))
+        self.cli("--name", "dev", "init")
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        pending = journal.with_name("file_journal.pending")
+        jlock = journal.parent / "run/leases/journal.lock"
+        row, = self.journal()
+        # External disk conflict: rollback refuses, but read-only journal --json succeeds for triage.
+        fake = dict(row, path="base.txt", after_hash="f" * 64, before_hash="0" * 64)
+        pending.write_text(json.dumps({"offset": len(journal.read_bytes()), "change": fake}))
+        self.assertIn("conflict", self.cli("rollback", "dev", code=1).stderr)
+        triage = self.cli("journal", "--json")
+        self.assertIn("conflict", triage.stderr)
+        self.assertEqual([r["path"] for r in json.loads(triage.stdout)], ["base.txt"])
+        self.assertTrue(pending.exists())
+        # While another process holds journal.lock exclusively, journal --json must not block.
+        with jlock.open("a+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                fast = self.cli("journal", "--json")
+                self.assertEqual([r["path"] for r in json.loads(fast.stdout)], ["base.txt"])
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+        pending.unlink()
+        # Wave worker emitting a large diff while commander serves UDS changes RPC must not deadlock (F-02).
+        big_text = ("line-" + "x" * 120 + "\n") * 120
+        stop_poll = threading.Event()
+        rpc_errors = []
+        self.sequence(
+            answer(call("spawn_unit", {"task": "write big", "files": ["big.txt"]})),
+            answer(call("edit_file", {"path": "big.txt", "new_str": big_text})),
+            answer(text="worker done"),
+            answer(text="wave finished"))
+        w = self.window("lead")
+        def hammer_changes():
+            while not stop_poll.is_set():
+                try:
+                    self.rpc("lead", "changes")
+                except Exception as exc:
+                    rpc_errors.append(exc)
+        t = threading.Thread(target=hammer_changes)
+        t.start()
+        try:
+            w.send("/swarm write big")
+            w.expect("wave finished", 12)
+        finally:
+            stop_poll.set()
+            t.join(timeout=5)
+        self.assertEqual(rpc_errors, [])
+        self.assertEqual((self.root / "big.txt").read_text(), big_text)
+
+    def test_hierarchical_wave_rollback_both_directions(self):
+        # Direction 1: child rollback first, then parent rollback completes remaining sibling without CAS conflict.
+        def make_responder(file_map, done_text):
+            def respond(body):
+                prompt = body["input"][0]["content"]
+                out = outputs(body)
+                if prompt in file_map:
+                    if not out:
+                        path = file_map[prompt]
+                        return answer(call("edit_file", {"path": path, "new_str": path}))
+                    return answer(text=prompt + " done")
+                if not out:
+                    units = [{"name": f"u{i+1}", "task": task, "files": [path]}
+                             for i, (task, path) in enumerate(file_map.items())]
+                    return answer(call("spawn_unit", {"units": units}))
+                return answer(text=done_text)
+            return respond
+
+        self.api.respond = make_responder({"make a": "a.txt", "make b": "b.txt"}, "wave one done")
+        self.cli("--name", "chief", "swarm", "two files")
+        self.assertTrue((self.root / "a.txt").exists() and (self.root / "b.txt").exists())
+        self.cli("rollback", "chief/wave-01/unit-1")
+        self.assertFalse((self.root / "a.txt").exists())
+        self.assertTrue((self.root / "b.txt").exists())
+        res = self.cli("rollback", "chief")
+        self.assertIn("rolled back 1 files", res.stdout)
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertIn("no reversible turns", self.cli("rollback", "chief", code=1).stderr)
+        # Direction 2: parent rollback first, then child rollback sees path already undone.
+        self.cli("clean", "chief")
+        self.api.respond = make_responder({"make c": "c.txt", "make d": "d.txt"}, "wave two done")
+        self.cli("--name", "chief", "swarm", "two more files")
+        self.cli("rollback", "chief")
+        self.assertFalse((self.root / "c.txt").exists())
+        self.assertFalse((self.root / "d.txt").exists())
+        self.assertIn("no reversible turns",
+                      self.cli("rollback", "chief/wave-01/unit-1", code=1).stderr)
+
+    def test_private_files_symlink_agents_and_oversized_edit_rejected(self):
+        # Symlink AGENTS.md must not crash Files::instructions().
+        (self.root / "CLAUDE.md").write_text("# rules\n")
+        (self.root / "AGENTS.md").symlink_to("CLAUDE.md")
+        for secret_file in (".envrc", ".npmrc", ".netrc", ".pypirc"):
+            (self.root / secret_file).write_text("TOKEN=secret\n")
+        (self.root / ".aws").mkdir()
+        (self.root / ".aws/credentials").write_text("secret\n")
+        self.sequence(
+            answer(call("read_file", {"path": ".envrc"}, "p1"),
+                   call("read_file", {"path": ".npmrc"}, "p2"),
+                   call("read_file", {"path": ".netrc"}, "p3"),
+                   call("read_file", {"path": ".pypirc"}, "p4"),
+                   call("read_file", {"path": ".aws/credentials"}, "p5"),
+                   call("edit_file", {"path": "huge.txt", "new_str": "x" * (1024 * 1024 + 10)}, "big")),
+            answer(text="checked"))
+        self.cli("--name", "sec", "check boundaries", code=1)
+        results = [e["payload"] for e in self.events("sec") if e["type"] == "tool_result"]
+        for r in results[:5]:
+            self.assertEqual(r["status"], "error")
+            self.assertIn("outside the allowed workspace", r["content"])
+        self.assertEqual(results[5]["status"], "error")
+        self.assertIn("1 MiB", results[5]["content"])
+        objects = next(self.home.rglob("objects"))
+        self.assertEqual(list(objects.iterdir()), [])
 
 
 if __name__ == "__main__":

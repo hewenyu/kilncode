@@ -1,6 +1,7 @@
 #include "harness/files.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <fcntl.h>
 #include <random>
@@ -16,32 +17,48 @@ std::string lower_ascii(std::string_view s) {
     });
     return out;
 }
+
+std::error_code sync_dir_fd(int fd) {
+    if (fsync(fd) < 0 && errno != EINVAL && errno != ENOTSUP)
+        return {errno, std::generic_category()};
+    return {};
+}
 } // namespace
 
 bool is_private_name(std::string_view name) {
     auto lower = lower_ascii(name);
     return lower == ".git" || lower == ".kilncode" || lower == ".ssh" || lower == ".gnupg" ||
-           lower == ".env" || (lower.starts_with(".env.") && lower != ".env.example") ||
+           lower == ".env" || lower == ".envrc" || lower == ".npmrc" || lower == ".netrc" ||
+           lower == ".aws" || lower == ".pypirc" ||
+           (lower.starts_with(".env.") && lower != ".env.example") ||
            lower.starts_with(".kiln-write-");
+}
+
+bool same_host_path(const fs::path& a, const fs::path& b) {
+    auto na = a.lexically_normal();
+    auto nb = b.lexically_normal();
+#ifdef __APPLE__
+    if (lower_ascii(na.string()) == lower_ascii(nb.string())) return true;
+#endif
+    return na == nb;
 }
 
 namespace {
 constexpr size_t file_limit = 1024 * 1024;
+}
 
-Fd directory(const fs::path& root, const fs::path& parent, bool create = false) {
+Fd Files::open_dir(const fs::path& relative, bool create) const {
     constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    Fd dir(open(root.c_str(), flags));
+    Fd dir(open(root_.c_str(), flags));
     if (!dir) system_error("open workspace");
-    for (const auto& part : parent) {
-        if (part == ".") continue;
+    for (const auto& part : relative) {
+        if (part == "." || part.empty()) continue;
         if (create && mkdirat(dir.get(), part.c_str(), 0755) != 0 && errno != EEXIST)
             system_error("create directory");
         dir = Fd(openat(dir.get(), part.c_str(), flags));
         if (!dir) system_error("open directory " + part.string());
     }
     return dir;
-}
-
 }
 
 fs::path Files::checked(std::string_view name) const {
@@ -59,15 +76,11 @@ fs::path Files::checked(std::string_view name) const {
             throw Error("private directory or symbolic link is not allowed");
         if (fs::exists(st)) {
             auto real = fs::canonical(candidate);
-            if (real == home_)
+            if (same_host_path(real, home_))
                 throw Error("private directory or symbolic link is not allowed");
             relative /= real.filename();
         } else {
-#ifdef __APPLE__
-            if (lower_ascii(candidate.string()) == lower_ascii(home_.string()))
-                throw Error("private directory or symbolic link is not allowed");
-#endif
-            if (candidate == home_)
+            if (same_host_path(candidate, home_))
                 throw Error("private directory or symbolic link is not allowed");
             relative /= part;
         }
@@ -75,8 +88,8 @@ fs::path Files::checked(std::string_view name) const {
     return relative.empty() ? fs::path(".") : relative;
 }
 
-std::string Files::load_raw(const fs::path& path, size_t cap) const {
-    auto dir = directory(root_, path.parent_path());
+std::string Files::load_raw(const fs::path& path, size_t cap, struct stat* out_stat) const {
+    auto dir = open_dir(path.parent_path());
     Fd file(
         openat(dir.get(), path.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (!file) system_error("open " + path.string());
@@ -94,17 +107,20 @@ std::string Files::load_raw(const fs::path& path, size_t cap) const {
         text.append(buf.data(), static_cast<size_t>(n));
         if (text.size() > cap) throw Error("file exceeds limit");
     }
+    if (out_stat) *out_stat = info;
     return text;
 }
 
-std::string Files::load(const fs::path& path) const {
-    auto text = load_raw(path, file_limit);
+std::string Files::load(const fs::path& path, struct stat* out_stat) const {
+    auto text = load_raw(path, file_limit, out_stat);
     if (text.find('\0') != text.npos) throw Error("binary file");
     return text;
 }
 
 std::string Files::instructions() const {
-    if (!fs::exists(root_ / "AGENTS.md")) return {};
+    std::error_code ec;
+    auto st = fs::symlink_status(root_ / "AGENTS.md", ec);
+    if (ec || !fs::is_regular_file(st)) return {};
     return clip(load(checked("AGENTS.md")), 16 * 1024);
 }
 
@@ -128,12 +144,12 @@ std::string Files::numbered(const std::string& text, const Json& args) {
     return out.empty() ? "(empty file)" : out;
 }
 
-void Files::remove_checked(const fs::path& path, const std::string& before) {
+std::error_code Files::remove_checked(const fs::path& path, const std::string& before) {
     auto relative = checked(path.string());
-    auto dir = directory(root_, relative.parent_path());
+    auto dir = open_dir(relative.parent_path());
     if (load(relative) != before) throw Error("file changed before deletion");
     if (unlinkat(dir.get(), relative.filename().c_str(), 0) < 0) system_error("delete file");
-    fsync(dir.get());
+    return sync_dir_fd(dir.get());
 }
 
 std::error_code Files::write_checked(const fs::path& path, const std::string* expected,
@@ -144,10 +160,18 @@ std::error_code Files::write_checked(const fs::path& path, const std::string* ex
     if (after.size() > file_limit || after.find('\0') != after.npos)
         throw Error("expected text up to 1 MiB");
     if (exists && *expected == after && !explicit_mode) return {};
-    auto dir = directory(root_, path.parent_path(), !exists);
-    const auto tmp = ".kiln-write-" + std::to_string(std::random_device{}());
-    Fd file(openat(dir.get(), tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
-                   explicit_mode.value_or(0644)));
+    auto dir = open_dir(path.parent_path(), !exists);
+    static std::atomic<uint64_t> write_seq{0};
+    std::string tmp;
+    Fd file;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        tmp = ".kiln-write-" + std::to_string(getpid()) + "-" + std::to_string(++write_seq) + "-" +
+              std::to_string(std::random_device{}());
+        file = Fd(openat(dir.get(), tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
+                         explicit_mode.value_or(0644)));
+        if (file) break;
+        if (errno != EEXIST) system_error("create temporary file");
+    }
     if (!file) system_error("create temporary file");
     try {
         write_all(file.get(), after);
@@ -162,21 +186,21 @@ std::error_code Files::write_checked(const fs::path& path, const std::string* ex
             if (fsync(file.get()) < 0) system_error("sync temporary file");
             if (renameat(dir.get(), tmp.c_str(), dir.get(), name.c_str()) < 0)
                 system_error("replace file");
-            fsync(dir.get());
+            return sync_dir_fd(dir.get());
         } else {
             if (explicit_mode && fchmod(file.get(), *explicit_mode) < 0)
                 system_error("set file mode");
             if (fsync(file.get()) < 0) system_error("sync temporary file");
             if (linkat(dir.get(), tmp.c_str(), dir.get(), name.c_str(), 0) < 0)
                 system_error("create file");
-            fsync(dir.get());
+            auto err = sync_dir_fd(dir.get());
             if (unlinkat(dir.get(), tmp.c_str(), 0) < 0) return {errno, std::generic_category()};
-            fsync(dir.get());
+            auto err2 = sync_dir_fd(dir.get());
+            return err ? err : err2;
         }
     } catch (...) {
         unlinkat(dir.get(), tmp.c_str(), 0);
         throw;
     }
-    return {};
 }
 }

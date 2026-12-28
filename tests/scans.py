@@ -174,6 +174,98 @@ class Scans(CLI):
         self.cli("rollback", "mac")
         self.assertFalse((self.root / "note.txt").exists())
 
+    def test_noisy_background_grandchild_does_not_hang_shell(self):
+        import time
+        self.sequence(
+            answer(call("shell", {"command": "(yes &) ; exit 0", "timeout_sec": 5}, "noisy"),
+                   call("shell", {"command": "printf after_ok", "timeout_sec": 5}, "next")),
+            answer(text="survived"))
+        t0 = time.monotonic()
+        self.cli("--name", "bg", "run noisy grandchild")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 4.5, f"noisy grandchild hung for {elapsed:.2f}s")
+        out = outputs(self.api.requests[-1][2])
+        self.assertIn("exit 0", out[0])
+        self.assertIn("after_ok", out[1])
+
+    def test_same_tick_inplace_write_timeout_tail_and_long_secret_redaction(self):
+        # 1. Racy-git 1s margin detects immediate same-length in-place overwrite.
+        target = self.root / "fast.txt"
+        target.write_text("aaaa")
+        self.sequence(
+            answer(call("shell", {"command": "printf bbbb > fast.txt"}, "inplace"),
+                   call("shell", {
+                       "command": "python3 -c 'import time; print(\"HEAD_MARK\"); print(\"x\"*2000); print(\"TAIL_MARK\", flush=True); time.sleep(5)'",
+                       "timeout_sec": 1
+                   }, "tout")),
+            answer(text="done"))
+        self.cli("--name", "racy", "check racy and timeout", code=1)
+        out = outputs(self.api.requests[-1][2])
+        self.assertIn("TAIL_MARK", out[1])
+        self.assertNotIn("HEAD_MARK", out[1])
+        rows = json.loads(self.cli("journal", "racy", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], ["fast.txt"])
+        self.cli("rollback", "racy")
+        self.assertEqual(target.read_text(), "aaaa")
+        # 2. Long (>256B) secret straddling the 1 MiB output cap must still be redacted.
+        long_secret = "sk-jwt-" + ("A" * 400) + "-ENDSECRET"
+        self.sequence(
+            answer(call("shell", {
+                "command": "python3 -c 'import sys; sys.stdout.write(\"z\" * (1024*1024 - 100) + \"" + long_secret + "\" + \"tail\")'"
+            })),
+            answer(text="redacted"))
+        self.cli("--name", "red", "check long secret", env={"KILNCODE_API_KEY": long_secret})
+        tool_out = [e["payload"]["content"] for e in self.events("red") if e["type"] == "tool_result"][-1]
+        self.assertNotIn("sk-jwt-AAAA", tool_out)
+        self.assertNotIn("ENDSECRET", tool_out)
+
+    def test_large_repo_over_64mib_keeps_small_file_rollback(self):
+        # Populate >64 MiB of existing text files so pre-scan fills kStoreCap, then create a small file.
+        chunk = ("a" * 1023 + "\n") * 1024  # 1 MiB
+        bulk = self.root / "bulk"
+        bulk.mkdir()
+        for i in range(68):
+            (bulk / f"f{i:03d}.txt").write_text(chunk)
+        self.sequence(
+            answer(call("shell", {"command": "printf small > z_small.txt"})),
+            answer(text="done"))
+        self.cli("--name", "bigrepo", "create small file in large repo")
+        rows = json.loads(self.cli("journal", "bigrepo", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], ["z_small.txt"])
+        self.assertTrue(rows[0]["reversible"])
+        self.cli("rollback", "bigrepo")
+        self.assertFalse((self.root / "z_small.txt").exists())
+
+    def test_cancelled_shell_attributes_writes_under_journal_lock_contention(self):
+        import signal, subprocess, time
+        from support import BIN
+        self.sequence(
+            answer(call("shell", {"command": "printf wrote > side.txt; sleep 5", "timeout_sec": 10})),
+            answer(text="unreachable"))
+        proc = subprocess.Popen(
+            [BIN, "--name", "cancel_attr", "run side effect"],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.wait(lambda: (self.root / "side.txt").exists(), timeout=8)
+            jlock = next(self.home.glob("workspaces/*/run/leases/journal.lock"))
+            with jlock.open("a+") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                try:
+                    proc.send_signal(signal.SIGINT)
+                    time.sleep(0.25)
+                finally:
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+            _, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 130, stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        rows = json.loads(self.cli("journal", "cancel_attr", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], ["side.txt"])
+        self.cli("rollback", "cancel_attr")
+        self.assertFalse((self.root / "side.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

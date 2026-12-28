@@ -23,10 +23,27 @@ bool matches_type(std::string_view type, const Json& data) {
            (type == "string" && data.is_string()) ||
            (type == "integer" && data.is_number_integer()) || (type == "null" && data.is_null());
 }
+Json clip_json_strings(const Json& value, size_t max_str = 2048) {
+    if (value.is_string()) return clip(value.get_ref<const std::string&>(), max_str);
+    if (value.is_array()) {
+        Json out = Json::array();
+        for (const auto& item : value)
+            out.push_back(clip_json_strings(item, max_str));
+        return out;
+    }
+    if (value.is_object()) {
+        Json out = Json::object();
+        for (const auto& [k, v] : value.items())
+            out[k] = clip_json_strings(v, max_str);
+        return out;
+    }
+    return value;
+}
 } // namespace
 
 void ToolDispatcher::validate(const Json& schema, const Json& data, const std::string& at,
                               bool enforce_max_items) {
+    if (!schema.is_object()) throw Error("invalid schema at " + at);
     if (schema.contains("type")) {
         const auto& t = schema.at("type");
         if (t.is_string()) {
@@ -49,36 +66,61 @@ void ToolDispatcher::validate(const Json& schema, const Json& data, const std::s
             if (!ok) throw Error("invalid " + at + ": expected " + names);
         }
     }
-    if (schema.contains("enum") &&
-        std::find(schema["enum"].begin(), schema["enum"].end(), data) == schema["enum"].end())
-        throw Error("unsupported " + at);
+    if (schema.contains("enum")) {
+        if (!schema.at("enum").is_array()) throw Error("invalid schema enum at " + at);
+        if (std::find(schema["enum"].begin(), schema["enum"].end(), data) == schema["enum"].end())
+            throw Error("unsupported " + at);
+    }
     if (data.is_string() && data.get_ref<const std::string&>().find('\0') != std::string::npos)
         throw Error("NUL character in " + at);
     if (data.is_number() && ((schema.contains("minimum") && data < schema.at("minimum")) ||
                              (schema.contains("maximum") && data > schema.at("maximum"))))
         throw Error("out of range: " + at);
     if (data.is_object()) {
-        for (auto& k : schema.value("required", Json::array()))
-            if (!data.contains(k.get<std::string>()))
-                throw Error("missing argument " + k.get<std::string>());
-        auto fields = schema.value("properties", Json::object());
-        for (auto& [key, v] : data.items()) {
+        const auto required = schema.value("required", Json::array());
+        if (!required.is_array()) throw Error("invalid schema required at " + at);
+        for (const auto& k : required)
+            if (!k.is_string() || !data.contains(k.get<std::string>()))
+                throw Error("missing argument " +
+                            (k.is_string() ? k.get<std::string>() : dump(k)));
+        const auto fields = schema.value("properties", Json::object());
+        if (!fields.is_object()) throw Error("invalid schema properties at " + at);
+        for (const auto& [key, v] : data.items()) {
+            if (key.find('\0') != std::string::npos)
+                throw Error("NUL character in key of " + at);
             if (fields.contains(key))
                 validate(fields.at(key), v, at + "." + key, enforce_max_items);
             else if (schema.contains("additionalProperties") &&
                      schema.at("additionalProperties") == false)
                 throw Error("unknown argument " + key);
+            else
+                validate(Json::object(), v, at + "." + key, enforce_max_items);
         }
     }
     if (data.is_array()) {
-        if (schema.contains("minItems") && data.size() < schema.at("minItems").get<size_t>())
+        auto non_negative_count = [&](const char* field) -> std::optional<size_t> {
+            if (!schema.contains(field)) return std::nullopt;
+            const auto& raw = schema.at(field);
+            if (!raw.is_number_integer()) throw Error(std::string("invalid schema ") + field);
+            if (raw.is_number_unsigned()) return raw.get<size_t>();
+            auto v = raw.get<int64_t>();
+            if (v < 0) throw Error(std::string("negative schema ") + field);
+            return static_cast<size_t>(v);
+        };
+        if (auto min_items = non_negative_count("minItems"); min_items && data.size() < *min_items)
             throw Error("too few items in " + at);
-        if (enforce_max_items && schema.contains("maxItems") &&
-            data.size() > schema.at("maxItems").get<size_t>())
-            throw Error("too many items in " + at);
-        if (schema.contains("items"))
-            for (auto& v : data)
+        if (enforce_max_items) {
+            if (auto max_items = non_negative_count("maxItems");
+                max_items && data.size() > *max_items)
+                throw Error("too many items in " + at);
+        }
+        if (schema.contains("items")) {
+            for (const auto& v : data)
                 validate(schema["items"], v, at + "[]", enforce_max_items);
+        } else {
+            for (const auto& v : data)
+                validate(Json::object(), v, at + "[]", enforce_max_items);
+        }
     }
 }
 
@@ -227,12 +269,15 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
     for (auto& name : corps_.plugins_.hooks(point)) {
         const auto& m = *corps_.plugins_.find(name, "hook");
         auto h = m.value("harness", Json::object());
-        const bool default_mutates = !corps_.plugins_.global(name);
-        const bool mutates = h.value("mutates_files", default_mutates);
+        const bool is_global = corps_.plugins_.global(name);
+        if (corps_.unit_.active() && corps_.unit_.restricted && !is_global)
+            continue;
+        const bool mutates = !is_global || h.value("mutates_files", false);
         if (corps_.unit_.active() && corps_.unit_.restricted && mutates)
             continue;
-        if (corps_.cfg_.permission == PermissionMode::Auto && !corps_.plugins_.global(name)) {
-            auto gate = corps_.authorize(name, {{"hook_point", point}});
+        if (corps_.cfg_.permission == PermissionMode::Auto && !is_global) {
+            auto auth_data = clip_json_strings(data);
+            auto gate = corps_.authorize(name, auth_data);
             if (!gate.at("allowed").get<bool>())
                 throw Error("Permission rejected for workspace hook " + name + ": " +
                             gate.value("reason", ""));
@@ -274,10 +319,12 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std:
     if (name == "shell") {
         auto lease = acquire_lease(cfg.paths, a.value("lease", lease_for(a.at("command"))),
                                    [this] { corps_.check(); });
+        const size_t max_secret =
+            cfg.secret_values.empty() ? 0 : cfg.secret_values.front().size();
         return files.track(name, [&] {
             return execute_shell(
                 a, [this] { corps_.check(); }, unit.channel,
-                [this](std::string s) { return corps_.cfg_.clean(std::move(s)); });
+                [this](std::string s) { return corps_.cfg_.clean(std::move(s)); }, max_secret);
         });
     }
     if (name == "unit_send") {
@@ -386,6 +433,16 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std:
 Result ToolDispatcher::dispatch(const Json& call) {
     auto name = call.value("name", "");
     auto& args = call.at("arguments");
+    const auto before = corps_.log_->seq();
+    auto collect_changed = [&] {
+        Json changed = Json::array();
+        for (auto i = before; i < corps_.log_->seq(); ++i) {
+            const auto& event = corps_.log_->events().at(i);
+            if (event.at("type") == "file_mutation")
+                changed.push_back(event.at("payload").at("path"));
+        }
+        return changed;
+    };
     try {
         auto table = schemas();
         auto entry = std::find_if(table.begin(), table.end(),
@@ -394,20 +451,61 @@ Result ToolDispatcher::dispatch(const Json& call) {
         validate(entry->at("parameters"), args, "arguments", name != "spawn_unit");
         Json data = {{"tool_name", name}, {"arguments", args}};
         auto note = hooks("pre_tool", data);
-        auto gate = corps_.authorize(name, args);
-        if (!gate.at("allowed").get<bool>())
-            return {"Permission rejected: " + gate.value("reason", "") + " " +
-                        gate.value("note", ""),
-                    "denied"};
-        corps_.check();
-        auto before = corps_.log_->seq();
-        auto result = invoke(name, args, call.at("id"));
-        auto changed = Json::array();
-        for (auto i = before; i < corps_.log_->seq(); ++i) {
-            auto& event = corps_.log_->events().at(i);
-            if (event.at("type") == "file_mutation")
-                changed.push_back(event.at("payload").at("path"));
+        Json auth_args = args;
+        std::map<std::string, std::string> preset_fingerprints;
+        if (name == "spawn_unit") {
+            Json resolved = Json::object();
+            auto collect_preset = [&](const Json& task) {
+                if (!task.is_object() || !task.contains("preset") || !task.at("preset").is_string())
+                    return;
+                auto pname = task.at("preset").get<std::string>();
+                if (resolved.contains(pname)) return;
+                if (auto* preset = corps_.plugins_.find(pname, "preset")) {
+                    const bool is_local = !corps_.plugins_.global(pname);
+                    auto fp = corps_.plugins_.fingerprint(pname);
+                    preset_fingerprints[pname] = fp;
+                    resolved[pname] = {{"local", is_local},
+                                       {"source", is_local ? "workspace" : "global"},
+                                       {"fingerprint", std::move(fp)},
+                                       {"manifest", *preset}};
+                }
+            };
+            if (args.contains("units") && args.at("units").is_array()) {
+                for (const auto& task : args.at("units"))
+                    collect_preset(task);
+            } else {
+                collect_preset(args);
+            }
+            if (!resolved.empty()) auth_args["resolved_presets"] = std::move(resolved);
         }
+        auto gate = corps_.authorize(name, auth_args);
+        if (!gate.at("allowed").get<bool>()) {
+            Result denied{"Permission rejected: " + gate.value("reason", "") + " " +
+                              gate.value("note", ""),
+                          "denied"};
+            auto changed = collect_changed();
+            if (!changed.empty()) {
+                denied.changed = true;
+                denied.details["changes"] = std::move(changed);
+            }
+            return denied;
+        }
+        for (const auto& [pname, expected_fp] : preset_fingerprints) {
+            if (corps_.plugins_.fingerprint(pname) != expected_fp) {
+                Result denied{"Permission rejected: preset " + pname +
+                                  " changed while awaiting authorization",
+                              "denied"};
+                auto changed = collect_changed();
+                if (!changed.empty()) {
+                    denied.changed = true;
+                    denied.details["changes"] = std::move(changed);
+                }
+                return denied;
+            }
+        }
+        corps_.check();
+        auto result = invoke(name, args, call.at("id"));
+        auto changed = collect_changed();
         if (!changed.empty()) {
             data["changes"] = changed;
             data["status"] = result.status;
@@ -441,7 +539,13 @@ Result ToolDispatcher::dispatch(const Json& call) {
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception& e) {
-        return {clip(corps_.cfg_.clean(e.what())), "error"};
+        Result err{clip(corps_.cfg_.clean(e.what())), "error"};
+        auto changed = collect_changed();
+        if (!changed.empty()) {
+            err.changed = true;
+            err.details["changes"] = std::move(changed);
+        }
+        return err;
     }
 }
 } // namespace kilncode
