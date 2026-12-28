@@ -322,7 +322,10 @@ std::string Harness::read(const Json& args) {
         auto dir_fd = files_.open_dir(rel_path);
         int duped = fcntl(dir_fd.get(), F_DUPFD_CLOEXEC, 3);
         if (duped < 0) system_error("dup directory fd");
-        std::unique_ptr<DIR, decltype(&closedir)> dp(fdopendir(duped), &closedir);
+        struct DirCloser {
+            void operator()(DIR* d) const noexcept { closedir(d); }
+        };
+        std::unique_ptr<DIR, DirCloser> dp(fdopendir(duped));
         if (!dp) {
             close(duped);
             system_error("open directory stream");
