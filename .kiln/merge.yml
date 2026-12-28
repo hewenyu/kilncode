@@ -1,0 +1,12 @@
+method: squash
+required:
+  - ci/governance
+  - ci/linux
+  - ci/macos
+  - release/linux
+  - release/macos
+  - release/npm-launcher
+auto: false
+tag:
+  prefix: v
+  initial: 1.0.0

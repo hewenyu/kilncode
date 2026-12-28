@@ -129,6 +129,19 @@ class Scans(CLI):
         self.assertFalse((self.root / "result").exists())
         self.assertEqual(path.stat().st_size, 65 * 1024 * 1024)
 
+    def test_ds_store_ignored_during_shell_scan_and_rollback(self):
+        cmd = ("python3 -c 'from pathlib import Path; "
+               "Path(\".DS_Store\").write_bytes(b\"\\x00\\x00\\x00\\x01Bud1\"); "
+               "Path(\"sub\").mkdir(exist_ok=True); "
+               "Path(\"sub/.ds_store\").write_bytes(b\"\\x00\\x01\"); "
+               "Path(\"note.txt\").write_text(\"hello\\n\")'")
+        self.sequence(answer(call("shell", {"command": cmd})), answer(text="done"))
+        self.cli("--name", "mac", "write note and finder metadata")
+        rows = json.loads(self.cli("journal", "mac", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], ["note.txt"])
+        self.cli("rollback", "mac")
+        self.assertFalse((self.root / "note.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

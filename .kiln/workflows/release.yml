@@ -1,0 +1,167 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request: {}
+  workflow_dispatch: {}
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64 }
+          - { arch: arm64 }
+    runs-on: linux/${{ matrix.arch }}
+    container: docker.io/library/node@sha256:b7087bc4d973034b30854b378ba107f9fab622b47514cb7e2592e41b8bab8d49
+    runtimes: [cmake, ninja, sccache]
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 2, memory: 4Gi }
+    timeout-minutes: 30
+    toolcache:
+      - { name: sccache, env: SCCACHE_DIR }
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      RELEASE_REF: ${{ github.ref_name }}
+    steps:
+      - name: Install Linux C++ dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential ca-certificates libcurl4-openssl-dev libssl-dev nlohmann-json3-dev python3
+      - name: Build, test, and stage Linux ${{ matrix.arch }} release binary
+        run: |
+          ver="1.0.0"
+          case "$RELEASE_REF" in
+            v[0-9]*) ver="${RELEASE_REF#v}" ;;
+          esac
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DKILNCODE_VERSION="${ver}" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error -j 2
+          cmake --install build --prefix dist/stage --strip
+          mkdir -p dist
+          mv dist/stage/bin/kilncode dist/kilncode
+          ./dist/kilncode --version | grep -qx "kilncode ${ver}"
+    outputs:
+      bin: dist/kilncode
+
+  macos:
+    runs-on: darwin/arm64
+    runtimes: [cmake, ninja, sccache]
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 4, memory: 6Gi }
+    timeout-minutes: 30
+    toolcache:
+      - { name: sccache, env: SCCACHE_DIR }
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      RELEASE_REF: ${{ github.ref_name }}
+    steps:
+      - name: Build, verify, and stage macOS arm64 and amd64 release binaries
+        run: |
+          ver="1.0.0"
+          case "$RELEASE_REF" in
+            v[0-9]*) ver="${RELEASE_REF#v}" ;;
+          esac
+          cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DKILNCODE_VERSION="${ver}" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build-arm64 --parallel 4
+          ctest --test-dir build-arm64 --output-on-failure --no-tests=error -j 4
+          cmake --install build-arm64 --prefix dist/stage-arm64 --strip
+          mkdir -p dist/arm64 dist/amd64
+          mv dist/stage-arm64/bin/kilncode dist/arm64/kilncode
+          codesign --force --sign - dist/arm64/kilncode
+          lipo -archs dist/arm64/kilncode | grep -qx "arm64"
+          otool -L dist/arm64/kilncode
+          if otool -L dist/arm64/kilncode | grep -E '/opt/homebrew|/usr/local'; then
+            echo "error: darwin/arm64 release binary links non-system libraries" >&2
+            exit 1
+          fi
+          ./dist/arm64/kilncode --version | grep -qx "kilncode ${ver}"
+
+          cmake -S . -B build-amd64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DKILNCODE_VERSION="${ver}" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build-amd64 --parallel 4
+          cmake --install build-amd64 --prefix dist/stage-amd64 --strip
+          mv dist/stage-amd64/bin/kilncode dist/amd64/kilncode
+          codesign --force --sign - dist/amd64/kilncode
+          lipo -archs dist/amd64/kilncode | grep -qx "x86_64"
+          otool -L dist/amd64/kilncode
+          if otool -L dist/amd64/kilncode | grep -E '/opt/homebrew|/usr/local'; then
+            echo "error: darwin/amd64 release binary links non-system libraries" >&2
+            exit 1
+          fi
+    outputs:
+      arm64: dist/arm64/kilncode
+      amd64: dist/amd64/kilncode
+
+  npm-launcher:
+    needs: [linux]
+    runs-on: linux/arm64
+    container: docker.io/library/node@sha256:b7087bc4d973034b30854b378ba107f9fab622b47514cb7e2592e41b8bab8d49
+    inputs: [npm/, README.md, THIRD_PARTY.md]
+    fetch:
+      - from: linux.bin
+        to: dist/test-bin/
+        matrix: { arch: arm64 }
+    resources: { cpu: 1, memory: 2Gi }
+    timeout-minutes: 10
+    env:
+      RELEASE_REF: ${{ github.ref_name }}
+    steps:
+      - name: Stage and verify npm launcher package
+        run: |
+          node npm/stage-package.mjs dist/npm
+          node npm/test-launcher.mjs dist/test-bin/kilncode
+    outputs:
+      pkg: dist/npm/
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, npm-launcher]
+    environment: release
+    release:
+      assets:
+        - { from: macos.arm64, archive: none, name: kilncode-darwin-arm64 }
+        - { from: macos.amd64, archive: none, name: kilncode-darwin-amd64 }
+        - { from: linux.bin, archive: none, name: "kilncode-linux-${{ matrix.arch }}" }
+      github: {}
+      npm:
+        - from: macos.arm64
+          name: kilncode-darwin-arm64
+          package:
+            description: KilnCode CLI binary (darwin/arm64)
+            os: [darwin]
+            cpu: [arm64]
+            preferUnplugged: true
+          access: public
+          allow-source-name: true
+        - from: macos.amd64
+          name: kilncode-darwin-amd64
+          package:
+            description: KilnCode CLI binary (darwin/amd64)
+            os: [darwin]
+            cpu: [x64]
+            preferUnplugged: true
+          access: public
+          allow-source-name: true
+        - from: linux.bin
+          name: kilncode-linux-${{ matrix.arch }}
+          package:
+            description: KilnCode CLI binary (linux/${{ matrix.arch }})
+            os: [linux]
+            cpu: ["${{ matrix.arch == 'amd64' && 'x64' || matrix.arch }}"]
+            preferUnplugged: true
+          access: public
+          allow-source-name: true
+        - from: npm-launcher.pkg
+          name: kilncode
+          access: public
+          allow-source-name: true

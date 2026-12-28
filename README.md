@@ -6,7 +6,33 @@
 
 ## 安装
 
-需要 Linux 或 macOS、支持 C++20 的编译器、CMake 3.25+、libcurl、OpenSSL 和 nlohmann/json。下列命令适用于 Ubuntu 24.04 或 Debian 12+。
+### 通过 npm 安装（推荐）
+
+支持 macOS（Apple Silicon / Intel）和 Linux（x86_64 / arm64），需要 Node.js 18+：
+
+```sh
+npm install -g @yuebanlaosiji/kilncode
+kilncode --version
+```
+
+也可以免安装直接运行：
+
+```sh
+npx @yuebanlaosiji/kilncode --help
+```
+
+### 下载预编译二进制
+
+从 [GitHub Releases](https://github.com/hewenyu/kilncode/releases/latest) 下载对应平台的单文件二进制（`kilncode-darwin-arm64`、`kilncode-darwin-amd64`、`kilncode-linux-arm64`、`kilncode-linux-amd64`），核对 `SHA256SUMS` 后赋予执行权限：
+
+```sh
+chmod +x kilncode-darwin-arm64
+mv kilncode-darwin-arm64 "$HOME/.local/bin/kilncode"
+```
+
+### 从源码编译
+
+需要 Linux 或 macOS、支持 C++20 的编译器和 CMake 3.25+；Linux 另需 libcurl、OpenSSL 和 nlohmann/json。下列命令适用于 Ubuntu 24.04 或 Debian 12+。
 
 ```sh
 sudo apt-get install -y g++ cmake ninja-build libcurl4-openssl-dev libssl-dev nlohmann-json3-dev python3
@@ -19,7 +45,7 @@ cmake --install build --prefix "$HOME/.local" --strip
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-macOS 先安装 Xcode 命令行工具，然后用 `brew install cmake ninja openssl@3 nlohmann-json` 准备依赖。配置时加上 `-DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"`。CMake 会下载已固定摘要的 FTXUI 和 cpp-httplib。Python 只用于测试和 Python 插件，图形控制台随可执行文件一起安装。
+macOS 只需安装 Xcode 命令行工具和 CMake（`brew install cmake ninja`），无需额外安装 OpenSSL 或 nlohmann/json：SHA-256 使用系统 CommonCrypto，缺失系统头文件时 CMake 会自动下载已固定摘要的 nlohmann/json、FTXUI 和 cpp-httplib。Python 只用于测试和 Python 插件，图形控制台随可执行文件一起安装。
 
 ## 第一次使用
 

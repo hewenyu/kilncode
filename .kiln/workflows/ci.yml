@@ -1,0 +1,108 @@
+name: ci
+on:
+  push:
+    branches: [master]
+  pull_request: {}
+  workflow_dispatch: {}
+jobs:
+  governance:
+    runs-on: linux/arm64
+    container: docker.io/library/node@sha256:b7087bc4d973034b30854b378ba107f9fab622b47514cb7e2592e41b8bab8d49
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 1, memory: 2Gi }
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pinned dsh-osc checks
+        run: |
+          git clone --quiet https://github.com/hewenyu/dsh-osc.git /tmp/dsh-osc
+          git -C /tmp/dsh-osc checkout --quiet f00104f1bf19e85db56e4f15b3e174a8cca8ddb5
+      - name: Reconstruct git history for pull request baseline checks
+        if: github.event_name == 'pull_request'
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q
+          git fetch -q "https://github.com/${{ github.repository }}" \
+            "+${{ github.ref }}:refs/kiln/head" \
+            "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+          git update-ref refs/heads/kiln-head refs/kiln/head
+          git symbolic-ref HEAD refs/heads/kiln-head
+          git read-tree HEAD
+      - name: Verify notes, links, governance tree, and npm launcher (push)
+        if: github.event_name != 'pull_request'
+        run: |
+          checks=/tmp/dsh-osc/skills/sustainable-engineering/scripts
+          node "$checks/verify-agent-notes.mjs"
+          node "$checks/verify-md-links.mjs"
+          node "$checks/verify-governance-tree.mjs"
+          node npm/test-launcher.mjs
+      - name: Verify notes, links, governance tree, and npm launcher (pull request)
+        if: github.event_name == 'pull_request'
+        run: |
+          checks=/tmp/dsh-osc/skills/sustainable-engineering/scripts
+          BASE="origin/${{ github.base_ref }}"
+          node "$checks/verify-agent-notes.mjs" --base "$BASE"
+          node "$checks/verify-md-links.mjs"
+          node "$checks/verify-governance-tree.mjs" --base "$BASE"
+          node npm/test-launcher.mjs
+
+  linux:
+    runs-on: linux/amd64
+    container: docker.io/library/node@sha256:b7087bc4d973034b30854b378ba107f9fab622b47514cb7e2592e41b8bab8d49
+    runtimes: [cmake, ninja, sccache]
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 2, memory: 4Gi }
+    timeout-minutes: 25
+    toolcache:
+      - { name: sccache, env: SCCACHE_DIR }
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Linux C++ dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential ca-certificates libcurl4-openssl-dev libssl-dev nlohmann-json3-dev python3
+      - name: Build and test Linux binary
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error -j 3
+          node npm/test-launcher.mjs build/kilncode
+
+  macos:
+    runs-on: darwin/arm64
+    runtimes: [node, cmake, ninja, sccache]
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 4, memory: 6Gi }
+    timeout-minutes: 25
+    toolcache:
+      - { name: sccache, env: SCCACHE_DIR }
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - name: Build, verify system-only linkage, test arm64, and cross-build x86_64
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build --parallel 4
+          otool -L build/kilncode
+          if otool -L build/kilncode | grep -E '/opt/homebrew|/usr/local'; then
+            echo "error: kilncode must not link non-system Homebrew/usr-local libraries on macOS" >&2
+            exit 1
+          fi
+          ctest --test-dir build --output-on-failure --no-tests=error -j 4
+          node npm/test-launcher.mjs build/kilncode
+          cmake -S . -B build-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build-x64 --parallel 4
+          otool -L build-x64/kilncode
+          if otool -L build-x64/kilncode | grep -E '/opt/homebrew|/usr/local'; then
+            echo "error: x86_64 kilncode must not link non-system libraries on macOS" >&2
+            exit 1
+          fi
