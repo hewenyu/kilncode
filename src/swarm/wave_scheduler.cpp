@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <poll.h>
 #include <spawn.h>
@@ -13,6 +14,7 @@
 #ifdef __APPLE__
 #include <libproc.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #endif
 
 extern char** environ;
@@ -55,21 +57,41 @@ struct ProcInfo {
     pid_t ppid = 0;
     pid_t pgid = 0;
     uint64_t start_us = 0;
+    bool zombie = false;
 };
 
 bool read_proc_info(pid_t pid, ProcInfo& out) {
     if (pid <= 0) return false;
 #ifdef __APPLE__
     proc_bsdinfo info{};
-    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return false;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
+        out.ppid = static_cast<pid_t>(info.pbi_ppid);
+        out.pgid = static_cast<pid_t>(info.pbi_pgid);
+        out.start_us = static_cast<uint64_t>(info.pbi_start_tvsec) * 1000000ULL +
+                       static_cast<uint64_t>(info.pbi_start_tvusec);
 #ifdef SZOMB
-    if (info.pbi_status == SZOMB) return false;
+        out.zombie = (info.pbi_status == SZOMB);
+#else
+        out.zombie = false;
 #endif
-    out.ppid = static_cast<pid_t>(info.pbi_ppid);
-    out.pgid = static_cast<pid_t>(info.pbi_pgid);
-    out.start_us = static_cast<uint64_t>(info.pbi_start_tvsec) * 1000000ULL +
-                   static_cast<uint64_t>(info.pbi_start_tvusec);
-    return true;
+        return true;
+    }
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    kinfo_proc kp{};
+    size_t len = sizeof(kp);
+    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == 0 && len == sizeof(kp)) {
+        out.ppid = kp.kp_eproc.e_ppid;
+        out.pgid = kp.kp_eproc.e_pgid;
+        out.start_us = static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_sec) * 1000000ULL +
+                       static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_usec);
+#ifdef SZOMB
+        out.zombie = (kp.kp_proc.p_stat == SZOMB);
+#else
+        out.zombie = false;
+#endif
+        return true;
+    }
+    return false;
 #elif defined(__linux__)
     std::string path = "/proc/" + std::to_string(pid) + "/stat";
     Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC));
@@ -93,8 +115,8 @@ bool read_proc_info(pid_t pid, ProcInfo& out) {
         pos = end;
     }
     if (fields.size() < 20) return false;
-    if (fields[0] == "Z" || fields[0] == "X") return false;
     try {
+        out.zombie = (fields[0] == "Z" || fields[0] == "X");
         out.ppid = static_cast<pid_t>(std::stoll(std::string(fields[1])));
         out.pgid = static_cast<pid_t>(std::stoll(std::string(fields[2])));
         out.start_us = std::stoull(std::string(fields[19]));
@@ -108,10 +130,11 @@ bool read_proc_info(pid_t pid, ProcInfo& out) {
 #endif
 }
 
-bool is_live_descendant(pid_t ancestor, pid_t target) {
+bool is_descendant(pid_t ancestor, pid_t target, bool allow_target_zombie) {
     if (ancestor <= 1 || target <= 1 || target == ancestor) return false;
     ProcInfo first{};
     if (!read_proc_info(target, first)) return false;
+    if (!allow_target_zombie && first.zombie) return false;
     pid_t cur = first.ppid;
     for (int depth = 0; depth < 64 && cur > 1; ++depth) {
         if (cur == ancestor) return true;
@@ -126,9 +149,9 @@ bool is_live_descendant(pid_t ancestor, pid_t target) {
 bool verified_group_target(pid_t worker_pid, pid_t group, uint64_t expected_start) {
     if (group <= 1 || group == getpgrp() || group == getpid()) return false;
     ProcInfo info{};
-    if (!read_proc_info(group, info)) return false;
+    if (!read_proc_info(group, info) || info.zombie) return false;
     if (info.pgid != group || info.start_us != expected_start) return false;
-    if (worker_pid > 0) return is_live_descendant(worker_pid, group);
+    if (worker_pid > 0) return is_descendant(worker_pid, group, false);
     // Worker already exited and was reaped; matching the exact start timestamp and PGID
     // verifies this is the same process instance already validated as worker's descendant.
     return true;
@@ -558,8 +581,15 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
             if (type == "group_open" || type == "group_closed") {
                 if (!event.contains("pid") || !event.at("pid").is_number_integer())
                     throw Error("invalid executor process group");
-                auto group = event.at("pid").get<pid_t>();
-                if (group <= 1 || group == getpgrp() || group == getpid()) {
+                auto raw_pid = event.at("pid").get<int64_t>();
+                if (raw_pid <= 1 ||
+                    raw_pid > static_cast<int64_t>(std::numeric_limits<pid_t>::max())) {
+                    job.link = Fd();
+                    if (!cleanup) job.cancel("invalid executor process group");
+                    break;
+                }
+                auto group = static_cast<pid_t>(raw_pid);
+                if (group == getpgrp() || group == getpid()) {
                     job.link = Fd();
                     if (!cleanup) job.cancel("invalid executor process group");
                     break;
@@ -573,14 +603,17 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                     if (job.pid <= 0) continue;
                     ProcInfo info{};
                     if (read_proc_info(group, info)) {
-                        if (info.pgid != group || !is_live_descendant(job.pid, group)) {
+                        if (info.pgid != group || !is_descendant(job.pid, group, true)) {
                             job.link = Fd();
                             if (!cleanup) job.cancel("invalid executor process group");
                             break;
                         }
-                        job.groups[group] = info.start_us;
-                        if (job.stopping && verified_group_target(job.pid, group, info.start_us))
-                            kill(-group, SIGTERM);
+                        if (!info.zombie) {
+                            job.groups[group] = info.start_us;
+                            if (job.stopping &&
+                                verified_group_target(job.pid, group, info.start_us))
+                                kill(-group, SIGTERM);
+                        }
                     } else {
                         if (kill(group, 0) == 0 || errno == EPERM) {
                             job.link = Fd();

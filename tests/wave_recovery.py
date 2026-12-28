@@ -416,6 +416,32 @@ int posix_spawn(pid_t *pid, const char *path,
         time.sleep(0.2)
         self.assertIsNone(bystander.poll(), "foreign PGID process was unexpectedly signalled!")
 
+        # Overflowing >32-bit integer PID must not wrap into a valid pid_t.
+        rep3 = self._run_with_rogue_worker(
+            "fg_wrap",
+            "send({'type': 'group_open', 'pid': (1 << 32) + 42})\n"
+            "time.sleep(5)\n",
+        )
+        self.assertIn("process group", rep3["rogue"]["summary"])
+
+        # Positive regression: a fast-exiting legitimate child that is briefly a zombie
+        # when commander processes group_open must NOT cancel an innocent worker.
+        rep_zomb = self._run_with_rogue_worker(
+            "fg_zombie",
+            "import subprocess\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True)\n"
+            "# Wait until child exits into zombie state without reaping it via p.wait().\n"
+            "time.sleep(0.15)\n"
+            "send({'type': 'group_open', 'pid': p.pid})\n"
+            "time.sleep(0.15)\n"
+            "p.wait()\n"
+            "send({'type': 'group_closed', 'pid': p.pid})\n"
+            "send({'type': 'subagent_result', 'payload': "
+            "{'actor': actor, 'ok': True, 'summary': 'zombie child ok', 'changes': [], 'risks': []}})\n",
+            expect_rogue_ok=True,
+        )
+        self.assertEqual(rep_zomb["rogue"]["summary"], "zombie child ok")
+
     def test_malformed_worker_frames_isolated_and_blank_lines_preserved(self):
         # Negative tests for F-17 and read_frame():
         # 1. Spoofed approval_requested actor is rejected and isolates only the rogue worker.
