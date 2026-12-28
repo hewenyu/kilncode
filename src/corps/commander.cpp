@@ -27,6 +27,54 @@ void reconcile_turn(Json& meta, const Json& events) {
                          {"changes", Json::array()}, {"last_units", Json::array()}});
         } else if (type == "subagent_spawn" && p.contains("wave_index")) {
             meta["wave"] = p.at("wave_index");
+        } else if (type == "file_mutation" && p.contains("path") && p.at("path").is_string()) {
+            if (!meta.contains("changes") || !meta.at("changes").is_array())
+                meta["changes"] = Json::array();
+            auto path = p.at("path").get<std::string>();
+            bool exists = false;
+            for (const auto& c : meta.at("changes"))
+                if (c.is_string() && c.get<std::string>() == path) {
+                    exists = true;
+                    break;
+                }
+            if (!exists) meta["changes"].push_back(std::move(path));
+        } else if (type == "subagent_result") {
+            if (p.contains("changes") && p.at("changes").is_array()) {
+                if (!meta.contains("changes") || !meta.at("changes").is_array())
+                    meta["changes"] = Json::array();
+                for (const auto& c : p.at("changes")) {
+                    if (!c.is_string()) continue;
+                    auto path = c.get<std::string>();
+                    bool exists = false;
+                    for (const auto& cur : meta.at("changes"))
+                        if (cur.is_string() && cur.get<std::string>() == path) {
+                            exists = true;
+                            break;
+                        }
+                    if (!exists) meta["changes"].push_back(std::move(path));
+                }
+            }
+            if (!meta.contains("last_units") || !meta.at("last_units").is_array())
+                meta["last_units"] = Json::array();
+            Json unit_row = {{"actor", p.value("actor", "")},
+                             {"name", p.value("name", "")},
+                             {"status", p.value("ok", false) ? "done" : "error"},
+                             {"changes", p.value("changes", Json::array())},
+                             {"summary", clip(p.value("summary", ""), 400)}};
+            bool replaced = false;
+            for (auto& existing : meta["last_units"]) {
+                if (existing.is_object() &&
+                    existing.value("actor", "") == unit_row.value("actor", "")) {
+                    existing.update(unit_row);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) meta["last_units"].push_back(std::move(unit_row));
+        } else if (type == "corps_halted") {
+            meta.update({{"last_error", clip(p.value("reason", ""), 600)},
+                         {"tool", ""},
+                         {"status", "halted"}});
         } else if (type == "corps_msg_in" && p.contains("turn_id") && p.contains("through") &&
                    i + 1 < events.size() && events[i + 1].at("type") == "user_input" &&
                    events[i + 1].at("payload").at("turn_id") == p.at("turn_id")) {
@@ -111,6 +159,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
     files_.pump = [this] { check(); };
     files_.mutation = [this](const Json& change) { record_change(change); };
     if (!unit_.active()) {
+        resume_reply_dedup_ = opt_.resume;
         server_ = std::make_unique<Server>(p.socket(opt_.id));
         if (opt_.resume) reconcile_turn(meta_, log_->events());
         wave_ = meta_.value("wave", uint64_t{});
@@ -152,15 +201,15 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
 Json Corps::turn(std::string user, bool swarm, bool continuing) {
     if (paused_) throw Error("paused; use /resume first");
     if (user.size() > 128 * 1024) throw Error("task exceeds 128 KiB");
-    meta_["unfinished"] = true;
     busy_ = true;
     swarmed_ = false;
     incomplete_wave_ = false;
+    failed_wave_ = false;
     verified_wave_ = false;
     opt_.swarm = swarm;
     std::map<std::string, std::string> blocked;
     auto track = [&](const std::string& name, const Json& args, const std::string& status,
-                     const std::string& id) {
+                     const std::string& id, const std::string& content) {
         auto path = args.is_object() && args.contains("path") ? dump(args.at("path")) : "";
         // Only a retry of the same plugin action or shell command resolves its failure.
         // Don't expose arbitrary arguments in the report; point to the failing call in the log.
@@ -190,13 +239,20 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
             if (status == "ok") {
                 swarmed_ = true;
                 incomplete_wave_ = false;
+                failed_wave_ = false;
                 verified_wave_ = false;
-            }
-            if (status == "unknown") {
+            } else if (status == "unknown") {
                 incomplete_wave_ = true;
                 verified_wave_ = false;
+            } else if (status == "error") {
+                auto parsed = Json::parse(content, nullptr, false);
+                if (parsed.is_object() && parsed.contains("reports") &&
+                    parsed.at("reports").is_array() && !parsed.at("reports").empty()) {
+                    failed_wave_ = true;
+                    verified_wave_ = false;
+                }
             }
-        } else if (incomplete_wave_ && status == "ok") {
+        } else if ((incomplete_wave_ || failed_wave_) && status == "ok") {
             verified_wave_ = true;
         }
     };
@@ -214,13 +270,17 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
                       {"last_error", ""},
                       {"turn_id", turn_id_},
                       {"last_units", Json::array()},
+                      {"unfinished", true},
                       {"swarm", swarm}});
         if (meta_.value("label", "").empty()) meta_["label"] = short_label(user);
         log_->append("user_input", {{"text", user},
                                     {"turn_id", turn_id_},
                                     {"label", meta_.at("label")},
                                     {"swarm", swarm}});
+        turn_started_ = true;
     } else {
+        meta_["unfinished"] = true;
+        turn_started_ = true;
         turn_id_ = meta_.value("turn_id", log_->seq());
         // Reconstruct completed work from the log, even across compaction or a stale snapshot.
         std::map<std::string, const Json*> args;
@@ -229,7 +289,8 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
             const auto& p = e.at("payload");
             if (e.at("type") == "tool_call") args[p.at("call_id")] = &p.at("arguments");
             if (e.at("type") == "tool_result" && args.contains(p.at("call_id").get<std::string>()))
-                track(p.at("name"), *args.at(p.at("call_id")), p.at("status"), p.at("call_id"));
+                track(p.at("name"), *args.at(p.at("call_id")), p.at("status"), p.at("call_id"),
+                      p.value("content", ""));
         }
     }
     files_.turn_id = turn_id_;
@@ -277,11 +338,16 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
         auto msg = reply.value("text", "");
         if (output) std::cout << "\n" << std::flush;
         auto& calls = reply.at("calls");
+        const bool swarm_ok =
+            !opt_.swarm || swarmed_ || ((incomplete_wave_ || failed_wave_) && verified_wave_);
+        const bool swarm_rejected = calls.empty() && !swarm_ok;
         log_->append("assistant_output",
-                     {{"text", msg}, {"usage", reply.at("usage")}, {"final", calls.empty()}},
+                     {{"text", msg},
+                      {"usage", reply.at("usage")},
+                      {"final", calls.empty() && !swarm_rejected}},
                      reply.value("provider_opaque", Json(nullptr)), &used);
         if (calls.empty()) {
-            if (opt_.swarm && !swarmed_ && !(incomplete_wave_ && verified_wave_))
+            if (swarm_rejected)
                 throw Error(incomplete_wave_ ? "incomplete wave; verify missing reports"
                                              : "swarm did not complete a successful wave");
             // A pipe cannot retract failed attempts or intermediate tool progress.
@@ -331,9 +397,9 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
                                    {"duration_ms", elapsed},
                                    {"changed", result.changed}});
             log_->append("tool_result", result.details, nullptr, &used);
+            track(name, args, result.status, call.at("id"), result.content);
             // Deliver cancellation only after a committed write is in the tool result.
-            if (result.details.contains("hook_error")) check();
-            track(name, args, result.status, call.at("id"));
+            check();
             if (result.status != "ok" && !unit_.active())
                 std::cerr << "    " << result.status << "  " << printable(clip(result.content, 600))
                           << "\n";
@@ -406,7 +472,7 @@ int Corps::run() {
     int code = 0;
     for (;;) {
         if (terminating || stop_) break;
-        bool turn_started = false;
+        turn_started_ = false;
         try {
             interrupted = 0;
             std::string input;
@@ -420,9 +486,13 @@ int Corps::run() {
                     swarm = meta_.value("swarm", false);
                 }
                 if (opt_.resume) {
-                    if (!continuing)
+                    if (!continuing) {
                         reply_pending(retry || !meta_.value("last_error", "").empty()
                                           ? "原协作任务已中断。" : meta_.value("summary", ""));
+                        if (!meta_.contains("reply_pending")) resume_reply_dedup_ = false;
+                    } else if (!meta_.contains("reply_pending")) {
+                        resume_reply_dedup_ = false;
+                    }
                     sync_board();
                     gather_mail();
                 }
@@ -430,7 +500,6 @@ int Corps::run() {
             if (input.empty() && !continuing) {
                 pulse();
                 if (!paused_ && !inbox_.empty()) {
-                    turn_started = true;
                     receive(true);
                     if (!interactive_ && !opt_.headless && inbox_.empty()) break;
                     continue;
@@ -466,7 +535,6 @@ int Corps::run() {
                     }
                 }
             }
-            turn_started = true;
             auto result = turn(input, swarm, continuing);
             if (!result.at("ok").get<bool>() && !interactive_) code = 1;
             if (!interactive_ && !opt_.headless) break;
@@ -479,20 +547,22 @@ int Corps::run() {
             auto message = cfg_.clean(e.what());
             bool cancelled = interrupted || terminating;
             std::cerr << "kilncode: " << printable(message) << "\n";
-            if (turn_started) {
+            if (turn_started_) {
                 close_pending(actor_);
-                try {
-                    log_->repair();
-                    reply_pending("未完成。" + message);
-                    log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
-                } catch (...) {
-                }
                 meta_["last_error"] = clip(message, 600);
                 meta_["tool"] = "";
                 meta_["unfinished"] = false;
+                try {
+                    log_->repair();
+                    reply_pending("未完成。" + message);
+                    refresh(false);
+                    log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+                } catch (...) {
+                }
                 transition(CorpsState::Idle);
-            } else if (interactive_ || opt_.headless) {
-                poll(nullptr, 0, 200);
+            } else {
+                close_pending(actor_);
+                if (interactive_ || opt_.headless) poll(nullptr, 0, 200);
             }
             if (!interactive_ && !opt_.headless) {
                 code = cancelled ? 130 : 1;

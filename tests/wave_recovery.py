@@ -1,9 +1,15 @@
 """Real executor processes, interrupted wave commits and plugin result boundaries."""
 import json
 import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
 import unittest
 
-from support import CLI, answer, call, outputs
+from support import BIN, CLI, answer, call, outputs
 import extensions
 
 
@@ -253,6 +259,280 @@ print(json.dumps("done"))""", harness={"mutates_files": False})
         self.assertEqual([r["status"] for r in rows], ["ok", "ok"])
         self.assertEqual(json.loads(rows[0]["content"])["len"], 70000)
         self.assertEqual(json.loads(rows[1]["content"])["len"], 5)
+
+    def _build_worker_interposer(self):
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("no C compiler available for IPC interposer test")
+        src = Path(self.base) / "interpose.c"
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        lib = Path(self.base) / ("libinterpose" + ext)
+        src.write_text(r"""#define _GNU_SOURCE
+#include <fcntl.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#ifndef __APPLE__
+#include <dlfcn.h>
+#endif
+
+static char **filter_envp(char *const envp[]) {
+    if (!envp) return NULL;
+    size_t count = 0;
+    while (envp[count]) ++count;
+    char **out = (char **)malloc((count + 1) * sizeof(char *));
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0 ||
+            strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0)
+            continue;
+        out[j++] = envp[i];
+    }
+    out[j] = NULL;
+    return out;
+}
+
+static int spawn_impl(
+    int (*real_fn)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                   const posix_spawnattr_t *, char *const[], char *const[]),
+    pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
+    const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    const char *script = getenv("KILN_TEST_ROGUE_SCRIPT");
+    const char *marker = getenv("KILN_TEST_ROGUE_MARKER");
+    if (script && marker && argv && argv[1] &&
+        strcmp(argv[1], "--internal-worker-fd") == 0 && argv[2]) {
+        char **clean_env = filter_envp(envp);
+        char *const *use_env = clean_env ? clean_env : envp;
+        int rc;
+        int mfd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (mfd >= 0) {
+            close(mfd);
+            const char *py = getenv("KILN_TEST_PYTHON");
+            if (!py || !*py) py = "/usr/bin/python3";
+            char *new_argv[] = {(char *)py, (char *)script, argv[2], NULL};
+            rc = real_fn(pid, py, fa, attr, new_argv, use_env);
+        } else {
+            rc = real_fn(pid, path, fa, attr, argv, use_env);
+        }
+        free(clean_env);
+        return rc;
+    }
+    return real_fn(pid, path, fa, attr, argv, envp);
+}
+
+#ifdef __APPLE__
+static int my_posix_spawn(pid_t *pid, const char *path,
+                          const posix_spawn_file_actions_t *fa,
+                          const posix_spawnattr_t *attr,
+                          char *const argv[], char *const envp[]) {
+    return spawn_impl(posix_spawn, pid, path, fa, attr, argv, envp);
+}
+__attribute__((used))
+static const struct {
+    const void *replacement;
+    const void *replacee;
+} interposers[] __attribute__((section("__DATA,__interpose"))) = {
+    {(const void *)my_posix_spawn, (const void *)posix_spawn},
+};
+#else
+int posix_spawn(pid_t *pid, const char *path,
+                const posix_spawn_file_actions_t *fa,
+                const posix_spawnattr_t *attr,
+                char *const argv[], char *const envp[]) {
+    typedef int (*fn_t)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                        const posix_spawnattr_t *, char *const[], char *const[]);
+    fn_t real_fn = (fn_t)dlsym(RTLD_NEXT, "posix_spawn");
+    return spawn_impl(real_fn, pid, path, fa, attr, argv, envp);
+}
+#endif
+""")
+        cmd = [cc, "-shared", "-fPIC", "-O2", str(src), "-o", str(lib)]
+        if sys.platform != "darwin":
+            cmd.append("-ldl")
+        subprocess.run(cmd, check=True, capture_output=True)
+        return lib
+
+    def _run_with_rogue_worker(self, name, rogue_body, extra_env=None, expect_rogue_ok=False):
+        lib = self._build_worker_interposer()
+        script = Path(self.base) / (name + "_rogue.py")
+        marker = Path(self.base) / (name + "_marker")
+        script.write_text(
+            "import json, os, sys, time\n"
+            "fd = int(sys.argv[1])\n"
+            "f = os.fdopen(fd, 'r+b', buffering=0)\n"
+            "buf = b''\n"
+            "while b'\\n' not in buf:\n"
+            "    chunk = os.read(fd, 65536)\n"
+            "    if not chunk:\n"
+            "        sys.exit(2)\n"
+            "    buf += chunk\n"
+            "boot = json.loads(buf.split(b'\\n', 1)[0])\n"
+            "actor = boot['unit']['actor']\n"
+            "def send_raw(data):\n"
+            "    os.write(fd, data)\n"
+            "def send(obj):\n"
+            "    os.write(fd, (json.dumps(obj) + '\\n').encode())\n"
+            + rogue_body + "\n"
+        )
+        saved_env = dict(self.env)
+        try:
+            if sys.platform == "darwin":
+                self.env["DYLD_INSERT_LIBRARIES"] = str(lib)
+            else:
+                asan_path = None
+                try:
+                    ldd_out = subprocess.check_output(
+                        ["ldd", BIN], text=True, stderr=subprocess.DEVNULL
+                    )
+                    m = re.search(r"=>\s*(\S*libasan\.so\S*)", ldd_out)
+                    if m:
+                        asan_path = m.group(1)
+                except Exception:
+                    pass
+                self.env["LD_PRELOAD"] = f"{asan_path}:{lib}" if asan_path else str(lib)
+            self.env["KILN_TEST_ROGUE_SCRIPT"] = str(script)
+            self.env["KILN_TEST_ROGUE_MARKER"] = str(marker)
+            self.env["KILN_TEST_PYTHON"] = sys.executable
+            if extra_env:
+                self.env.update(extra_env)
+
+            def respond(body):
+                prompt = body["input"][0]["content"]
+                out = outputs(body)
+                if prompt == "run " + name:
+                    if not out:
+                        return answer(call("spawn_unit", {"units": [
+                            {"name": "rogue", "task": "rogue"},
+                            {"name": "healthy", "task": "healthy", "files": [name + ".txt"]},
+                        ]}))
+                    return answer(text="done " + name)
+                if not out:
+                    return answer(call("edit_file", {"path": name + ".txt", "new_str": "safe"}))
+                return answer(text="healthy ok")
+
+            self.api.respond = respond
+            res = self.cli("--name", name, "run " + name)
+            self.assertIn("done " + name, res.stdout)
+            self.assertTrue(marker.exists(), "interposer did not intercept rogue worker")
+            row, = [e["payload"] for e in self.events(name) if e["type"] == "tool_result"]
+            reports = {r["name"]: r for r in json.loads(row["content"])["reports"]}
+            self.assertEqual(reports["rogue"]["actor"], f"{name}/wave-01/unit-1")
+            self.assertEqual(reports["rogue"]["ok"], expect_rogue_ok)
+            self.assertTrue(reports["healthy"]["ok"])
+            self.assertEqual((self.root / (name + ".txt")).read_text(), "safe")
+            return reports
+        finally:
+            self.env = saved_env
+
+    def test_forged_group_open_rejected_and_cannot_signal_foreign_pgid(self):
+        # Negative test for F-01: pid=1 and a live foreign PGID must be rejected
+        # and must never signal external processes.
+        bystander = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: (bystander.terminate(), bystander.wait(timeout=3))
+                        if bystander.poll() is None else None)
+        self.assertIsNone(bystander.poll())
+
+        rep1 = self._run_with_rogue_worker(
+            "fg_init",
+            "send({'type': 'group_open', 'pid': 1})\n"
+            "time.sleep(5)\n",
+        )
+        self.assertIn("process group", rep1["rogue"]["summary"])
+
+        rep2 = self._run_with_rogue_worker(
+            "fg_foreign",
+            f"send({{'type': 'group_open', 'pid': {bystander.pid}}})\n"
+            "time.sleep(5)\n",
+        )
+        self.assertIn("process group", rep2["rogue"]["summary"])
+        time.sleep(0.2)
+        self.assertIsNone(bystander.poll(), "foreign PGID process was unexpectedly signalled!")
+
+        # Overflowing >32-bit integer PID must not wrap into a valid pid_t.
+        rep3 = self._run_with_rogue_worker(
+            "fg_wrap",
+            "send({'type': 'group_open', 'pid': (1 << 32) + 42})\n"
+            "time.sleep(5)\n",
+        )
+        self.assertIn("process group", rep3["rogue"]["summary"])
+
+        # Positive regression: a fast-exiting legitimate child that is briefly a zombie
+        # when commander processes group_open must NOT cancel an innocent worker.
+        rep_zomb = self._run_with_rogue_worker(
+            "fg_zombie",
+            "import subprocess\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True)\n"
+            "# Wait until child exits into zombie state without reaping it via p.wait().\n"
+            "time.sleep(0.15)\n"
+            "send({'type': 'group_open', 'pid': p.pid})\n"
+            "time.sleep(0.15)\n"
+            "p.wait()\n"
+            "send({'type': 'group_closed', 'pid': p.pid})\n"
+            "send({'type': 'subagent_result', 'payload': "
+            "{'actor': actor, 'ok': True, 'summary': 'zombie child ok', 'changes': [], 'risks': []}})\n",
+            expect_rogue_ok=True,
+        )
+        self.assertEqual(rep_zomb["rogue"]["summary"], "zombie child ok")
+
+    def test_malformed_worker_frames_isolated_and_blank_lines_preserved(self):
+        # Negative tests for F-17 and read_frame():
+        # 1. Spoofed approval_requested actor is rejected and isolates only the rogue worker.
+        rep_apr = self._run_with_rogue_worker(
+            "bad_apr",
+            "send({'type': 'approval_requested', 'payload': {"
+            "'approval_id': 'apr_spoof1', 'actor': 'bad_apr/wave-01/unit-2', "
+            "'corps_id': 'bad_apr', 'tool_name': 'shell', 'arguments': {}, 'audit_reason': 'x'}})\n"
+            "time.sleep(5)\n",
+        )
+        self.assertIn("invalid executor frame", rep_apr["rogue"]["summary"])
+        self.assertEqual(self.rows("bad_apr")[0]["pending_approvals"], [])
+
+        # 2. Spoofed subagent_result actor is rejected; report actor is still forced to real actor.
+        rep_res = self._run_with_rogue_worker(
+            "bad_res",
+            "send({'type': 'subagent_result', 'payload': {"
+            "'actor': 'spoofed/actor', 'ok': True, 'summary': 'fake'}})\n",
+        )
+        self.assertEqual(rep_res["rogue"]["actor"], "bad_res/wave-01/unit-1")
+        self.assertIn("invalid executor frame", rep_res["rogue"]["summary"])
+
+        # 3. Duplicate subagent_result frame is rejected.
+        rep_dup = self._run_with_rogue_worker(
+            "dup_res",
+            "frame = {'type': 'subagent_result', 'payload': {'actor': actor, 'ok': True, 'summary': 'one'}}\n"
+            "send(frame)\n"
+            "send(frame)\n",
+        )
+        self.assertIn("invalid executor frame", rep_dup["rogue"]["summary"])
+
+        # 4. Oversized (> 4 MiB) frame triggers immediate cancel of only the rogue worker.
+        rep_big = self._run_with_rogue_worker(
+            "big_frm",
+            "chunk = b'a' * 65536\n"
+            "try:\n"
+            "    for _ in range(70):\n"
+            "        send_raw(chunk)\n"
+            "    send_raw(b'\\n')\n"
+            "    time.sleep(5)\n"
+            "except OSError:\n"
+            "    pass\n",
+        )
+        self.assertIn("too large", rep_big["rogue"]["summary"])
+
+        # 5. Stray blank lines before a valid subagent_result never drop the report.
+        rep_blank = self._run_with_rogue_worker(
+            "blank_ok",
+            "send_raw(b'\\n\\n')\n"
+            "send({'type': 'subagent_result', 'payload': "
+            "{'actor': actor, 'ok': True, 'summary': 'survived blanks', 'changes': [], 'risks': []}})\n",
+            expect_rogue_ok=True,
+        )
+        self.assertEqual(rep_blank["rogue"]["summary"], "survived blanks")
 
 
 if __name__ == "__main__":

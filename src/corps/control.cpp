@@ -6,13 +6,41 @@
 #include <sstream>
 
 namespace kilncode {
+namespace {
+void write_worker_frame(int fd, std::string_view data) {
+    if (fd < 0) return;
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    while (!data.empty()) {
+        if (interrupted || terminating) throw Cancelled("interrupted");
+        auto n = ::write(fd, data.data(), data.size());
+        if (n > 0) {
+            data.remove_prefix(static_cast<size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (Clock::now() >= deadline) throw Error("commander channel write timed out");
+            pollfd pfd{fd, POLLOUT, 0};
+            auto rc = ::poll(&pfd, 1, 25);
+            if (rc < 0 && errno != EINTR) system_error("poll commander channel");
+            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                throw Cancelled("commander disconnected");
+            continue;
+        }
+        if (n < 0 && (errno == EPIPE || errno == ECONNRESET))
+            throw Cancelled("commander disconnected");
+        system_error("write commander channel");
+    }
+}
+} // namespace
+
 void Corps::emit(const Json& event) {
     if (unit_.active()) {
         auto type = event.value("type", "");
         if (type == "model_request" || type == "session_meta" || type == "assistant_output" ||
             type == "user_input")
             return;
-        write_all(unit_.channel, dump(event) + "\n");
+        write_worker_frame(unit_.channel, dump(event) + "\n");
     } else if (server_) {
         if (event.contains("provider_opaque")) {
             auto public_event = event;
@@ -48,7 +76,7 @@ void Corps::refresh(bool notify) {
     meta_["board_cursor"] = board_cursor_;
     meta_["wave"] = wave_;
     meta_["pending_approvals"] = approvals_.pending_array();
-    atomic_json(cfg_.paths.meta(opt_.id), meta_);
+    atomic_json(cfg_.paths.meta(opt_.id), meta_, true);
     if (notify)
         emit({{"type", "state"},
               {"corps_id", opt_.id},
@@ -148,11 +176,10 @@ Json Corps::control(const Json& req) {
             paused_ = true;
             if (busy_) interrupted = 1;
         } else if (action == "resume") {
-            if (state_ == CorpsState::Halted) throw Error("use kilncode resume after a halt");
             paused_ = false;
             if (!busy_) interrupted = 0;
         } else if (action == "abort_tool") {
-            if (busy_) {
+            if (busy_ || state_ == CorpsState::Auditing) {
                 interrupted = 1;
             } else if (!approvals_.empty()) {
                 // An idle inbox approval precedes the new turn. Reject it so that the
@@ -192,7 +219,6 @@ void Corps::pulse() {
                 gather_mail();
                 last_mail_error_.clear();
             } catch (const std::exception& e) {
-                if (busy_) throw;
                 auto msg = cfg_.clean(e.what());
                 if (msg != last_mail_error_) {
                     last_mail_error_ = msg;
@@ -351,11 +377,18 @@ bool Corps::command(const std::string& line) {
         Json req = {{"op", "control"}, {"action", cmd == "/abort" ? "abort_tool" : cmd.substr(1)}};
         auto result = to.empty() || to == opt_.id
                           ? control(req)
-                          : rpc(find_corps(cfg_.paths, to).at("socket").get<std::string>(), req);
+                          : rpc(find_corps(cfg_.paths, to).at("socket").get<std::string>(), req,
+                                2500, [this] { check(); });
         std::cerr << "  " << printable(dump(result)) << "\n";
     } else if (cmd == "/rollback") {
         auto arg = rest_line(input);
         uint64_t turn = arg.empty() ? 0 : parse_positive_uint<uint64_t>(arg, "invalid turn ID");
+        struct Restore {
+            uint64_t& id;
+            uint64_t previous;
+            ~Restore() { id = previous; }
+        } restore{files_.turn_id, files_.turn_id};
+        files_.turn_id = log_->seq() + 1;
         std::cerr << "  " << printable(files_.rollback(opt_.id, turn).content) << "\n";
     } else if (cmd == "/journal" || cmd == "/forge" || cmd == "/clean") {
         Options query;

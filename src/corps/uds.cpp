@@ -23,7 +23,8 @@ Fd new_socket() {
 }
 
 // On Linux a descriptor path also supports home directories longer than sun_path.
-void address(int fd, const fs::path& file, bool bind_socket) {
+void address(int fd, const fs::path& file, bool bind_socket, bool* in_progress = nullptr) {
+    if (in_progress) *in_progress = false;
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     auto path = file.string();
@@ -45,9 +46,21 @@ void address(int fd, const fs::path& file, bool bind_socket) {
         }
     } alias;
     if (path.size() >= sizeof(addr.sun_path)) {
-        char dir[] = "/tmp/kc-XXXXXX";
-        if (!mkdtemp(dir)) system_error("create private socket alias");
-        alias.dir = dir;
+        std::string base = "/tmp";
+        if (const char* td = std::getenv("TMPDIR"); td && *td) {
+            std::string candidate(td);
+            while (candidate.size() > 1 && candidate.back() == '/') candidate.pop_back();
+            std::error_code ec;
+            if (!candidate.empty() && candidate.front() == '/' &&
+                candidate.size() + sizeof("/kc-XXXXXX/d/") + file.filename().string().size() <
+                    sizeof(addr.sun_path) &&
+                fs::is_directory(candidate, ec) && !ec) {
+                base = std::move(candidate);
+            }
+        }
+        std::string tmpl = base + "/kc-XXXXXX";
+        if (!mkdtemp(tmpl.data())) system_error("create private socket alias");
+        alias.dir = std::move(tmpl);
         auto link = alias.dir + "/d";
         if (symlink(file.parent_path().c_str(), link.c_str()) < 0)
             system_error("shorten socket address");
@@ -58,8 +71,15 @@ void address(int fd, const fs::path& file, bool bind_socket) {
         throw Error("UDS path too long; set a shorter KILNCODE_HOME");
     std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
     auto a = reinterpret_cast<sockaddr*>(&addr);
-    if ((bind_socket ? bind(fd, a, sizeof(addr)) : connect(fd, a, sizeof(addr))) < 0)
+    if ((bind_socket ? bind(fd, a, sizeof(addr)) : connect(fd, a, sizeof(addr))) < 0) {
+        if (!bind_socket && (errno == EINPROGRESS || errno == EAGAIN)) {
+            if (in_progress) {
+                *in_progress = true;
+                return;
+            }
+        }
         system_error(bind_socket ? "bind corps socket" : "connect corps socket");
+    }
 }
 bool alive(Json& row, const fs::path& run) {
     auto id = row.at("corps_id").get<std::string>();
@@ -83,7 +103,7 @@ bool alive(Json& row, const fs::path& run) {
             latest["pending_approvals"] = Json::array();
             latest["active_units"] = Json::array();
             if (latest.value("status", "") != "halted") latest["status"] = "offline";
-            atomic_json(file, latest);
+            atomic_json(file, latest, true);
             row = std::move(latest);
         }
     }
@@ -92,25 +112,60 @@ bool alive(Json& row, const fs::path& run) {
 }
 
 void nonblocking(int fd) {
-    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) system_error("set nonblocking IO");
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        system_error("set nonblocking IO");
     cloexec(fd);
 }
 Json discover(const Paths& paths, bool all) {
     Json rows = Json::array();
     auto root = paths.home / "workspaces";
-    if (!fs::exists(root)) return rows;
-    for (auto& work : fs::directory_iterator(root)) {
-        auto run = work.path() / "run";
-        if ((!all && work.path() != paths.space) || work.is_symlink() || !fs::is_directory(run))
+    std::error_code ec;
+    if (!fs::exists(root, ec) || ec) return rows;
+    fs::directory_iterator work_it(root, fs::directory_options::skip_permission_denied, ec);
+    if (ec) return rows;
+    for (; work_it != fs::directory_iterator(); work_it.increment(ec)) {
+        if (ec) {
+            ec.clear();
             continue;
-        for (auto& file : fs::directory_iterator(run)) {
-            if (!file.path().string().ends_with(".meta.json") || file.is_symlink()) continue;
-            auto row = load_json(file.path());
-            if (row.empty() || row.value("corps_id", "") != file.path().stem().stem().string())
+        }
+        try {
+            const auto& work = *work_it;
+            std::error_code item_ec;
+            if ((!all && work.path() != paths.space) || work.is_symlink(item_ec) || item_ec)
                 continue;
-            row["online"] = alive(row, run);
-            row["socket"] = (run / (row.value("corps_id", "") + ".sock")).string();
-            rows.push_back(std::move(row));
+            auto run = work.path() / "run";
+            if (!fs::is_directory(run, item_ec) || item_ec) continue;
+            fs::directory_iterator file_it(run, fs::directory_options::skip_permission_denied,
+                                           item_ec);
+            if (item_ec) continue;
+            for (; file_it != fs::directory_iterator(); file_it.increment(item_ec)) {
+                if (item_ec) {
+                    item_ec.clear();
+                    continue;
+                }
+                try {
+                    const auto& file = *file_it;
+                    std::error_code file_ec;
+                    if (!file.path().string().ends_with(".meta.json") ||
+                        file.is_symlink(file_ec) || file_ec)
+                        continue;
+                    auto row = load_json(file.path());
+                    if (row.empty() || !row.is_object() || !row.contains("corps_id") ||
+                        !row.at("corps_id").is_string() ||
+                        row.at("corps_id").get<std::string>() !=
+                            file.path().stem().stem().string())
+                        continue;
+                    row["online"] = alive(row, run);
+                    row["socket"] =
+                        (run / (row.at("corps_id").get<std::string>() + ".sock")).string();
+                    rows.push_back(std::move(row));
+                } catch (const std::exception&) {
+                    continue;
+                }
+            }
+        } catch (const std::exception&) {
+            continue;
         }
     }
     std::sort(rows.begin(), rows.end(),
@@ -135,70 +190,144 @@ Json find_corps(const Paths& paths, const std::string& id, bool for_resume) {
                           e.at("payload").value("kind", "") == (e.at("seq") == 1 ? "open" : "resume") &&
                           e.at("payload").at("session_id") == header.at("session_id");
             if (startup) {
+                header["corps_id"] = id;
+                header["socket"] = paths.socket(id).string();
                 header["online"] = false;
                 return header;
             }
         }
     }
-    throw Error("unknown corps: " + id);
+    throw UnknownCorps("unknown corps: " + id);
 }
 
-Fd connect_socket(const fs::path& path) {
+Fd connect_socket(const fs::path& path, bool* in_progress) {
     auto fd = new_socket();
-    address(fd.get(), path, false);
     nonblocking(fd.get());
+    bool connecting = false;
+    address(fd.get(), path, false, &connecting);
+    if (in_progress) {
+        *in_progress = connecting;
+        return fd;
+    }
+    if (connecting) {
+        auto deadline = Clock::now() + std::chrono::milliseconds(2500);
+        for (;;) {
+            auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
+                    .count();
+            if (left <= 0) throw Error("connect corps socket timed out");
+            pollfd pfd{fd.get(), POLLOUT, 0};
+            auto rc = poll(&pfd, 1, static_cast<int>(std::min<int64_t>(left, 50)));
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc < 0) system_error("poll corps socket");
+            if (rc == 0) continue;
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if (getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &err, &len) < 0)
+                system_error("check corps socket");
+            if (err != 0) {
+                errno = err;
+                system_error("connect corps socket");
+            }
+            break;
+        }
+    }
     return fd;
 }
 
-std::string read_frame(int fd, std::string& bytes, bool* eof) {
+FrameStatus read_frame_ex(int fd, std::string& bytes, std::string& out) {
+    constexpr size_t kMaxFrame = 4 * 1024 * 1024;
+    out.clear();
     std::array<char, 8192> buf;
     for (;;) {
         auto end = bytes.find('\n');
         if (end != bytes.npos) {
-            auto line = bytes.substr(0, end);
+            if (end > kMaxFrame) {
+                bytes.clear();
+                return FrameStatus::TooLarge;
+            }
+            if (end == 0) {
+                bytes.erase(0, 1);
+                continue;
+            }
+            out = bytes.substr(0, end);
             bytes.erase(0, end + 1);
-            return line;
+            return FrameStatus::Frame;
+        }
+        if (bytes.size() > kMaxFrame) {
+            bytes.clear();
+            return FrameStatus::TooLarge;
         }
         auto n = read(fd, buf.data(), buf.size());
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return {};
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return FrameStatus::WouldBlock;
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            if (eof && n == 0) {
-                *eof = true;
-                return {};
-            }
-            throw Error("local connection closed");
-        }
-        bytes.append(buf.data(), size_t(n));
-        if (bytes.size() > 4 * 1024 * 1024) throw Error("local frame too large");
+        if (n == 0) return FrameStatus::Eof;
+        if (n < 0) throw Error("local connection closed");
+        bytes.append(buf.data(), static_cast<size_t>(n));
     }
 }
 
-namespace {
-struct RpcRejected : Error {
-    using Error::Error;
-};
-} // namespace
+std::string read_frame(int fd, std::string& bytes, bool* eof) {
+    std::string line;
+    switch (read_frame_ex(fd, bytes, line)) {
+    case FrameStatus::Frame:
+        return line;
+    case FrameStatus::WouldBlock:
+        return {};
+    case FrameStatus::Eof:
+        if (eof) {
+            *eof = true;
+            return {};
+        }
+        throw Error("local connection closed");
+    case FrameStatus::TooLarge:
+        throw Error("local frame too large");
+    }
+    return {};
+}
 
 Json rpc(const fs::path& path, const Json& request, int timeout, const Pump& pump) {
-    auto sock = connect_socket(path);
-    std::string out = dump(request) + "\n", in;
+    bool connecting = false;
+    auto sock = connect_socket(path, &connecting);
+    std::string out = dump(request) + "\n", in, line;
     auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
     for (;;) {
         if (pump) pump();
         if (Clock::now() >= deadline) throw Error("local RPC timed out");
-        pollfd fd{sock.get(), static_cast<short>(out.empty() ? POLLIN : POLLOUT), 0};
+        short events = (connecting || !out.empty()) ? POLLOUT : POLLIN;
+        pollfd fd{sock.get(), events, 0};
         if (poll(&fd, 1, 30) <= 0) continue;
+        if (connecting) {
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if (getsockopt(fd.fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
+                system_error("check corps socket");
+            if (err != 0) {
+                errno = err;
+                system_error("connect corps socket");
+            }
+            connecting = false;
+            continue;
+        }
         if (!out.empty()) {
             auto n = write(fd.fd, out.data(), out.size());
-            if (n < 0 && errno != EINTR && errno != EAGAIN) system_error("write local request");
+            if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+                system_error("write local request");
             if (n > 0) out.erase(0, static_cast<size_t>(n));
         } else {
-            auto line = read_frame(fd.fd, in);
-            if (line.empty()) continue;
+            auto status = read_frame_ex(fd.fd, in, line);
+            if (status == FrameStatus::WouldBlock) continue;
+            if (status == FrameStatus::Eof) throw Error("local connection closed");
+            if (status == FrameStatus::TooLarge) throw Error("local frame too large");
             auto reply = Json::parse(line);
-            if (reply.value("ok", true) == false)
-                throw RpcRejected(reply.value("error", "local request rejected"));
+            if (reply.value("ok", true) == false) {
+                auto err = reply.contains("error") && reply.at("error").is_string()
+                               ? reply.at("error").get<std::string>()
+                               : std::string("local request rejected");
+                throw RpcRejected(err, reply.contains("available_levels")
+                                           ? reply.at("available_levels")
+                                           : Json(nullptr));
+            }
             return reply;
         }
     }
@@ -208,6 +337,7 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
     check_id(to);
     auto from = msg.value("from", "");
     check_id(from);
+    if (from == to) throw Error("cannot send to yourself");
     auto priority = msg.value("priority", "normal");
     if (priority != "urgent" && priority != "normal")
         throw Error("priority must be normal or urgent");
@@ -235,6 +365,7 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
     }
     auto inbox = run / (to + ".inbox.jsonl");
     if (has_caller_id) {
+        constexpr size_t kMaxLine = 8 * 1024 * 1024;
         Fd fd(open(inbox.c_str(), O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
         if (!fd) system_error("append " + inbox.string());
         while (flock(fd.get(), LOCK_EX) < 0) {
@@ -244,28 +375,50 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
         struct stat st{};
         if (fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode))
             throw Error("not a regular file: " + inbox.string());
-        std::string buf_all;
-        char tmp[8192];
+        std::string pending;
+        char tmp[16384];
         off_t pos = 0;
+        off_t line_offset = 0;
+        off_t boundary = 0;
+        bool line_too_long = false;
         while (pos < st.st_size) {
             auto want = static_cast<size_t>(std::min<off_t>(sizeof(tmp), st.st_size - pos));
             auto got = pread(fd.get(), tmp, want, pos);
             if (got < 0 && errno == EINTR) continue;
             if (got < 0) system_error("read inbox");
             if (got == 0) break;
-            buf_all.append(tmp, static_cast<size_t>(got));
             pos += got;
-        }
-        auto last_nl = buf_all.rfind('\n');
-        const off_t boundary = (last_nl == std::string::npos) ? 0 : static_cast<off_t>(last_nl + 1);
-        size_t start = 0;
-        while (start < static_cast<size_t>(boundary)) {
-            auto nl = buf_all.find('\n', start);
-            if (nl == std::string::npos) break;
-            auto item = Json::parse(std::string_view(buf_all.data() + start, nl - start), nullptr,
-                                    false);
-            if (item.is_object() && item.value("id", "") == id) return id;
-            start = nl + 1;
+            std::string_view chunk(tmp, static_cast<size_t>(got));
+            if (line_too_long) {
+                if (chunk.find('\n') != std::string_view::npos)
+                    throw Error("oversized record at byte " + std::to_string(line_offset) +
+                                " in " + inbox.string());
+                continue;
+            }
+            pending.append(chunk.data(), chunk.size());
+            size_t start = 0;
+            for (;;) {
+                auto nl = pending.find('\n', start);
+                if (nl == std::string::npos) break;
+                const size_t len = nl - start;
+                if (len > kMaxLine)
+                    throw Error("oversized record at byte " + std::to_string(line_offset) +
+                                " in " + inbox.string());
+                auto item =
+                    Json::parse(std::string_view(pending.data() + start, len), nullptr, false);
+                if (!item.is_object())
+                    throw Error("invalid record at byte " + std::to_string(line_offset) + " in " +
+                                inbox.string());
+                if (item.value("id", "") == id) return id;
+                line_offset += static_cast<off_t>(len + 1);
+                boundary = line_offset;
+                start = nl + 1;
+            }
+            pending.erase(0, start);
+            if (pending.size() > kMaxLine) {
+                line_too_long = true;
+                pending.clear();
+            }
         }
         if (boundary < st.st_size) preserve_line_tail(fd.get(), inbox, boundary);
         auto bytes = dump(row) + "\n";
@@ -303,20 +456,14 @@ Json notify_peer(const Paths& paths, const std::string& to, const Json& message,
     return {{"ok", true}, {"id", id}, {"to", to}, {"queued", true}, {"online", false}};
 }
 
-Server::Server(const fs::path& path) : listener_(new_socket()), path_(path), owner_(getpid()) {
+Server::Server(const fs::path& path) : listener_(new_socket()), path_(path) {
     nonblocking(listener_.get());
     unlink(path.c_str());
     address(listener_.get(), path, true);
     if (chmod(path.c_str(), 0600) < 0 || listen(listener_.get(), 48) < 0)
         system_error("start corps control socket");
 }
-Server::~Server() {
-    if (getpid() == owner_) unlink(path_.c_str());
-}
-void Server::detach() {
-    listener_ = Fd();
-    peers_.clear();
-}
+Server::~Server() { unlink(path_.c_str()); }
 
 void Server::flush(Connection& c) {
     while (!c.output.empty() && !c.dead) {
@@ -327,18 +474,20 @@ void Server::flush(Connection& c) {
             c.dead = true;
             return;
         }
-        c.active_at = Clock::now();
+        c.active_at = c.write_progress_at = Clock::now();
         c.output.erase(0, static_cast<size_t>(n));
     }
 }
 void Server::publish(const Json& e) {
     auto frame = dump(e) + "\n";
+    const auto now = Clock::now();
     for (auto& c : peers_)
         if (c.subscribed && !c.dead) {
             if (c.output.size() + frame.size() > 4 * 1024 * 1024) {
                 c.dead = true;
                 continue;
             }
+            if (c.output.empty()) c.write_progress_at = now;
             c.output += frame;
             flush(c);
         }
@@ -349,16 +498,26 @@ void Server::tick(const std::function<Json(const Json&)>& handle) {
         if (!client) break;
         if (peers_.size() >= 128) continue;
         nonblocking(client.get());
-        peers_.push_back({std::move(client), {}, {}, false, false, false, Clock::now()});
+        auto now_accept = Clock::now();
+        peers_.push_back({std::move(client), {}, {}, false, false, false, now_accept, now_accept});
     }
     const auto now = Clock::now();
     for (auto& c : peers_) {
         if (c.dead) continue;
         try {
             if (!c.eof_in) {
+                std::string line;
                 for (int n = 0; n < 8; ++n) {
-                    auto line = read_frame(c.fd.get(), c.input, &c.eof_in);
-                    if (line.empty()) break;
+                    auto status = read_frame_ex(c.fd.get(), c.input, line);
+                    if (status == FrameStatus::WouldBlock) break;
+                    if (status == FrameStatus::Eof) {
+                        c.eof_in = true;
+                        break;
+                    }
+                    if (status == FrameStatus::TooLarge) {
+                        c.dead = true;
+                        break;
+                    }
                     c.active_at = now;
                     Json reply;
                     try {
@@ -376,6 +535,7 @@ void Server::tick(const std::function<Json(const Json&)>& handle) {
                     } catch (const std::exception& e) {
                         reply = {{"ok", false}, {"error", clip(e.what(), 600)}};
                     }
+                    if (c.output.empty()) c.write_progress_at = now;
                     c.output += dump(reply) + "\n";
                     flush(c);
                     if (c.output.size() > 4 * 1024 * 1024) {
@@ -385,8 +545,11 @@ void Server::tick(const std::function<Json(const Json&)>& handle) {
                 }
             }
             flush(c);
-            if (c.eof_in && c.output.empty()) c.dead = true;
+            if (!c.subscribed && c.eof_in && c.output.empty()) c.dead = true;
             if (!c.subscribed && now - c.active_at > std::chrono::seconds(15)) c.dead = true;
+            if (c.subscribed && !c.output.empty() &&
+                now - c.write_progress_at > std::chrono::seconds(30))
+                c.dead = true;
         } catch (const std::exception&) {
             flush(c);
             c.dead = true;

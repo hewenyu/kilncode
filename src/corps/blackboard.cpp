@@ -3,10 +3,13 @@
 
 namespace kilncode {
 void Corps::gather_mail() {
+    constexpr size_t kMaxInboxQueued = 256;
+    if (inbox_.size() >= kMaxInboxQueued) return;
     auto file = cfg_.paths.run / (opt_.id + ".inbox.jsonl");
     // Keep a committed offset separate from the read head until the message reaches the turn.
     auto offset = mail_read_;
-    auto rows = lines_with_offsets(file, offset, 64);
+    auto budget = std::min<size_t>(64, kMaxInboxQueued - inbox_.size());
+    auto rows = lines_with_offsets(file, offset, budget);
     for (auto& [row, end_offset] : rows) {
         if (row.value("priority", "") == "urgent") {
             std::cerr << "\r\033[2K\033[1;31m紧急 @" << row.value("from", "") << "\033[0m  "
@@ -33,7 +36,7 @@ void Corps::sync_board() {
     if (rows.empty()) return;
     std::string digest;
     for (auto i = rows.rbegin(); i != rows.rend() && digest.size() < 7600; ++i) {
-        if (i->at("actor") == opt_.id) continue;
+        if (i->value("actor", "") == opt_.id) continue;
         digest = "@" + i->value("actor", "") + " [" + i->value("kind", "") + "] " +
                  one_line(i->value("content", ""), 500) + "\n" + digest;
     }
@@ -63,16 +66,25 @@ Json Corps::send(const std::string& to, const std::string& text, const std::stri
         outgoing["in_reply_to"] = parent;
         auto peer = find_corps(cfg_.paths, to);
         auto run = fs::path(peer.at("socket").get<std::string>()).parent_path();
-        if (opt_.resume) {
+        bool dedup_hit = false;
+        if (resume_reply_dedup_) {
             // The previous sender might have exited after enqueue but before refresh.
             for (const auto& row : lines(run / (to + ".inbox.jsonl")))
-                if (row.value("in_reply_to", "") == parent && row.at("from") == opt_.id)
-                    return {{"queued", true}, {"id", row.at("id")}, {"to", to},
-                            {"online", peer.at("online")}};
+                if (row.value("in_reply_to", "") == parent && row.value("from", "") == opt_.id) {
+                    receipt = {{"ok", true},
+                               {"queued", true},
+                               {"id", row.at("id")},
+                               {"to", to},
+                               {"online", peer.at("online")}};
+                    dedup_hit = true;
+                    break;
+                }
         }
-        auto id = enqueue(run, to, outgoing);
-        receipt = {{"ok", true}, {"queued", true}, {"id", id}, {"to", to},
-                   {"online", peer.at("online")}};
+        if (!dedup_hit) {
+            auto id = enqueue(run, to, outgoing);
+            receipt = {{"ok", true}, {"queued", true}, {"id", id}, {"to", to},
+                       {"online", peer.at("online")}};
+        }
     }
     outgoing["to"] = to;
     outgoing["receipt"] = receipt;
@@ -87,7 +99,11 @@ Json Corps::send(const std::string& to, const std::string& text, const std::stri
 }
 
 void Corps::reply_pending(const std::string& answer) {
-    if (unit_.active() || !meta_.contains("reply_pending")) return;
+    if (unit_.active()) return;
+    if (!meta_.contains("reply_pending")) {
+        resume_reply_dedup_ = false;
+        return;
+    }
     auto& replies = meta_.at("reply_pending");
     for (auto it = replies.begin(); it != replies.end();) {
         auto& reply = *it;
@@ -100,12 +116,18 @@ void Corps::reply_pending(const std::string& answer) {
         try {
             send(reply.at("to"), reply.at("content"), "normal", "reply", reply.at("id"));
             it = replies.erase(it);
+        } catch (const UnknownCorps& e) {
+            std::cerr << "  回复目标不存在，已放弃  " << printable(cfg_.clean(e.what())) << "\n";
+            it = replies.erase(it);
         } catch (const std::exception& e) {
             std::cerr << "  回复未投递  " << printable(cfg_.clean(e.what())) << "\n";
             ++it;
         }
     }
-    if (replies.empty()) meta_.erase("reply_pending");
+    if (replies.empty()) {
+        meta_.erase("reply_pending");
+        resume_reply_dedup_ = false;
+    }
 }
 
 void Corps::receive(bool idle) {
@@ -122,6 +144,7 @@ void Corps::receive(bool idle) {
                            ? content
                            : "From @" + from + " (" + kind + "): " + content;
     std::string answer;
+    bool cancelled_idle_review = false;
     // A writable inbox hook precedes user_input and may never start a turn.
     // Use its first event sequence as an independent rollback target.
     const auto operation = log_->seq() + 1;
@@ -132,8 +155,10 @@ void Corps::receive(bool idle) {
             ~Restore() { turn = previous; }
         } restore{files_.turn_id, files_.turn_id};
         files_.turn_id = operation;
-        auto injected = tools_.hooks("on_corps_msg", row);
-        if (!injected.empty()) text += "\n" + injected;
+        if (!item.delivered_inline) {
+            auto injected = tools_.hooks("on_corps_msg", row);
+            if (!injected.empty()) text += "\n" + injected;
+        }
         if (kind == "instruction") {
             auto verdict = authorize("corps_msg_in", row);
             if (!verdict.at("allowed").get<bool>()) {
@@ -145,6 +170,7 @@ void Corps::receive(bool idle) {
         if (idle && !terminating && !stop_ && !paused_) {
             close_pending(actor_);
             interrupted = 0;
+            cancelled_idle_review = true;
             answer = "指令已取消。" + cfg_.clean(e.what());
             row["decision"] = "reject";
         } else {
@@ -172,7 +198,7 @@ void Corps::receive(bool idle) {
     if (start_turn)
         turn(text);
     else
-        refresh(false);
+        refresh(cancelled_idle_review || (idle && !answer.empty()));
     if (!answer.empty() && kind == "instruction" && from != "operator") {
         try {
             send(from, clip(answer, 8000), "normal", "reply", row.at("id"));
