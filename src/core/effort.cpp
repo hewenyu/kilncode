@@ -150,8 +150,10 @@ void Settings::choose(const std::string& role, const std::string& name, std::str
 ModelProfile Settings::active(RoleKind role) const {
     if (role == RoleKind::Auditor) return with_effort(profiles.at(auditor), auditor_effort);
     bool lead = role == RoleKind::Commander;
-    return with_effort(profiles.at(lead ? commander : executor),
-                       lead ? commander_effort : executor_effort);
+    auto selected = with_effort(profiles.at(lead ? commander : executor),
+                                lead ? commander_effort : executor_effort);
+    selected.use_session_key = lead && session_keys_.contains(selected.name);
+    return selected;
 }
 
 ModelProfile Settings::active(const std::string& role) const {
@@ -182,6 +184,13 @@ std::string resolved_auth_env(const ModelProfile& m,
     return {};
 }
 } // namespace
+std::string Settings::missing_key(const ModelProfile& m) const {
+    if (m.auth.kind != "api_key" || m.auth.scheme == "none" || session_keys_.contains(m.name))
+        return {};
+    auto source = resolved_auth_env(m, secrets, explicitly_cleared);
+    return source.empty() || explicitly_cleared.contains(source) ? m.auth.display_source() : "";
+}
+
 Json Settings::choices(const std::string& role) const {
     auto out = Json::array();
     for (const auto& id : data.at("roles").at(role).at("candidates")) {
@@ -194,8 +203,9 @@ Json Settings::choices(const std::string& role) const {
                        {"provider", m.provider},
                        {"protocol", m.origin()},
                        {"auth_kind", m.auth.kind},
-                       {"auth_source", m.auth.display_source(
-                                           resolved_auth_env(m, secrets, explicitly_cleared))},
+                       {"auth_source", role == "commander" && session_keys_.contains(m.name)
+                                           ? "session" : m.auth.display_source(
+                                                 resolved_auth_env(m, secrets, explicitly_cleared))},
                        {"levels", effort_options(m)},
                        {"labels", labels},
                        {"default_level", m.level()}});
@@ -211,7 +221,7 @@ Json Settings::routing() const {
                      {"protocol", m.origin()},
                      {"model", m.model},
                      {"auth_kind", m.auth.kind},
-                     {"auth_source", m.auth.display_source(
+                     {"auth_source", m.use_session_key ? "session" : m.auth.display_source(
                                          resolved_auth_env(m, secrets, explicitly_cleared))},
                      {"reasoning_level", m.level()},
                      {"available_levels", effort_options(m)},

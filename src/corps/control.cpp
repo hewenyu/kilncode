@@ -1,6 +1,8 @@
 #include "corps/commander.hpp"
+#include "protocol/protocol.hpp"
 #include "tui/terminal.hpp"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <iostream>
 #include <poll.h>
@@ -10,12 +12,14 @@ namespace kilncode {
 const std::vector<MenuItem>& slash_commands() {
     static const std::vector<MenuItem> items = {
         {"/model", "/model [模型] [强度]", "选择模型和推理强度"},
-        {"/provider", "/provider [提供商]", "选择 API 提供商"},
+        {"/provider", "/provider [提供商]", "选择 API 提供商或添加端点"},
+        {"/login", "/login", "为当前模型输入临时 API 密钥"},
+        {"/help", "/help", "查看命令与用法"},
+        {"/exit", "/exit", "退出会话"},
         {"/effort", "/effort [强度]", "调整推理强度"},
         {"/status", "/status [代号]", "查看会话状态"},
         {"/swarm", "/swarm <目标>", "并行派工"},
         {"/compact", "/compact", "压缩上下文"},
-        {"/help", "/help", "查看命令与用法"},
         {"/models", "/models", "查看所有候选模型"},
         {"/use", "/use <角色> <配置> [强度]", "切换指挥官或执行者模型"},
         {"/corps", "/corps [--all]", "列出兵团和战情板"},
@@ -39,7 +43,6 @@ const std::vector<MenuItem>& slash_commands() {
         {"/abort", "/abort <代号>", "中止当前操作"},
         {"/rollback", "/rollback [轮次]", "撤销文件改动"},
         {"/clean", "/clean [代号]", "清理已离线的历史"},
-        {"/exit", "/exit", "退出会话"},
         {"/quit", "/quit", "退出会话"},
     };
     return items;
@@ -185,7 +188,11 @@ Json Corps::switch_route(const Json& req, bool announce) {
     log_->append("model_switch", payload, nullptr, &after);
     if (announce)
         std::cerr << "\n  " << role << "  " << after.name << " (" << after.reasoning_level.value_or("-")
-                  << ")" << (adjusted ? "  已自动对齐新模型的思考等级" : "") << "\n";
+                  << ") · 仅本次会话" << (adjusted ? " · 已自动对齐新模型的思考等级" : "") << "\n";
+    if (announce && interactive_ && role == "commander") {
+        if (auto key = cfg_.missing_key(after); !key.empty())
+            std::cerr << "  未设置 " << key << " · 输入 /login 为本次会话设置密钥。\n";
+    }
     refresh();
     payload["routing"] = meta_.at("routing");
     return payload;
@@ -329,26 +336,98 @@ T parse_positive_uint(const std::string& arg, const std::string& error_msg) {
     return value;
 }
 
-void prompt_provider(const Paths& paths, const Pump& tick) {
-    const auto name = read_field("提供商名称", tick);
-    if (name.empty()) return;
-    if (!identifier(name)) throw Error("invalid provider name");
-    const auto address = read_field("API 地址（Base URL）", tick);
-    if (address.empty()) return;
-    const auto model = read_field("模型 ID", tick);
-    if (model.empty()) return;
-    const auto env = read_field("密钥环境变量名（只填变量名，请勿粘贴密钥）", tick);
-    if (env.empty()) return;
-    const std::vector<MenuItem> protocols = {{"responses", "OpenAI Responses", ""},
-                                             {"messages", "Anthropic Messages", ""}};
-    int pos = pick_option("选择 API 协议", protocols, 0, tick, false);
-    if (pos < 0) return;
-    const auto& protocol = protocols[pos];
-    if (pick_option("保存到全局配置 · " + name + " · " + model + " · " + protocol.value,
-                    {{"cancel", "取消", ""}, {"save", "保存", "下次启动时生效"}}, 0, tick, false) != 1)
-        return;
-    add_provider(paths, name, address, model, env, protocol.value);
-    std::cerr << "  已保存。下次启动时使用 --provider " << name << " 选择。\n";
+std::string effort_hint(const ReasoningLevelSpec& level) {
+    const auto& wire = level.wire;
+    if (wire.empty()) return "不附加推理参数";
+    if (wire.contains("thinking") && wire.at("thinking").is_object()) {
+        const auto& thinking = wire.at("thinking");
+        if (thinking.contains("budget_tokens"))
+            return "推理预算 " + dump(thinking.at("budget_tokens")) + " tokens";
+        if (thinking.contains("type") && thinking.at("type") == "disabled") return "关闭推理";
+    }
+    for (auto field : {"reasoning", "output_config"}) {
+        if (!wire.contains(field) || !wire.at(field).contains("effort")) continue;
+        const auto& effort = wire.at(field).at("effort");
+        if (effort == "none") return "关闭推理";
+        if (effort == "low") return "轻量推理";
+        if (effort == "medium") return "平衡速度与推理";
+        if (effort == "high") return "深入推理";
+        if (effort == "max" || effort == "xhigh") return "更深入推理";
+    }
+    return "自定义推理参数";
+}
+
+// A cancelled form returns nullopt. An empty selection means save without switching.
+std::optional<std::string> prompt_provider(Settings& cfg, const Pump& tick) {
+    const std::array<std::string, 4> titles = {
+        "1/6  提供商名称 · 例如 office",
+        "2/6  API 地址（Base URL）· 例如 https://api.example.com/v1",
+        "3/6  模型 ID · 填写提供商使用的模型名称",
+        "4/6  密钥环境变量名 · 例如 TEAM_API_KEY，请勿粘贴密钥"};
+    std::array<std::string, 4> fields;
+    auto& [name, address, model, env] = fields;
+    size_t field = 0;
+    int protocol = 0;
+    const std::vector<MenuItem> protocols = {{"responses", "OpenAI Responses", "/responses"},
+                                             {"messages", "Anthropic Messages", "/messages"}};
+    for (;;) {
+        while (field < fields.size()) {
+            bool back = false;
+            auto value = read_field(titles[field], tick, false, fields[field], field ? &back : nullptr);
+            if (back) {
+                --field;
+                continue;
+            }
+            if (value.empty()) return std::nullopt;
+            if (field == 0 && (!identifier(value) ||
+                               std::any_of(cfg.profiles.begin(), cfg.profiles.end(), [&](const auto& p) {
+                                   return value == p.first || value == p.second.provider;
+                               }))) {
+                std::cerr << "  名称无效或已使用，请换一个名称。\n";
+                continue;
+            }
+            try {
+                if (field == 1) validate_base_url(value);
+                if (field == 3) {
+                    if (value.front() >= '0' && value.front() <= '9')
+                        throw Error("invalid environment variable name");
+                    AuthSpec::parse(name, {{"api_key_env", value}});
+                }
+            } catch (const Error&) {
+                std::cerr << (field == 1 ? "  请用 HTTPS 或本机 HTTP 地址，不含账号和查询参数。\n"
+                                         : "  只填变量名，密钥可在切换后用 /login 输入。\n");
+                continue;
+            }
+            fields[field++] = std::move(value);
+        }
+        int pos = pick_option("5/6  选择 API 协议", protocols, protocol, tick, false);
+        if (pos == -2) return std::nullopt;
+        if (pos < 0) {
+            --field;
+            continue;
+        }
+        protocol = pos;
+        std::cerr << "  " << printable(address) << " · " << env << "\n";
+        std::vector<MenuItem> actions = {{"cancel", "取消", ""},
+                                         {"save", "保存", "保留当前模型"}};
+        const bool pinned = cfg.project_pins("commander");
+        if (!pinned) actions.push_back({"use", "保存并使用", "只切换本次会话"});
+        actions.push_back({"edit", "返回修改", "保留已填写的内容"});
+        const auto title = "6/6  保存到全局配置 · " + name + " · " + model + " · " +
+                           protocols[protocol].value;
+        const int choice = pick_option(title, actions, 0, tick, false);
+        if (choice <= 0) return std::nullopt;
+        if (actions[choice].value == "edit") {
+            field = 0;
+            continue;
+        }
+        add_provider(cfg.paths, name, address, model, env, protocols[protocol].value, &cfg);
+        if (pinned)
+            std::cerr << "  已保存至全局配置。当前项目限制了候选模型。\n";
+        else
+            std::cerr << "  已保存 · /provider " << name << " · 启动参数 --provider " << name << "\n";
+        return actions[choice].value == "use" ? name : std::string{};
+    }
 }
 } // namespace
 
@@ -385,14 +464,29 @@ void Corps::pick_route(const std::string& command) {
             int choice = pick("选择 API 提供商", rows, before.provider);
             if (choice < 0) return;
             provider = rows[choice].value;
-            if (provider.empty()) return prompt_provider(cfg_.paths, tick);
+            if (provider.empty()) {
+                auto saved = prompt_provider(cfg_, tick);
+                if (!saved) return;
+                for (const auto* role : {"commander", "executor"})
+                    meta_["candidates"][role] = cfg_.choices(role);
+                refresh();
+                if (saved->empty()) return;
+                name = *saved;
+                break;
+            }
             step = Step::Model;
         } else if (step == Step::Model) {
             for (const auto& item : candidates) {
                 if (!provider.empty() && item.at("provider") != provider) continue;
                 auto id = item.at("profile").get<std::string>();
-                rows.push_back({id, id + " · " + item.value("model", ""),
-                                item.value("provider", "") + " · " + item.value("protocol", "")});
+                const auto& m = cfg_.profiles.at(id);
+                const auto effort = !m.reasoning.supported() ? "无推理档位" :
+                                    m.reasoning.is_fixed() ? "固定 " + m.reasoning.default_level :
+                                    std::to_string(m.reasoning.levels.size()) + " 档推理";
+                const auto label = m.model == id ? m.model : m.model + " · " + id;
+                const auto source = m.provider == id ? "" : m.provider + " · ";
+                rows.push_back({id, label, source + effort + " · 上下文 " +
+                                           std::to_string(m.context_limit) + " · " + m.origin()});
             }
             int choice = pick("选择模型" + (provider.empty() ? "" : " · " + provider), rows, before.name);
             if (choice == -2 || (choice < 0 && step == first)) return;
@@ -413,8 +507,9 @@ void Corps::pick_route(const std::string& command) {
                 if (!levels.empty()) level = levels.front().id;
             } else {
                 for (const auto& e : levels)
-                    rows.push_back({e.id, e.label == e.id ? e.id : e.label + " · " + e.id,
-                                    e.id == m.reasoning.default_level ? "默认" : ""});
+                    rows.push_back({e.id, e.label.empty() ? e.id : e.label,
+                                    (e.id == m.reasoning.default_level ? "默认 · " : "") +
+                                        effort_hint(e)});
                 auto highlighted = name == before.name ? before.reasoning_level.value_or("")
                                                        : m.reasoning.default_level;
                 int choice = pick("选择推理强度 · " + m.model, rows, highlighted, name == before.name);
@@ -445,6 +540,26 @@ bool Corps::command(const std::string& line) {
             std::cerr << "  " << item.label << "    " << item.description << "\n";
         std::cerr << "  @代号 指令    普通协作\n"
                      "  /effort commander|executor [强度]    查看或调整对应角色\n";
+    } else if (cmd == "/login") {
+        if (!next_word(input).empty()) throw Error("请单独输入 /login，再在隐藏输入框中粘贴密钥。");
+        const auto profile = cfg_.active("commander");
+        if (profile.auth.kind != "api_key" || profile.auth.scheme == "none")
+            throw Error("当前配置不使用 API 密钥。");
+        const auto target = api_key_endpoint(profile.base_url, profile.protocol, profile.auth);
+        std::cerr << "  " << profile.provider << " · " << printable(profile.model) << "\n"
+                  << "  请求地址  " << printable(cfg_.clean(target)) << "\n"
+                  << "  " << profile.auth.display_source() << " · 仅本次会话的指挥官 "
+                  << profile.name << "，不写入配置，不自动发请求。\n";
+        auto key = read_field("输入 API 密钥 · 隐藏输入", [this] {
+            pulse();
+            if (stop_ || terminating) throw Cancelled("interrupted");
+        }, true);
+        if (key.empty()) return true;
+        cfg_.set_session_key(profile, std::move(key));
+        meta_["candidates"]["commander"] = cfg_.choices("commander");
+        refresh();
+        std::cerr << "  本次会话已设置 " << profile.name << " 的 API 密钥 · 下次请求时使用。\n"
+                     "  执行者和审核者仍使用各自配置的环境变量。\n";
     } else if (cmd == "/model" || cmd == "/provider" || cmd == "/effort") {
         auto value = next_word(input);
         if (value.empty()) {

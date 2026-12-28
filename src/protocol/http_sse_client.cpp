@@ -389,6 +389,17 @@ void drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc
 }
 } // namespace
 
+// Preview the same request path without resolving credentials or adding a query.
+std::string api_key_endpoint(const std::string& url, ProtocolKind protocol, const AuthSpec& auth) {
+    ensure_curl_init();
+    TransportOptions target;
+    target.base_url = url;
+    target.protocol = protocol;
+    target.endpoint_path = auth.endpoint_path;
+    target.append_v1 = auth.append_v1;
+    return endpoint(target);
+}
+
 void validate_base_url(const std::string& url) {
     ensure_curl_init();
     validate_url(url, false);

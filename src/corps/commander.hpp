@@ -5,6 +5,7 @@
 #include "security/security.hpp"
 #include "swarm/wave_scheduler.hpp"
 #include "tools/dispatcher.hpp"
+#include "tui/terminal.hpp"
 #include "tui/app_ui.hpp"
 #include <deque>
 #include <memory>
@@ -33,6 +34,7 @@ class Corps {
     PermissionGate gate_;
     WaveScheduler scheduler_;
     ToolDispatcher tools_;
+    std::optional<Terminal> terminal_;
     Json meta_;
     std::set<std::string> changes_;
     std::deque<MailItem> inbox_;

@@ -108,6 +108,8 @@ kilncode resume dev
 
 ### Work in the terminal
 
+When the key is missing, choose `/login`, `/provider` or `/model` with ↑↓ and Enter. Esc dismisses the menu. For a custom gateway, start with `/provider`. Check the full destination shown by `/login` before pasting into its masked field. The key applies only to that commander profile until the process exits. Executors and the auditor still use their configured environment variables.
+
 Type `/` to open the command list. Keep typing to filter, move with ↑ and ↓, complete with Tab, confirm with Enter and go back with Esc. Start with `/provider` to choose a provider, model and supported reasoning level. `/model` and `/effort` skip straight to the relevant step. The footer shows your model, effort, working directory and estimated context remaining.
 
 Press `?` on an empty prompt or Ctrl+G while editing to see shortcuts. Alt+Enter adds a line. Long bracketed pastes fold into a line count. Sending expands the original text.
@@ -117,7 +119,11 @@ kilncode --provider flash -m flash --effort high
 kilncode -p flash-messages -c model_reasoning_effort=high
 ```
 
-The new-provider entry in `/provider` and `kilncode provider add` save a global profile for the next launch. Supply the environment variable **name** only. [Configuration and provider setup](docs/configuration.md) covers protocols and candidate lists.
+Press Ctrl+R to search input history and Enter to edit a match. Ctrl+W cuts a word and Ctrl+Y restores it. During a response you can draft the next message. Press Enter after the request ends to send it. Esc or Ctrl+C interrupts the model request and keeps the next draft. During tool execution, Ctrl+C requests cancellation.
+
+On an empty prompt, press **Ctrl+C** or Ctrl+D to exit. With a draft, Ctrl+C clears it first. Exact lines `/exit`, `/quit`, `exit`, `quit`, `exit()` and `quit()` also exit locally. To return later, run the displayed `kilncode resume <name>` command.
+
+The new-provider entry in `/provider` and `kilncode provider add` save a global profile. In the picker, choose “保存并使用” to activate it for this session. Explicit project candidate lists still apply. Supply the environment variable **name** only. [Configuration and provider setup](docs/configuration.md) covers protocols and candidate lists.
 
 ## Multi-Corps & Parallel Waves
 

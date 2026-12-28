@@ -4,6 +4,8 @@
 namespace kilncode {
 struct Settings;
 struct ModelProfile;
+struct AuthSpec;
+std::string api_key_endpoint(const std::string& url, ProtocolKind protocol, const AuthSpec& auth);
 void validate_base_url(const std::string& url);
 Json request_body(const Events& events, size_t request_index);
 Json complete(const TransportOptions& config, const Json& body, const TextSink& output);

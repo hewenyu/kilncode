@@ -4,7 +4,9 @@
 
 ## 请求和事件
 
-`src/core` 解析工作区、模型配置、显式角色（`RoleKind`）和每个角色的选择。`src/protocol` 提供可扩展认证注册表（`auth.{hpp,cpp}`）与 libcurl multi HTTPS/JSON/SSE 传输，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障（断流、超时、HTTP 408/429 及不含 501/505 的 5xx）最多有五次尝试。自动发现成功后同一次尝试内即可提交模型请求，因此可能累计六个 HTTP 请求（例如[发现三次、生成三次](../tests/protocols.py)），默认指数退避基准为 1、2、4、8 秒并施加 ±20% 随机抖动（封顶于 `max_delay_ms`，默认 16 秒）；若上游返回 `Retry-After`（秒数或 HTTP 日期）或 `retry-after-ms`，优先按其等待并受 `max_delay_ms` 封顶。认证和参数错误直接返回。自动发现和模型调用共享重试次数。管道只输出已确认的最终答复；CLI 退出码中 `0` 为成功、`1` 为一般错误、`3` 为五次尝试耗尽后停机、`130` 为中断。交互终端提示失败尝试的草稿作废，网页按重试事件清除草稿。指挥官微内核按职责委托给 `ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks`；交互斜杠命令分发（`Corps::command`）归入 `src/corps/control.cpp`，`src/tui/app_ui.cpp` 仅负责终端渲染与按键读取。
+`src/core` 解析工作区、模型配置、显式角色（`RoleKind`）和每个角色的选择。`src/protocol` 提供可扩展认证注册表（`auth.{hpp,cpp}`）与 libcurl multi HTTPS/JSON/SSE 传输，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障（断流、超时、HTTP 408/429 及不含 501/505 的 5xx）最多有五次尝试。自动发现成功后同一次尝试内即可提交模型请求，因此可能累计六个 HTTP 请求（例如[发现三次、生成三次](../tests/protocols.py)），默认指数退避基准为 1、2、4、8 秒并施加 ±20% 随机抖动（封顶于 `max_delay_ms`，默认 16 秒）；若上游返回 `Retry-After`（秒数或 HTTP 日期）或 `retry-after-ms`，优先按其等待并受 `max_delay_ms` 封顶。认证和参数错误直接返回。自动发现和模型调用共享重试次数。管道只输出已确认的最终答复；CLI 退出码中 `0` 为成功、`1` 为一般错误、`3` 为五次尝试耗尽后停机、`130` 为中断。交互终端提示失败尝试的草稿作废，网页按重试事件清除草稿。指挥官微内核按职责委托给 `ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks`；交互斜杠命令分发（`Corps::command`）归入 `src/corps/control.cpp`，`src/tui/app_ui.cpp` 渲染欢迎区、状态和审批界面。
+
+`src/tui/terminal.cpp` 负责输入区域、选择器、按键和可中断的请求进度。等待模型时，传输层既有的轮询回调以有界批次读取按键，复用空闲时的草稿编辑器。当前回复的完整行进入滚动历史，未完成的一行和草稿一起重绘。退出请求时先还原终端，再进入工具或审批流程。缺少 API Key 的交互输入在创建任务前被拦截。临时密钥只在指挥官当前 Profile 的请求构造阶段应用。
 
 传输层跳过 UTF-8 BOM 和开头的空白，按第一个有效字节区分 JSON 对象与 SSE 流。即使空行单独到达，后续 JSON 仍按完整对象解码。
 
@@ -122,4 +124,6 @@ python3 tests/dashboard.py build/kilncode
 | `providers` | 新增 API 提供商、配置写入、协议与错误保留 |
 | `routing` | 命令行参数、模型切换、跨会话续接和并发选择 |
 | `terminal` | 真实伪终端按键、窄屏、粘贴和历史草稿 |
+| `terminal_exit` | 退出别名、前台与无前台进程组的中止、流中草稿与终端还原 |
+| `tui_session` | 首次连接、缺密钥、窄屏启动、取消后复用、管道输出 |
 | `dashboard` | 列表和实时状态乱序、断流草稿、审批、模型及档位联动和窄屏布局 |
