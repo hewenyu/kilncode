@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 添加连接或更新密钥 | `/provider` | `kilncode provider add team --base-url https://api.example.com/v1 --model team-model --api-key-env TEAM_API_KEY` |
 | 按角色选择模型和强度 | `/model`、`/effort` | `kilncode --provider team --model team-model --effort high` |
-| 设置上下文窗口与压缩比例 | `/window` 或 `/context settings` | 编辑[模型配置](configuration.md) |
+| 设置上下文窗口与压缩比例 | `/window` 选择角色，或输入 `/window commander`、`/window executor` | 编辑[模型配置](configuration.md) |
 | 查询可用配置 | `/models` | `kilncode models` |
 | 查看本项目 | `/corps` | `kilncode ls` |
 | 查看所有项目 | `/corps --all` | `kilncode status --all --json` |

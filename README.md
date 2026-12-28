@@ -117,7 +117,7 @@ Type `/` to open the command list and keep typing to filter. Use ↑↓ to selec
 
 | Action | Keys and commands |
 | --- | --- |
-| Configure your session | `/provider` manages connections and keys. Select a provider to refresh its models or add an ID manually. `/model` selects a model and effort by role. `/window` sets the context window and compaction threshold. Apply changes to this session or save defaults. |
+| Configure your session | `/provider` manages connections and keys. Select a provider to refresh its models or add an ID manually. `/model` selects a model and effort by role. `/window` sets the context window and compaction threshold for either role. Shared profiles use the same settings. Apply changes to this session or save defaults. |
 | Mention files or peers | Type `@` and part of a name. Use ←→ to filter, ↑↓ to select and Tab or Enter to insert. Files insert a relative path. A line starting with `@name instruction` sends work to that peer. |
 | Edit a draft | Press `?` on an empty prompt or Ctrl+G while editing for shortcuts. Alt+Enter inserts a line. Long pastes collapse to a line count. Ctrl+R searches history, Ctrl+W cuts a word and Ctrl+Y restores it. |
 | Queue a follow-up | Type during a response and press Tab to queue. Shift+← or Alt+↑ recalls the most recent item for editing. Cancellation, failure or a route change pauses automatic sending. |
