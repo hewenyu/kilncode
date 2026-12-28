@@ -40,7 +40,7 @@ class Terminal(CLI):
                 for i in range(pos - 1, pos + 2):
                     self.assertRegex(rows[i], r"\033\[[\d;]*48;5;\d+")
                     if i != pos:
-                        self.assertFalse(re.sub(r"\033\[[\d;]*m", "", rows[i]).strip())
+                        self.assertFalse(re.sub(r"\033\[[\d;]*[mK]", "", rows[i]).strip())
                 colors.append(re.search(r"48;5;(\d+)", rows[pos])[1])
         self.assertEqual(len(set(colors)), 2)
 
@@ -54,6 +54,42 @@ class Terminal(CLI):
         menu = self.w.expect("› /model", timeout=2)
         self.assertGreaterEqual(menu.count("\n"), 2)
         self.assertNotRegex(menu, r"\033\[[\d;]*m")
+        self.type("\025")
+
+    def test_colored_resize_erases_reflowed_draft_without_padding_spaces(self):
+        env = dict(self.env, COLORFGBG="0;15", TERM="xterm-256color")
+        env.pop("NO_COLOR")
+        win = Window(env, self.root, "reflow", dimensions=(24, 88))
+        self.addCleanup(win.exit)
+        win.expect("Ctrl+C 退出")
+        draft = "请找出最长的那一行，重新计算风险并按严重性排序。"
+        os.write(win.master, draft.encode())
+        frame = win.expect("Ctrl+C 清空")
+        self.assertIn("reflow › " + draft, frame)
+        fcntl.ioctl(win.master, termios.TIOCSWINSZ, struct.pack("hhhh", 24, 36, 0, 0))
+        win.p.send_signal(signal.SIGWINCH)
+        before = win.expect("reflow ›")
+        # xterm reflows the 87-cell footer to three rows and the draft to two.
+        # Together with one top margin, the old anchor is four rows up.
+        self.assertIn("\r\033[4A\033[J", before)
+        self.assertNotIn(" " * 87, frame)
+        self.assertIn("\033[K", frame)
+        win.expect("排序。")
+        os.write(win.master, b"\003\003")
+        self.assertEqual(win.p.wait(timeout=3), 0)
+
+    def test_focus_reports_keep_help_open_and_do_not_touch_draft(self):
+        self.type("草稿\007\033[O\033[I")
+        self.w.expect("Ctrl+C 收起", timeout=2)
+        self.type("\033")
+        self.w.expect("term › 草稿")
+        self.w.send("继续")
+        self.w.expect("成功")
+        self.assertEqual(self.tasks(), ["草稿继续"])
+
+    def test_application_cursor_keys_navigate_and_complete_slash_options(self):
+        self.type("/mo\033OB\t")
+        self.w.expect("term › /models ", timeout=2)
         self.type("\025")
 
     def test_narrow_placeholder_still_explains_slash_commands(self):

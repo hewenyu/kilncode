@@ -1,10 +1,11 @@
 """Drive the welcome, local setup, live response and recovery as one PTY session."""
 import os
 import signal
+import termios
 import threading
 import unittest
 
-from support import CLI, KEY, Window, answer, completed
+from support import CLI, KEY, Window, answer, call, completed
 
 
 class TuiSession(CLI):
@@ -15,6 +16,77 @@ class TuiSession(CLI):
         w = Window(env, self.root, name)
         self.addCleanup(w.exit)
         return w
+
+    def test_editor_keeps_job_control_without_delayed_suspend_stealing_ctrl_y(self):
+        w = self.window("jobkeys")
+        settings = termios.tcgetattr(w.master)
+        self.assertTrue(settings[3] & termios.ISIG)
+        self.assertFalse(settings[3] & termios.IEXTEN)
+        if hasattr(termios, "VDSUSP"):
+            self.assertNotEqual(settings[6][termios.VDSUSP], b"\031")
+        os.write(w.master, b"one two\027\031")
+        w.expect("jobkeys › one two")
+
+    def test_auth_rejection_does_not_replay_the_failed_instruction(self):
+        w = self.window("authretry")
+        self.sequence((401, {"message": "key refused"}), answer(text="试用成功"),
+                      answer(text="第二次指令已处理"))
+        w.send("请检查日志")
+        w.expect("HTTP 401")
+        hint = w.expect("authretry ›")
+        w.send("/login")
+        w.expect("输入 API 密钥")
+        w.send("mock-replacement")
+        w.expect("本次会话已设置")
+        w.send("请检查日志")
+        w.expect("试用成功")
+        expected = [{"role": "user", "content": "请检查日志"}]
+        self.assertEqual(self.api.requests[1][2]["input"], expected)
+        self.assertEqual(self.context("authretry", 1)["input"], expected)
+        self.assertEqual(self.context("authretry", 2)["input"], expected)
+        self.assertIn("/login", hint)
+        w.send("请检查日志")
+        w.expect("第二次指令已处理")
+        self.assertEqual(self.api.requests[2][2]["input"].count(expected[0]), 2)
+
+    def test_repeated_rejections_do_not_inflate_context_or_discard_completed_work(self):
+        w = self.window("rejects")
+        self.sequence((401, {}), (401, {}), answer(call("shell", {"command": "echo done"})),
+                      (403, {}), answer(text="继续成功"))
+        usage = []
+        for _ in range(2):
+            w.send("请检查日志" * 40)
+            w.expect("HTTP 401")
+            w.expect("rejects ›")
+            usage.append(self.rpc("rejects")["context"]["used"])
+        self.assertEqual(usage[0], usage[1])
+        w.send("执行命令")
+        w.expect("HTTP 403")
+        w.expect("rejects ›")
+        w.send("报告结果")
+        w.expect("继续成功")
+        payload = self.api.requests[-1][2]["input"]
+        self.assertEqual(payload[0], {"role": "user", "content": "执行命令"})
+        self.assertTrue(any(i.get("type") == "function_call_output" for i in payload))
+
+    def test_auth_rejection_is_excluded_after_compaction_and_resume(self):
+        w = self.window("reject")
+        self.sequence(answer(text="之前的答复"), (403, {}), answer(text="恢复成功"))
+        w.send("保留先前任务")
+        w.expect("之前的答复")
+        w.expect("reject ›")
+        w.send("不要重放的被拒绝任务")
+        w.expect("HTTP 403")
+        w.expect("reject ›")
+        w.send("/compact")
+        w.expect("reject › /compact")
+        w.expect("reject ›")
+        w.exit()
+        self.cli("resume", "reject", "继续工作")
+        payload = str(self.api.requests[-1][2]["input"])
+        self.assertIn("保留先前任务", payload)
+        self.assertNotIn("不要重放的被拒绝任务", payload)
+        self.assertEqual(self.context("reject", 3)["input"], self.api.requests[-1][2]["input"])
 
     def test_narrow_welcome_preserves_model_and_full_access_warning(self):
         w = Window(dict(self.env, NO_COLOR="1"), self.root, "slim", dimensions=(20, 36))

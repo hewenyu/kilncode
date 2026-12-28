@@ -338,6 +338,60 @@ class Routing(CLI):
         self.assertNotIn("office", (self.home / "config.json").read_text())
         self.assertFalse(self.api.requests)
 
+    def test_empty_provider_field_keeps_form_and_previous_answers(self):
+        win = self.window("required")
+        win.send("/provider")
+        win.expect("新增 API 提供商")
+        win.send("新增")
+        for title, value in [("提供商名称", "localteam"),
+                             ("API 地址", self.env["KILNCODE_BASE_URL"]),
+                             ("模型 ID", "localmodel")]:
+            win.expect(title)
+            win.send(value)
+        win.expect("4/6  密钥环境变量名")
+        win.send("   ")
+        win.expect("此项必填", timeout=2)
+        win.send("LOCALTEAM_KEY")
+        preview = win.expect("5/6  选择 API 协议")
+        self.assertIn("localteam", preview)
+        self.assertIn("localmodel", preview)
+        win.send("")
+        win.expect("6/6  保存到全局配置")
+        win.send("取消")
+        win.expect("required ›")
+        self.assertFalse(self.api.requests)
+        self.assertNotIn("localteam", (self.home / "config.json").read_text())
+
+    def test_provider_tab_advances_and_shift_tab_restores_fields(self):
+        win = self.window("tabs")
+        win.send("/provider")
+        win.expect("新增 API 提供商")
+        win.send("新增")
+        win.expect("1/6  提供商名称")
+        os.write(win.master, b"localteam\t")
+        win.expect("2/6  API 地址", timeout=2)
+        os.write(win.master, b"\033[Z")
+        win.expect("1/6  提供商名称")
+        win.expect("› localteam")
+        os.write(win.master, b"\t")
+        win.expect("2/6  API 地址")
+        os.write(win.master, b"\003")
+        win.expect("tabs ›")
+        self.assertFalse(self.api.requests)
+
+    def test_builtin_picker_names_fit_an_80_column_terminal(self):
+        self.config({})
+        win = self.window("column")
+        for command, title in (("/model", "选择模型"), ("/provider", "选择 API 提供商")):
+            win.send(command)
+            win.expect(title)
+            rows = win.expect("Enter 确认")
+            self.assertIn("Responses", rows)
+            self.assertIn("Messages", rows)
+            self.assertNotIn("…", rows)
+            os.write(win.master, b"\003")
+            win.expect("column ›")
+
     def test_wizard_cancel_and_confirm_only_write_global_profile(self):
         win = self.window("create")
         file = self.home / "config.json"
@@ -355,10 +409,15 @@ class Routing(CLI):
                 win.send(value)
             win.expect("选择 API 协议")
             win.send("messages")
-            win.expect("保存到全局配置")
+            recap = win.expect("保存到全局配置")
+            self.assertIn("变量  TEAM_KEY", recap)
+            self.assertIn("模型  team-model", recap)
             self.assertEqual(file.read_bytes(), original)
             if not confirm:
                 os.write(win.master, b"\033")
+                win.expect("5/6  选择 API 协议", timeout=2)
+                win.expect("› Anthropic Messages")
+                os.write(win.master, b"\003")
                 win.expect("create ›")
                 self.assertEqual(file.read_bytes(), original)
         win.send("保存")

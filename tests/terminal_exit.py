@@ -1,4 +1,5 @@
 """Exercise local exits and turn interruption through the real CLI and PTY."""
+import faulthandler
 import os
 import pty
 import select
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import termios
 import threading
+import time
 import unittest
 
 from support import BIN, CLI, Handler, answer, stream
@@ -14,6 +16,10 @@ from support import BIN, CLI, Handler, answer, stream
 
 class TerminalExit(CLI):
     def setUp(self):
+        # Keep the active test and traceback visible if a native PTY operation
+        # stalls, well before CTest terminates the entire suite.
+        faulthandler.dump_traceback_later(30, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
         super().setUp()
         self.env["NO_COLOR"] = "1"
 
@@ -148,17 +154,25 @@ class TerminalExit(CLI):
         # Window uses a detached PTY. Also exercise a real foreground group with
         # the same terminal and job control as a CLI launched from a shell.
         master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
+        p = None
+        # Cleanup runs in reverse. Close the PTY before reaping a failed child
+        # so a blocked terminal write cannot keep the suite alive.
+        self.addCleanup(lambda: p and p.wait(timeout=2))
         self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
+        os.set_blocking(master, False)
         saved = termios.tcgetattr(slave)
-        launch = ("import fcntl, os, sys, termios\n"
+        launch = ("import fcntl, os, signal, sys, termios\n"
                   "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
-                  "os.tcsetpgrp(0, os.getpgrp())\n"
+                  "if os.tcgetpgrp(0) != os.getpgrp():\n"
+                  "    old = signal.signal(signal.SIGTTOU, signal.SIG_IGN)\n"
+                  "    os.tcsetpgrp(0, os.getpgrp())\n"
+                  "    signal.signal(signal.SIGTTOU, old)\n"
+                  "if os.tcgetpgrp(0) != os.getpgrp(): sys.exit('no foreground group')\n"
                   "os.execv(sys.argv[1], sys.argv[1:])")
         p = subprocess.Popen([sys.executable, "-c", launch, BIN, "--name", "foreground"],
                              stdin=slave, stdout=slave, stderr=slave, cwd=self.root,
                              env=self.env, start_new_session=True)
-        self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         waiting, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
@@ -168,30 +182,37 @@ class TerminalExit(CLI):
             release.wait(10)
             return answer(text="finished")
 
-        def prompt(after_cancel=False):
-            output = bytearray()
+        # Darwin can fill a PTY with a single panel. Keep draining while waiting
+        # for the HTTP request and for process exit, not just at the prompts.
+        output = bytearray()
 
-            def ready():
-                if select.select([master], [], [], 0)[0]:
-                    output.extend(os.read(master, 65536))
-                screen = output.partition("已中止".encode())[2] if after_cancel else output
-                return "foreground ›".encode() in screen
-
-            self.wait(ready)
+        def drain_until(phase, ready, timeout):
+            deadline = time.monotonic() + timeout
+            while not ready():
+                if time.monotonic() >= deadline:
+                    tail = output[-512:].decode(errors="replace")
+                    self.fail(f"foreground: timeout waiting for {phase}, exit={p.poll()}, output={tail!r}")
+                if select.select([master], [], [], 0.03)[0]:
+                    try:
+                        output.extend(os.read(master, 65536))
+                    except BlockingIOError:
+                        continue
 
         self.api.respond = respond
-        prompt()
+        prompt = "foreground ›".encode()
+        drain_until("initial prompt", lambda: prompt in output, 6)
         os.write(master, b"work\r")
-        self.assertTrue(waiting.wait(5))
+        drain_until("model request", waiting.is_set, 5)
         os.write(master, b"\003")
-        prompt(after_cancel=True)
+        drain_until("prompt after cancellation", lambda: prompt in output.partition("已中止".encode())[2], 6)
         release.set()
+        os.write(master, b"\003")
+        drain_until("exit", lambda: p.poll() is not None, 2)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), saved)
         self.assertTrue(any(e["type"] == "turn_error" and e["payload"]["cancelled"]
                             for e in self.events("foreground")))
-        os.write(master, b"\003")
-        self.assertEqual(p.wait(timeout=2), 0)
-        self.assertEqual(termios.tcgetattr(slave), saved)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)
