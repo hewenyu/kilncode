@@ -1,0 +1,159 @@
+"""Ownership and commit boundaries for file changes made by the real CLI."""
+import json
+import subprocess
+import unittest
+
+from support import BIN, CLI, answer, call
+
+
+def create(path):
+    return answer(call("edit_file", {"path": path, "new_str": path}, "add-" + path))
+
+
+class Rollback(CLI):
+    def journal(self, *who):
+        return json.loads(self.cli("journal", *who, "--json").stdout)
+
+    def test_reusing_name_after_clean_isolates_the_first_turn(self):
+        self.sequence(create("old"), answer(text="done"), create("new"), answer(text="done"),
+                      create("later"), answer(text="done"))
+        self.cli("--name", "dev", "first")
+        self.cli("clean", "dev")
+        self.cli("--name", "dev", "second")
+        first, second = self.journal()
+        self.assertEqual(first["turn_id"], second["turn_id"])
+        self.cli("rollback", "dev")
+        self.assertTrue((self.root / "old").exists())
+        self.assertFalse((self.root / "new").exists())
+        self.assertNotEqual(first["session_id"], second["session_id"])
+        self.cli("resume", "dev", "third")
+        self.assertEqual([r["path"] for r in self.journal("dev")], ["new", "later"])
+        self.assertEqual(self.journal("dev")[-1]["session_id"], second["session_id"])
+        self.cli("rollback", "dev")
+        self.assertIn("no reversible turns", self.cli("rollback", "dev", code=1).stderr)
+
+    def test_old_undo_does_not_hide_a_new_turn_or_reused_worker(self):
+        for name in ("one", "two"):
+            self.sequence(answer(call("spawn_unit", {"task": name, "files": [name]})),
+                          create(name), answer(text="worker done"), answer(text="done"))
+            self.cli("--name", "chief", "swarm", name)
+            worker = "chief/wave-01/unit-1"
+            self.cli("rollback", worker)
+            self.assertFalse((self.root / name).exists())
+            if name == "one":
+                self.cli("clean", "chief")
+        self.assertEqual([r["path"] for r in self.journal("chief")], ["two"])
+        self.assertEqual(self.journal(worker)[0]["session_id"], self.rows()[0]["session_id"])
+
+    def test_reused_worker_explicit_turn_cannot_remove_an_older_file(self):
+        for name in ("old", "new"):
+            self.sequence(answer(call("spawn_unit", {"task": name, "files": [name]})),
+                          create(name), answer(text="worker done"), answer(text="done"))
+            self.cli("--name", "chief", "swarm", name)
+            if name == "old":
+                self.cli("clean", "chief")
+        new = self.journal()[-1]
+        self.cli("rollback", new["actor"], str(new["turn_id"]))
+        self.assertTrue((self.root / "old").exists())
+        self.assertFalse((self.root / "new").exists())
+
+    def test_untagged_history_is_readable_but_not_a_rollback_target(self):
+        self.sequence(create("old"), answer(text="done"))
+        self.cli("--name", "dev", "first")
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        meta = journal.parent / "run/dev.meta.json"
+        for path in (journal, meta):
+            row = json.loads(path.read_text())
+            row.pop("session_id", None)
+            path.write_text(json.dumps(row) + "\n")
+        self.assertEqual(self.journal()[0]["path"], "old")
+        self.assertIn("session", self.cli("rollback", "dev", code=1).stderr)
+        self.assertTrue((self.root / "old").exists())
+        self.sequence(create("new"), answer(text="done"))
+        self.cli("resume", "dev", "next")
+        self.cli("rollback", "dev")
+        self.assertFalse((self.root / "new").exists())
+        self.assertTrue((self.root / "old").exists())
+
+    def test_archive_failure_leaves_the_original_untouched(self):
+        path = self.root / "draft"
+        path.write_text("old")
+        self.sequence(answer(call("read_file", {"path": "draft"})),
+                      answer(call("edit_file", {"path": "draft", "old_str": "old", "new_str": "new"})),
+                      answer(text="review"))
+        w = self.window("edit")
+        objects = next(self.home.rglob("objects"))
+        objects.rename(objects.with_name("unavailable"))
+        w.send("update draft")
+        w.expect("review")
+        w.exit()
+        result = [e["payload"] for e in self.events("edit") if e["type"] == "tool_result"][-1]
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(result["changed"])
+        self.assertEqual(path.read_text(), "old")
+        self.assertEqual(self.journal(), [])
+
+    def test_unwritable_journal_does_not_create_an_untracked_file(self):
+        self.sequence(create("added"), answer(text="review"))
+        w = self.window("edit")
+        journal = next(self.home.rglob("objects")).parent / "file_journal.jsonl"
+        journal.mkdir()
+        w.send("write added")
+        w.expect("review")
+        w.exit()
+        self.assertFalse((self.root / "added").exists())
+        self.assertFalse([e for e in self.events("edit") if e["type"] == "file_mutation"])
+
+    def test_journal_commit_failure_reports_write_and_recovers_once(self):
+        self.sequence(create("base"), answer(text="done"), create("late"), answer(text="review"))
+        self.cli("--name", "base", "init")
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        # Only this file is above the process limit. Object, intent, workspace
+        # and session writes succeed, but the final journal append gets EFBIG.
+        journal.write_bytes(b" " * (512 * 1024) + journal.read_bytes())
+        p = subprocess.run(["/bin/sh", "-c", 'trap "" XFSZ; ulimit -f 256 || exit 2; exec "$@"',
+                            "sh", BIN, "--name", "dev", "change"],
+                           cwd=self.root, env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual((self.root / "late").read_text(), "late")
+        result, = [e["payload"] for e in self.events("dev") if e["type"] == "tool_result"]
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["changed"], result)
+        self.assertIn("pending", result["content"])
+        for _ in range(2):
+            self.assertEqual([r["path"] for r in self.journal()], ["base", "late"])
+        self.cli("rollback", "dev")
+        self.assertFalse((self.root / "late").exists())
+        self.assertEqual((self.root / "base").read_text(), "base")
+
+    def test_tui_undo_older_then_latest_default(self):
+        self.check_tui_undo(explicit=False)
+
+    def test_tui_undo_older_then_latest_explicit(self):
+        self.check_tui_undo(explicit=True)
+
+    def check_tui_undo(self, explicit):
+        w = self.window("dev")
+        self.sequence(create("a"), answer(text="first done"), create("b"), answer(text="second done"))
+        for name in ("first", "second"):
+            w.send(name)
+            w.expect(name + " done")
+            w.expect("dev ›")
+        a, b = (str(r["turn_id"]) for r in self.journal())
+        w.send("/rollback " + a)
+        w.expect("rolled back 1 files")
+        w.expect("dev ›")
+        self.assertFalse((self.root / "a").exists())
+        self.assertTrue((self.root / "b").exists())
+        w.send("/rollback " + b if explicit else "/rollback")
+        w.send("/journal")
+        output = w.expect("dev  #")
+        self.assertFalse((self.root / "a").exists(), output)
+        self.assertFalse((self.root / "b").exists(), output)
+        self.assertEqual([str(r["rolled_back_turn"]) for r in self.journal()
+                          if r["via"] == "rollback"], [a, b])
+        self.assertIn("no reversible turns", self.cli("rollback", "dev", code=1).stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

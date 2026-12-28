@@ -4,11 +4,12 @@ import fcntl
 import json
 from pathlib import Path
 import socket
+import subprocess
 import threading
 import time
 import unittest
 
-from support import CLI, answer, call, outputs, profiles
+from support import BIN, CLI, answer, call, outputs, profiles
 
 
 class Collaboration(CLI):
@@ -67,6 +68,78 @@ class Collaboration(CLI):
         self.assertEqual(len(self.api.requests), 5)
         self.assertIn("already assigned", self.cli("--name", "ops", "test", code=1).stderr)
         self.assertIn("already online", self.cli("resume", "ops", code=1).stderr)
+
+    def test_journal_preserves_complete_rows_and_quarantines_only_the_tail(self):
+        self.sequence(answer(call("edit_file", {"path": "a", "new_str": "a"})), answer(text="done"),
+                      answer(call("edit_file", {"path": "b", "new_str": "b"})), answer(text="done"))
+        self.cli("--name", "a", "write")
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        prefix = journal.read_bytes()
+        # More than one I/O block, cut in the middle of a UTF-8 character.
+        tail = b'{"actor":"' + b'x' * 20000 + b'\xe4'
+        with journal.open("ab") as f:
+            f.write(tail)
+        self.assertEqual(len(json.loads(self.cli("journal", "--json").stdout)), 1)
+
+        self.cli("--name", "b", "write")
+        rows = json.loads(self.cli("journal", "--json").stdout)
+        self.assertEqual([row["path"] for row in rows], ["a", "b"])
+        self.assertTrue(journal.read_bytes().startswith(prefix))
+        self.assertEqual([p.read_bytes() for p in journal.parent.glob("*.partial")], [tail])
+        self.cli("rollback", "b")
+        self.assertEqual((self.root / "a").read_text(), "a")
+        self.assertFalse((self.root / "b").exists())
+
+        # A newline-terminated bad row is corruption, not a recoverable crash tail.
+        broken = prefix + b'{"broken"\n' + journal.read_bytes()[len(prefix):]
+        journal.write_bytes(broken)
+        err = self.cli("journal", "--json", code=1).stderr
+        self.assertIn(f"invalid record at byte {len(prefix)}", err)
+        self.assertEqual(journal.read_bytes(), broken)
+
+    def test_inbox_and_board_resume_at_last_complete_line(self):
+        self.cli("--name", "reader", "init")
+        sender = self.window("writer")
+        space = Path(self.rows("reader")[0]["socket"]).parent.parent
+        inbox = space / "run/reader.inbox.jsonl"
+        board = space / "blackboard.jsonl"
+        for token in ("before", "after"):
+            sender.send("/msg reader mail-" + token)
+            sender.expect("离线")
+            sender.send("/post board-" + token)
+            sender.expect("已发送到战情板")
+            if token == "before":
+                for path in (inbox, board):
+                    with path.open("ab") as f:
+                        f.write(b'{"unfinished":')
+            else:
+                for path in (inbox, board):
+                    with self.subTest(file=path.name):
+                        self.assertNotIn(b'{"unfinished":', path.read_bytes())
+                        saved = path.parent.glob(path.name + ".*.partial")
+                        self.assertEqual([p.read_bytes() for p in saved], [b'{"unfinished":'])
+            self.cli("resume", "reader", "poll")
+        self.cli("resume", "reader", "poll again")
+        notes = [e["payload"]["text"] for e in self.events("reader") if e["type"] == "context_note"]
+        for kind in ("mail", "board"):
+            for token in ("before", "after"):
+                self.assertEqual(sum(f"{kind}-{token}" in text for text in notes), 1)
+
+    def test_failed_inbox_append_rewinds_partial_write(self):
+        self.cli("--name", "reader", "init")
+        self.cli("send", "reader", "first")
+        inbox = next(self.home.glob("workspaces/*/run/reader.inbox.jsonl"))
+        prefix = inbox.read_bytes()
+        # Force a short regular-file write followed by EFBIG in just the sending process.
+        result = subprocess.run(["/bin/sh", "-c", 'trap "" XFSZ; ulimit -f 1 || exit 2; exec "$@"',
+                                 "sh", BIN, "send", "reader", "x" * 4096],
+                                cwd=self.root, env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"write", result.stderr)
+        self.assertEqual(inbox.read_bytes(), prefix)
+        self.cli("send", "reader", "last")
+        self.assertEqual([json.loads(line)["content"] for line in inbox.read_bytes().splitlines()],
+                         ["first", "last"])
 
     def test_model_to_model_reply_wait_and_mid_turn_injection(self):
         ci = self.window("ci", root=self.base / "CI")
@@ -382,6 +455,10 @@ class Collaboration(CLI):
         self.api.respond = respond
         sh = self.window("sh_actor")
         ed = self.window("ed_actor")
+        # The append by ed_actor repairs this tail during sh_actor's scan interval.
+        # The shell must capture the last complete offset, not the physical file size.
+        journal = Path(self.rows("sh_actor")[0]["socket"]).parent.parent / "file_journal.jsonl"
+        journal.write_bytes(b'{"partial"')
         sh.send("sh_actor")
         self.wait(lambda: (self.root / "started").exists())
         t0 = time.monotonic()

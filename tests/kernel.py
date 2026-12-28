@@ -1,9 +1,12 @@
 """The public executable, two upstream protocols, and resumable event history."""
+import fcntl
 import json
 from pathlib import Path
+import signal
+import subprocess
 import unittest
 
-from support import CLI, KEY, answer, anthropic, call, completed, outputs, profiles, stream, use
+from support import BIN, CLI, KEY, answer, anthropic, call, completed, outputs, profiles, stream, use
 
 
 class Kernel(CLI):
@@ -445,6 +448,79 @@ class Kernel(CLI):
         self.assertFalse(any(e["type"] == "turn_error" for e in self.events("uxcmd")))
         self.cli("clean", "ux1")
         self.assertEqual([r["corps_id"] for r in self.rows()], ["uxcmd"])
+
+    def test_clean_checks_instance_lock_during_resume(self):
+        self.cli("--name", "keep", "first")
+        sock = Path(self.rows()[0]["socket"])
+        meta, lock = sock.with_suffix(".meta.json"), sock.with_suffix(".lock")
+        offline, inode = meta.read_bytes(), lock.stat().st_ino
+        self.cli("--name", "old", "obsolete")
+        win = self.window("keep", resume=True)
+        # Recreate the pre-publication window: resume owns the lock and log,
+        # but the last visible snapshot still says offline with pid=0.
+        meta.write_bytes(offline)
+        self.assertEqual(json.loads(self.cli("clean", "--json").stdout), {"cleaned": ["old"]})
+        self.assertIn("cannot clean", self.cli("clean", "keep", code=1).stderr)
+        self.assertTrue(sock.is_socket())
+        win.send("continued")
+        win.expect("成功")
+        win.exit()
+        self.assertEqual([e["payload"]["text"] for e in self.events("keep")
+                          if e["type"] == "user_input"], ["first", "continued"])
+        self.cli("clean", "keep")
+        self.assertEqual(lock.stat().st_ino, inode)
+        self.assertFalse(self.rows())
+
+    @unittest.skipUnless(hasattr(fcntl, "F_SETLEASE") and Path("/proc/self/fd").is_dir(),
+                         "needs Linux file leases and procfs")
+    def test_clean_waits_for_resume_to_publish_online(self):
+        self.cli("--name", "keep", "first")
+        run = Path(self.rows()[0]["socket"]).parent
+        log = run.parent / "sessions" / "keep.jsonl"
+        names = self.home / "workspaces" / ".names.lock"
+        old = signal.signal(signal.SIGIO, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGIO, old)
+
+        def launch(*args):
+            p = subprocess.Popen([BIN, *args], env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(p.wait, timeout=5)
+            self.addCleanup(p.kill)
+            return p
+
+        # Stall the real resume in open(log) after it takes both locks. Closing
+        # the lease below lets it publish the online snapshot and release names.
+        with log.open("r+b") as barrier:
+            try:
+                fcntl.fcntl(barrier, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            except OSError as exc:
+                self.skipTest(f"filesystem does not support file leases: {exc}")
+            resume = launch("resume", "keep", "--headless")
+            self.wait(lambda: fcntl.fcntl(barrier, fcntl.F_GETLEASE) == fcntl.F_UNLCK)
+            clean = launch("clean", "keep")
+            fds = Path(f"/proc/{clean.pid}/fd")
+            self.wait(lambda: clean.poll() is not None or
+                      any(f.resolve() == names for f in fds.glob("*")))
+        self.assertEqual(clean.wait(timeout=5), 1)
+        self.assertTrue(self.rpc("keep")["online"])
+        self.rpc("keep", "control", action="shutdown")
+        self.assertEqual(resume.wait(timeout=5), 0)
+        self.assertTrue(self.events("keep"))
+
+    def test_clean_does_not_report_failed_removal_as_success(self):
+        self.cli("--name", "keep", "first")
+        inbox = Path(self.rows()[0]["socket"]).with_suffix(".inbox.jsonl")
+        inbox.mkdir()
+        (inbox / "blocker").touch()
+        self.assertIn("keep.inbox.jsonl", self.cli("clean", "keep", code=1).stderr)
+        self.assertEqual(self.rows()[0]["corps_id"], "keep")
+        self.assertTrue(self.events("keep"))
+        (inbox / "blocker").unlink()
+        inbox.rmdir()
+        partial = inbox.with_name(inbox.name + ".saved.partial")
+        partial.touch()
+        self.assertEqual(json.loads(self.cli("clean", "--json").stdout), {"cleaned": ["keep"]})
+        self.assertFalse(partial.exists())
 
 
 if __name__ == "__main__":
