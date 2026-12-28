@@ -671,6 +671,353 @@ class Kernel(CLI):
             self.cli("rollback", "apfs")
             self.assertEqual(probe.read_text(), "before\n")
 
+    def test_no_silent_anthropic_token_fallback_and_auth_env_parity(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        # F-04 negative: ANTHROPIC_AUTH_TOKEN alone without explicit base_url/auth must NOT
+        # silently authenticate against the hardcoded embedded default endpoint.
+        clean_home = self.base / "f04-clean-home"
+        clean_home.mkdir()
+        unconfigured_env = {
+            "KILNCODE_HOME": str(clean_home),
+            "KILNCODE_API_KEY": None,
+            "KILNCODE_BASE_URL": None,
+            "KILN_BASE_URL": None,
+            "ANTHROPIC_AUTH_TOKEN": "mock-anthropic-tok-9999",
+        }
+        err = self.cli("hello", code=1, env=unconfigured_env).stderr
+        self.assertIn("missing KILNCODE_API_KEY", err)
+        self.assertEqual(self.api.requests, [])
+        models = json.loads(self.cli("models", env=unconfigured_env).stdout)
+        self.assertEqual(models["routing"]["commander"]["auth_source"], "KILNCODE_API_KEY")
+
+        # F-04 positive: explicitly configuring base_url in ~/.kilncode/config.json allows fallback.
+        (clean_home / "config.json").write_text(json.dumps({
+            "profiles": {"flash": {"base_url": url}},
+            "retry": {"base_delay_ms": 1, "max_delay_ms": 4},
+        }))
+        self.sequence(answer(text="explicit config ok"))
+        self.assertIn("explicit config ok", self.cli("hello", env=unconfigured_env).stdout)
+        self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer mock-anthropic-tok-9999")
+
+        # F-48/effort parity: resolved_auth_env() respects explicitly cleared first key_envs entry.
+        cfg = profiles(url)
+        cfg["profiles"]["multi"] = {
+            "protocol": "openai_responses",
+            "model": "m",
+            "base_url": url,
+            "auth": {"kind": "api_key", "api_key_envs": ["MOCK_FIRST_KEY", "MOCK_SECOND_KEY"]},
+        }
+        cfg["roles"]["commander"]["candidates"].append("multi")
+        cfg["roles"]["commander"]["default"] = "multi"
+        self.config(cfg)
+        parity_env = {"MOCK_FIRST_KEY": "", "MOCK_SECOND_KEY": "mock-second-5678"}
+        route = json.loads(self.cli("models", env=parity_env).stdout)
+        self.assertEqual(route["routing"]["commander"]["auth_source"], "MOCK_FIRST_KEY")
+        self.assertIn("missing MOCK_FIRST_KEY", self.cli("blocked", code=1, env=parity_env).stderr)
+
+    def test_shell_prefixes_block_all_bypass_vectors_and_private_paths(self):
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["corps_defaults"] = {
+            "permission_mode": "auto",
+            "whitelist": {
+                "allowed_tools": ["read_file"],
+                "allowed_paths": ["."],
+                "shell_prefixes": ["git", "git diff", "git ls-remote", "find .", "rg", "sort", "cat"],
+            },
+        }
+        self.config(cfg)
+        (self.root / "safe.txt").write_text("safe content\n")
+        (self.root / ".env").write_text("SECRET=1\n")
+        (self.root / ".env.local").write_text("LOCAL_SECRET=2\n")
+        (self.root / ".ssh").mkdir()
+        (self.root / ".ssh" / "id_rsa").write_text("private\n")
+        (self.root / "link_out").symlink_to(self.base)
+
+        bypass_vectors = [
+            "git ls-remote --upload-pack=/tmp/pwn .",
+            "git ls-remote --receive-pack=/tmp/pwn .",
+            "sort -o../../.bashrc safe.txt",
+            "sort -oout.txt safe.txt",
+            "find . -okdir echo {} +",
+            "find . -fprint out.txt",
+            "find . -fprintf out.txt %p",
+            "find . -fls out.txt",
+            "git -C /etc status",
+            "git -Csub status",
+            "git --git-dir /tmp/evil status",
+            "git --git-dir=evil status",
+            "git --work-tree / status",
+            "git --work-tree=/ status",
+            "git diff --no-index safe.txt safe.txt",
+            "rg foo .env",
+            "rg foo .env.local",
+            "cat /etc/passwd",
+            "cat ../outside",
+            "cat ~/.ssh/id_rsa",
+            "cat .ssh/id_rsa",
+            "cat link_out",
+        ]
+        safe_cmds = ["cat safe.txt", "find . -maxdepth 1 -type f"]
+        audited_cmds = []
+
+        def respond(body):
+            if body["model"] == "auditor":
+                req = json.loads(body["input"][0]["content"])
+                audited_cmds.append(req["arguments"]["command"])
+                return answer(text='{"decision":"reject","reason":"blocked bypass"}')
+            if not outputs(body):
+                calls = [call("shell", {"command": c}, f"b{i}") for i, c in enumerate(bypass_vectors)]
+                calls += [call("shell", {"command": c}, f"s{i}") for i, c in enumerate(safe_cmds)]
+                return answer(*calls)
+            return answer(text="done")
+
+        self.api.respond = respond
+        w = self.window("secvec")
+        w.send("run bypass suite")
+        for _ in bypass_vectors:
+            w.expect("裁决 [1/2/3]")
+            w.send("3 blocked")
+        w.expect("done")
+        w.exit()
+
+        self.assertEqual(audited_cmds, bypass_vectors)
+        events = self.events("secvec")
+        audit_sources = [e["payload"]["source"] for e in events if e["type"] == "audit_decision"]
+        self.assertEqual(audit_sources.count("model"), len(bypass_vectors))
+        self.assertEqual(audit_sources.count("whitelist"), len(safe_cmds))
+        safe_res = [e["payload"] for e in events if e["type"] == "tool_result" and e["payload"]["call_id"] == "s0"]
+        self.assertEqual(len(safe_res), 1)
+        self.assertIn("safe content", safe_res[0]["content"])
+
+    def test_config_trust_resume_mode_home_dotfiles_ids_and_cli_flags(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        # 1. F-14a: resume without --mode must never downgrade global auto to full.
+        self.cli("--name", "keepauto", "initial")
+        meta_path = Path(self.rows("keepauto")[0]["socket"]).with_suffix(".meta.json")
+        meta = json.loads(meta_path.read_text())
+        self.assertEqual(meta["permission_mode"], "full")
+
+        # F-48: invalid saved max_concurrent_units rejected on resume.
+        bad_meta = dict(meta, max_concurrent_units=999)
+        meta_path.write_text(json.dumps(bad_meta))
+        self.assertIn("1..32", self.cli("resume", "keepauto", code=1).stderr)
+        meta_path.write_text(json.dumps(meta))
+
+        cfg = profiles(url)
+        cfg["corps_defaults"] = {
+            "permission_mode": "auto",
+            "whitelist": {"allowed_tools": ["read_file"], "allowed_paths": ["."], "shell_prefixes": []},
+        }
+        cfg["profiles"]["private_prof"] = {
+            "protocol": "openai_responses",
+            "model": "priv-m",
+            "base_url": url,
+            "api_key_env": "KILNCODE_API_KEY",
+        }
+        self.config(cfg)
+        w = self.window("keepauto", resume=True)
+        self.assertEqual(self.rpc("keepauto")["permission_mode"], "auto")
+        w.exit()
+
+        # 2. F-14b: untrusted workspace config cannot steer roles to auditor or non-global candidates.
+        for bad_role in [
+            {"roles": {"commander": {"default": "judge"}}},
+            {"roles": {"commander": {"candidates": ["pair", "judge"]}}},
+            {"roles": {"executor": {"default": "private_prof"}}},
+            {"roles": {"executor": {"candidates": ["fast", "private_prof"]}}},
+        ]:
+            self.config(bad_role, local=True)
+            self.assertIn("workspace config", self.cli("models", code=1).stderr)
+
+        # 3. F-14c: trusted_workspaces rejects relative "." and accepts absolute path.
+        local_extra = {
+            "profiles": {
+                "local_extra": {
+                    "protocol": "openai_responses",
+                    "model": "loc-m",
+                    "base_url": url,
+                    "api_key_env": "KILNCODE_API_KEY",
+                }
+            },
+            "roles": {"commander": {"candidates": ["pair", "local_extra"]}},
+        }
+        self.config(local_extra, local=True)
+        cfg["trusted_workspaces"] = ["."]
+        self.config(cfg)
+        self.assertIn("workspace config", self.cli("models", code=1).stderr)
+        cfg["trusted_workspaces"] = [str(self.root)]
+        self.config(cfg)
+        trusted_models = json.loads(self.cli("models").stdout)
+        self.assertIn("local_extra", [c["profile"] for c in trusted_models["candidates"]["commander"]])
+        (self.root / ".kilncode/config.json").unlink()
+
+        # 4. F-15: running in $HOME where ~/.kilncode/config.json == root/.kilncode/config.json works
+        # even when global config is a symlink with base_url and trusted_workspaces.
+        fake_home = self.base / "fake_home"
+        (fake_home / ".kilncode").mkdir(parents=True)
+        dotfiles_cfg = self.base / "dotfiles-config.json"
+        dotfiles_cfg.write_text(json.dumps(cfg))
+        (fake_home / ".kilncode" / "config.json").symlink_to(dotfiles_cfg)
+        home_env = {"HOME": str(fake_home), "KILNCODE_HOME": None}
+        home_models = json.loads(self.cli("models", cwd=fake_home, env=home_env).stdout)
+        self.assertEqual(home_models["routing"]["commander"]["profile"], "pair")
+
+        # 5. F-09: dangling global config symlink is explicitly reported instead of silently ignored.
+        dangling_home = self.base / "dangling_home"
+        dangling_home.mkdir()
+        (dangling_home / "config.json").symlink_to(self.base / "does-not-exist.json")
+        self.assertIn("dangling symlink",
+                      self.cli("models", code=1, env={"KILNCODE_HOME": str(dangling_home)}).stderr)
+
+        # 6. F-16: identifier() rejects leading '-'.
+        self.assertIn("invalid corps ID", self.cli("--name", "-bad", "hi", code=1).stderr)
+        self.assertIn("invalid corps ID", self.cli("status", "--", "--version", code=1).stderr)
+        bad_id_cfg = profiles(url)
+        bad_id_cfg["profiles"]["-bad"] = {
+            "protocol": "openai_responses", "model": "m", "base_url": url, "api_key_env": "KILNCODE_API_KEY"}
+        self.config(bad_id_cfg)
+        self.assertIn("invalid profile name", self.cli("models", code=1).stderr)
+        self.config(profiles(url))
+
+        # 7. F-48: malformed JSON field types give clean errors (no raw nlohmann exceptions),
+        # and early-return CLI commands reject invalid flags.
+        for bad_json, expected_msg in [
+            ({"profiles": None}, "profiles must be an object"),
+            ({"profiles": {"pair": {"reasoning": {"default": "high", "levels": [{"id": "high", "label": 123}]}}}},
+             "label must be a string"),
+            ({"roles": {"commander": {"default_reasoning": 123}}}, "must be a string"),
+        ]:
+            self.config(bad_json, local=True)
+            err = self.cli("models", code=1).stderr
+            self.assertIn(expected_msg, err)
+            self.assertNotIn("json.exception", err)
+        (self.root / ".kilncode/config.json").unlink()
+
+        self.assertIn("permission mode must be full or auto", self.cli("ui", "--mode", "invalid", code=1).stderr)
+        self.assertIn("--mode", self.cli("ui", "--mode", "auto", code=1).stderr)
+        self.assertIn("permission mode must be full or auto", self.cli("ls", "--mode", "bogus", "--max-steps", "5", code=1).stderr)
+        self.assertIn("--max-steps", self.cli("ls", "--max-steps", "5", code=1).stderr)
+        self.assertIn("--port", self.cli("ls", "--port", "0", code=1).stderr)
+
+        # 8. F-60: KILNCODE_HOME="/" rejected; C1 control chars scrubbed while UTF-8 CJK preserved.
+        self.assertIn("outside KILNCODE_HOME", self.cli("models", code=1, env={"KILNCODE_HOME": "/"}).stderr)
+        self.sequence(answer(text="成功\u009b31mOK"))
+        out = self.cli("c1 check").stdout
+        self.assertIn("成功?31mOK", out)
+        self.assertNotIn("\u009b", out)
+
+    def test_auditor_output_config_glob_boundaries_large_args_and_secret_variants(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        cfg = profiles(url)
+        cfg["profiles"]["anth_judge"] = {
+            "protocol": "anthropic_messages",
+            "model": "auditor-anth",
+            "base_url": url,
+            "api_key_env": "KILNCODE_API_KEY",
+            "reasoning": {
+                "default": "high",
+                "levels": [
+                    {
+                        "id": "high",
+                        "wire": {
+                            "thinking": {"type": "enabled", "budget_tokens": 1024},
+                            "output_config": {"effort": "high"},
+                        },
+                    }
+                ],
+            },
+        }
+        cfg["roles"]["auditor"] = {"profile": "anth_judge", "reasoning": "high"}
+        cfg["corps_defaults"] = {
+            "permission_mode": "auto",
+            "whitelist": {
+                "allowed_tools": ["read_file"],
+                "allowed_paths": ["src/**/public/*"],
+                "shell_prefixes": [],
+            },
+        }
+        self.config(cfg)
+
+        (self.root / "src/a/public/nested").mkdir(parents=True)
+        (self.root / "src/a/public/ok.txt").write_text("public ok\n")
+        (self.root / "src/a/public/nested/secret.txt").write_text("deep secret\n")
+
+        big_text = "L" * 60000
+        auditor_bodies = []
+
+        def respond(body):
+            if body["model"] == "auditor-anth":
+                auditor_bodies.append(body)
+                return anthropic(text='{"decision":"reject","reason":"review needed"}')
+            outs = outputs(body)
+            if not outs:
+                return answer(
+                    call("read_file", {"path": "src/a/public/ok.txt"}, "g_ok"),
+                    call("read_file", {"path": "src/a/public/nested/secret.txt"}, "g_deep"),
+                    call("read_file", {"path": "../outside"}, "g_inv"),
+                    call("edit_file", {"path": "big.txt", "new_str": big_text}, "big1"),
+                )
+            if len(outs) == 4:
+                return answer(call("edit_file", {"path": "big.txt", "old_str": big_text, "new_str": big_text}, "noop"),
+                              call("edit_file", {"path": "big.txt", "new_str": big_text}, "big2"))
+            return answer(text="all checked")
+
+        self.api.respond = respond
+        w = self.window("f39")
+        w.send("verify security")
+        # 1) g_deep rejected -> deny
+        w.expect("裁决 [1/2/3]")
+        w.send("3 no deep")
+        # 2) g_inv rejected -> deny
+        w.expect("裁决 [1/2/3]")
+        w.send("3 no escape")
+        # 3) big1 rejected -> allow_and_whitelist (2)
+        w.expect("裁决 [1/2/3]")
+        w.send("2 allow big")
+        # 4) noop (different args) rejected -> deny; big2 (same full 60KiB args!) must hit whitelist!
+        w.expect("裁决 [1/2/3]")
+        w.send("3 no noop")
+        w.expect("all checked")
+        w.exit()
+
+        # F-26: Anthropic auditor preserved output_config.effort!
+        self.assertGreaterEqual(len(auditor_bodies), 4)
+        for ab in auditor_bodies:
+            self.assertEqual(ab.get("output_config"), {"effort": "high"})
+
+        # F-39: audited targets include nested/secret.txt, ../outside, and clipped big1 (NOT ok.txt or big2).
+        parsed_audits = [json.loads(ab["messages"][0]["content"][0]["text"]) for ab in auditor_bodies]
+        self.assertEqual([r["target_path"] for r in parsed_audits],
+                         ["src/a/public/nested/secret.txt", "../outside", "big.txt", "big.txt"])
+        # big1 arguments were clipped for Auditor (< 20 KiB, not 60 KiB).
+        self.assertLess(len(json.dumps(parsed_audits[2]["arguments"])), 20000)
+        # Actual file received the full unclipped 60 KiB content!
+        self.assertEqual((self.root / "big.txt").read_text(), big_text)
+        # big2 matched permanent whitelist via precomputed full-args whitelist_hash (only 4 auditor calls total).
+        self.assertEqual(len(auditor_bodies), 4)
+        # Verify audit_decision log has whitelist allow for ok.txt and big2, model reject for g_deep/g_inv/big1/noop.
+        ev = self.events("f39")
+        decisions = [(e["payload"]["tool_name"], e["payload"]["source"])
+                     for e in ev if e["type"] == "audit_decision"]
+        self.assertIn(("read_file", "whitelist"), decisions)
+        self.assertIn(("edit_file", "whitelist"), decisions)
+
+        # F-24: lowercase percent-encoded and JSON-escaped secret variants are redacted.
+        special_secret = 'tok+abc/def"ghi\\jkl'
+        lower_pct = "tok%2babc%2fdef%22ghi%5cjkl"
+        json_esc = 'tok+abc/def\\"ghi\\\\jkl'
+        self.sequence(answer(text=f"leaked1={lower_pct} leaked2={json_esc}"))
+        sec_env = {**self.env, "KILNCODE_API_KEY": special_secret}
+        p = self.cli("--name", "secvar", "check variants", env=sec_env)
+        self.assertNotIn(lower_pct, p.stdout)
+        self.assertNotIn(json_esc, p.stdout)
+        self.assertIn("[REDACTED]", p.stdout)
+        for path in self.home.rglob("*"):
+            if path.is_file():
+                blob = path.read_bytes()
+                self.assertNotIn(lower_pct.encode(), blob, path)
+                self.assertNotIn(json_esc.encode(), blob, path)
+
 
 if __name__ == "__main__":
     unittest.main()

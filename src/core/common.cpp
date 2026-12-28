@@ -1,5 +1,7 @@
 #include "core/common.hpp"
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <ctime>
 #include <fcntl.h>
 #include <iomanip>
@@ -37,8 +39,15 @@ void sync_parent(const fs::path& path) {
     auto parent = path.parent_path();
     if (parent.empty()) parent = ".";
     Fd dir(open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (!dir) return;
-    fsync(dir.get());
+    if (!dir) {
+        if (errno == EINVAL || errno == EROFS) return;
+        system_error("open parent directory " + parent.string());
+    }
+    while (fsync(dir.get()) < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EINVAL || errno == EROFS) return;
+        system_error("sync parent directory " + parent.string());
+    }
 }
 
 std::string timestamp() {
@@ -58,13 +67,59 @@ std::string trim(std::string_view s) {
 
 std::string printable(std::string_view s) {
     std::string out;
-    for (unsigned char ch : s) {
-        if (ch == '\n' || ch == '\t' || (ch >= 32 && ch != 127))
-            out.push_back(static_cast<char>(ch));
-        else if (ch == '\r')
-            out += "\\r";
-        else
-            out += '?';
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char ch = static_cast<unsigned char>(s[i]);
+        if (ch < 0x80) {
+            if (ch == '\n' || ch == '\t' || (ch >= 32 && ch != 127))
+                out.push_back(static_cast<char>(ch));
+            else if (ch == '\r')
+                out += "\\r";
+            else
+                out += '?';
+            ++i;
+            continue;
+        }
+        auto is_cont = [](unsigned char b) { return (b & 0xc0) == 0x80; };
+        if (ch >= 0xc2 && ch <= 0xdf && i + 1 < s.size()) {
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if (is_cont(b1)) {
+                uint32_t cp = ((ch & 0x1fu) << 6) | (b1 & 0x3fu);
+                if (cp >= 0x80 && cp <= 0x9f)
+                    out += '?';
+                else
+                    out.append(s.data() + i, 2);
+                i += 2;
+                continue;
+            }
+        } else if (ch >= 0xe0 && ch <= 0xef && i + 2 < s.size()) {
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if (is_cont(b1) && is_cont(b2)) {
+                uint32_t cp = ((ch & 0x0fu) << 12) | ((b1 & 0x3fu) << 6) | (b2 & 0x3fu);
+                if (cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff)) {
+                    out.append(s.data() + i, 3);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if (ch >= 0xf0 && ch <= 0xf4 && i + 3 < s.size()) {
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if (is_cont(b1) && is_cont(b2) && is_cont(b3)) {
+                uint32_t cp = ((ch & 0x07u) << 18) | ((b1 & 0x3fu) << 12) | ((b2 & 0x3fu) << 6) |
+                              (b3 & 0x3fu);
+                if (cp >= 0x10000 && cp <= 0x10ffff) {
+                    out.append(s.data() + i, 4);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        // Reject raw 8-bit C1 control bytes (0x80..0x9f, including 0x9b CSI) and invalid UTF-8.
+        out += '?';
+        ++i;
     }
     return out;
 }
@@ -104,7 +159,48 @@ void write_all(int fd, std::string_view data) {
             }
             continue;
         }
-        if (n <= 0) system_error("write");
+        if (n == 0) {
+            errno = EIO;
+            system_error("write");
+        }
+        if (n < 0) system_error("write");
+        data.remove_prefix(static_cast<size_t>(n));
+    }
+}
+
+void write_all_bounded(int fd, std::string_view data, int timeout_ms) {
+    using Steady = std::chrono::steady_clock;
+    const auto deadline = Steady::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
+    while (!data.empty()) {
+        if (interrupted || terminating) throw Cancelled("interrupted");
+        auto n = ::write(fd, data.data(), data.size());
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (interrupted || terminating) throw Cancelled("interrupted");
+            auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Steady::now())
+                    .count();
+            if (left <= 0) {
+                errno = ETIMEDOUT;
+                system_error("write timeout");
+            }
+            pollfd pfd{fd, POLLOUT, 0};
+            auto rc = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(50, left)));
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                system_error("poll write");
+            }
+            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                errno = EPIPE;
+                system_error("write");
+            }
+            continue;
+        }
+        if (n == 0) {
+            errno = EIO;
+            system_error("write");
+        }
+        if (n < 0) system_error("write");
         data.remove_prefix(static_cast<size_t>(n));
     }
 }

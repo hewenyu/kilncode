@@ -16,16 +16,17 @@ ReasoningSchema::resolve_on_switch(const std::optional<std::string>& current) co
 ReasoningSchema ReasoningSchema::parse(const std::string& profile, const Json& definition) {
     ReasoningSchema schema;
     if (!definition.is_object()) throw Error(profile + ": reasoning must be an object");
-    auto list = definition.value("levels", Json::array());
-    if (!list.is_array()) throw Error(profile + ": reasoning.levels must be a list");
+    if (definition.contains("levels") && !definition.at("levels").is_array())
+        throw Error(profile + ": reasoning.levels must be a list");
+    const auto list = definition.contains("levels") ? definition.at("levels") : Json::array();
     for (const auto& row : list) {
         if (!row.is_object()) throw Error(profile + ": reasoning level must be an object");
         if (row.contains("id") && !row.at("id").is_string())
             throw Error(profile + ": reasoning level id must be a string");
-        auto id = row.value("id", "");
+        auto id = row.contains("id") ? row.at("id").get<std::string>() : std::string{};
         if (row.contains("wire") && !row.at("wire").is_object())
             throw Error(profile + ": reasoning level wire must be an object");
-        auto wire = row.value("wire", Json::object());
+        auto wire = row.contains("wire") ? row.at("wire") : Json::object();
         if (id.empty() || id.size() > 128 || id.find_first_of(" \t\r\n") != id.npos ||
             printable(id) != id || schema.find(id) || !wire.is_object())
             throw Error(profile + ": invalid or duplicate reasoning level " + id);
@@ -35,12 +36,23 @@ ReasoningSchema ReasoningSchema::parse(const std::string& profile, const Json& d
             if (!b.is_number_integer() || b < 1 || b > 100000000)
                 throw Error(profile + ": invalid thinking budget");
         }
-        schema.levels.push_back({id, row.value("label", id), wire});
+        std::string label = id;
+        if (row.contains("label") && !row.at("label").is_null()) {
+            if (!row.at("label").is_string())
+                throw Error(profile + ": reasoning level label must be a string");
+            label = row.at("label").get<std::string>();
+        }
+        schema.levels.push_back({id, std::move(label), wire});
     }
-    schema.default_level =
-        definition.value("default", schema.is_fixed() ? schema.levels.front().id : "");
-    if (definition.contains("default") && schema.default_level.empty())
-        throw Error(profile + ": reasoning.default cannot be empty");
+    if (definition.contains("default")) {
+        if (!definition.at("default").is_string())
+            throw Error(profile + ": reasoning.default must be a string");
+        schema.default_level = definition.at("default").get<std::string>();
+        if (schema.default_level.empty())
+            throw Error(profile + ": reasoning.default cannot be empty");
+    } else if (schema.is_fixed()) {
+        schema.default_level = schema.levels.front().id;
+    }
     if ((schema.supported() || !schema.default_level.empty()) && !schema.find(schema.default_level))
         throw Error(profile + ": reasoning.default must name a declared level");
     return schema;
@@ -82,22 +94,28 @@ ModelProfile with_effort(ModelProfile m, const std::string& id) {
     return m;
 }
 
-void Settings::assign(const std::string& role, const std::string& name, std::string effort) {
-    const auto& target = select(role, name);
-    auto& current = role == "commander" ? commander_effort : executor_effort;
-    if (effort.empty()) effort = target.reasoning.resolve_on_switch(std::nullopt).value_or("");
+namespace {
+void set_role_selection(Settings& self, const std::string& role, const std::string& name,
+                        std::string effort, bool preserve_effort) {
+    const auto& target = self.select(role, name);
+    auto& current = role == "commander" ? self.commander_effort : self.executor_effort;
+    if (effort.empty()) {
+        std::optional<std::string> hint;
+        if (preserve_effort && !current.empty()) hint = current;
+        effort = target.reasoning.resolve_on_switch(hint).value_or("");
+    }
     const auto selected = with_effort(target, effort);
     current = selected.reasoning_level.value_or("");
-    (role == "commander" ? commander : executor) = name;
+    (role == "commander" ? self.commander : self.executor) = name;
+}
+} // namespace
+
+void Settings::assign(const std::string& role, const std::string& name, std::string effort) {
+    set_role_selection(*this, role, name, std::move(effort), false);
 }
 
 void Settings::choose(const std::string& role, const std::string& name, std::string effort) {
-    const auto& target = select(role, name);
-    auto& current = role == "commander" ? commander_effort : executor_effort;
-    if (effort.empty()) effort = target.reasoning.resolve_on_switch(current).value_or("");
-    const auto selected = with_effort(target, effort);
-    current = selected.reasoning_level.value_or("");
-    (role == "commander" ? commander : executor) = name;
+    set_role_selection(*this, role, name, std::move(effort), true);
 }
 
 ModelProfile Settings::active(RoleKind role) const {
@@ -110,7 +128,8 @@ ModelProfile Settings::active(RoleKind role) const {
 ModelProfile Settings::active(const std::string& role) const {
     if (role == "auditor") return active(RoleKind::Auditor);
     if (role == "commander") return active(RoleKind::Commander);
-    return active(RoleKind::Executor);
+    if (role == "executor") return active(RoleKind::Executor);
+    throw Error("unknown role: " + role);
 }
 namespace {
 std::string resolved_auth_env(const ModelProfile& m,
@@ -124,6 +143,8 @@ std::string resolved_auth_env(const ModelProfile& m,
     if (!m.auth.primary_env.empty()) {
         if (cleared.contains(m.auth.primary_env)) return m.auth.primary_env;
         if (has(m.auth.primary_env)) return m.auth.primary_env;
+    } else if (!m.auth.key_envs.empty() && cleared.contains(m.auth.key_envs.front())) {
+        return m.auth.key_envs.front();
     }
     for (const auto& k : m.auth.key_envs) {
         if (cleared.contains(k)) continue;
