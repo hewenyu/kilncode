@@ -265,6 +265,29 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
         self.cli("--name", "dev", "overwrite", code=1)
         self.assertEqual(log.stat().st_ino, inode)
 
+    def test_reconcile_restores_board_and_midturn_mail_cursors(self):
+        w = self.window("rx")
+        self.rpc("rx", "send_msg", **{"from": "operator", "kind": "note", "content": "note-one"})
+        self.wait(lambda: any(e["type"] == "corps_msg_in" for e in self.events("rx")))
+        space = next(self.home.glob("workspaces/*"))
+        (space / "blackboard.jsonl").write_text(
+            json.dumps({"actor": "peer", "ts_ms": 1, "kind": "notice", "content": "board-one"}) + "\n"
+        )
+        self.sequence(answer(text="ok"))
+        w.send("sync")
+        w.expect("ok")
+        w.exit()
+        meta_path = space / "run/rx.meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta.update(seq=1, mail_cursor=0, board_cursor=0, online=False, pid=0)
+        meta_path.write_text(json.dumps(meta))
+        self.api.requests.clear()
+        self.sequence(answer(text="after"))
+        self.cli("resume", "rx", "next")
+        payload = json.dumps(self.api.requests[-1][2])
+        self.assertEqual(payload.count("note-one"), 1)
+        self.assertEqual(payload.count("board-one"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

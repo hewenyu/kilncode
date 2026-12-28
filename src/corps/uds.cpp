@@ -174,6 +174,12 @@ std::string read_frame(int fd, std::string& bytes, bool* eof) {
     }
 }
 
+namespace {
+struct RpcRejected : Error {
+    using Error::Error;
+};
+} // namespace
+
 Json rpc(const fs::path& path, const Json& request, int timeout, const Pump& pump) {
     auto sock = connect_socket(path);
     std::string out = dump(request) + "\n", in;
@@ -192,7 +198,7 @@ Json rpc(const fs::path& path, const Json& request, int timeout, const Pump& pum
             if (line.empty()) continue;
             auto reply = Json::parse(line);
             if (reply.value("ok", true) == false)
-                throw Error(reply.value("error", "local request rejected"));
+                throw RpcRejected(reply.value("error", "local request rejected"));
             return reply;
         }
     }
@@ -211,7 +217,15 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
     auto kind = msg.value("kind", "instruction");
     if (kind != "instruction" && kind != "reply" && kind != "note")
         throw Error("invalid message kind");
-    auto id = new_id();
+    const bool has_caller_id = msg.contains("id");
+    std::string id;
+    if (has_caller_id) {
+        if (!msg.at("id").is_string() || !identifier(msg.at("id").get<std::string>()))
+            throw Error("invalid message ID");
+        id = msg.at("id").get<std::string>();
+    } else {
+        id = new_id();
+    }
     Json row = {{"id", id},           {"ts_ms", now_ms()},    {"from", from}, {"to", to},
                 {"content", content}, {"priority", priority}, {"kind", kind}};
     if (msg.contains("in_reply_to")) {
@@ -219,15 +233,73 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
         if (kind != "reply" || !identifier(parent)) throw Error("invalid reply ID");
         row["in_reply_to"] = parent;
     }
-    append_line(run / (to + ".inbox.jsonl"), row);
+    auto inbox = run / (to + ".inbox.jsonl");
+    if (has_caller_id) {
+        Fd fd(open(inbox.c_str(), O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+        if (!fd) system_error("append " + inbox.string());
+        while (flock(fd.get(), LOCK_EX) < 0) {
+            if (errno == EINTR) continue;
+            system_error("lock journal");
+        }
+        struct stat st{};
+        if (fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode))
+            throw Error("not a regular file: " + inbox.string());
+        std::string buf_all;
+        char tmp[8192];
+        off_t pos = 0;
+        while (pos < st.st_size) {
+            auto want = static_cast<size_t>(std::min<off_t>(sizeof(tmp), st.st_size - pos));
+            auto got = pread(fd.get(), tmp, want, pos);
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) system_error("read inbox");
+            if (got == 0) break;
+            buf_all.append(tmp, static_cast<size_t>(got));
+            pos += got;
+        }
+        auto last_nl = buf_all.rfind('\n');
+        const off_t boundary = (last_nl == std::string::npos) ? 0 : static_cast<off_t>(last_nl + 1);
+        size_t start = 0;
+        while (start < static_cast<size_t>(boundary)) {
+            auto nl = buf_all.find('\n', start);
+            if (nl == std::string::npos) break;
+            auto item = Json::parse(std::string_view(buf_all.data() + start, nl - start), nullptr,
+                                    false);
+            if (item.is_object() && item.value("id", "") == id) return id;
+            start = nl + 1;
+        }
+        if (boundary < st.st_size) preserve_line_tail(fd.get(), inbox, boundary);
+        auto bytes = dump(row) + "\n";
+        try {
+            write_all(fd.get(), bytes);
+        } catch (...) {
+            if (ftruncate(fd.get(), boundary) < 0)
+                system_error("rewind failed journal append");
+            throw;
+        }
+        return id;
+    }
+    append_line(inbox, row);
     return id;
 }
 Json notify_peer(const Paths& paths, const std::string& to, const Json& message, const Pump& pump) {
     auto row = find_corps(paths, to);
     if (message.at("from") == to) throw Error("cannot send to yourself");
+    Json msg = message;
+    if (!msg.contains("id")) msg["id"] = new_id();
+    auto id = msg.at("id").get<std::string>();
     auto sock = fs::path(row.at("socket").get<std::string>());
-    if (row.at("online")) return rpc(sock, message, 3000, pump);
-    auto id = enqueue(sock.parent_path(), to, message);
+    if (row.at("online")) {
+        try {
+            return rpc(sock, msg, 3000, pump);
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const RpcRejected&) {
+            throw;
+        } catch (const Error&) {
+            // Fall through to idempotent direct inbox enqueue on transport error/timeout.
+        }
+    }
+    id = enqueue(sock.parent_path(), to, msg);
     return {{"ok", true}, {"id", id}, {"to", to}, {"queued", true}, {"online", false}};
 }
 

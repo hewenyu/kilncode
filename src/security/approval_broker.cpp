@@ -137,13 +137,17 @@ Json ApprovalBroker::wait_for_decision(const Json& request, Log& log, const Pump
     while (!decisions_.contains(id)) {
         check();
         if (in_unit) {
-            pollfd fd{unit_channel_, POLLIN, 0};
-            if (poll(&fd, 1, 25) > 0) {
+            for (;;) {
                 auto input = read_frame(unit_channel_, child_input_);
-                if (input.empty()) continue;
+                if (input.empty()) break;
                 auto decision = Json::parse(input);
-                if (decision.at("approval_id") == id) decisions_[id] = decision;
+                if (decision.is_object() && decision.contains("approval_id") &&
+                    decision.at("approval_id").is_string())
+                    decisions_[decision.at("approval_id").get<std::string>()] = decision;
             }
+            if (decisions_.contains(id)) break;
+            pollfd fd{unit_channel_, POLLIN, 0};
+            poll(&fd, 1, 25);
         } else {
             poll(nullptr, 0, 20);
         }

@@ -11,11 +11,39 @@
 #include <random>
 #include <sys/file.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#elif defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#endif
 
 namespace kilncode {
 int64_t now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+fs::path program_path() {
+#ifdef __APPLE__
+    uint32_t length = 0;
+    _NSGetExecutablePath(nullptr, &length);
+    std::string name(length, '\0');
+    if (_NSGetExecutablePath(name.data(), &length)) throw Error("cannot find executable");
+    return fs::canonical(name.c_str());
+#elif defined(__FreeBSD__)
+    int mib[4]{CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    size_t len = 0;
+    if (sysctl(mib, 4, nullptr, &len, nullptr, 0) == 0 && len > 0) {
+        std::string buf(len, '\0');
+        if (sysctl(mib, 4, buf.data(), &len, nullptr, 0) == 0) return fs::canonical(buf.c_str());
+    }
+    return fs::canonical("/proc/curproc/file");
+#else
+    std::error_code ec;
+    auto self = fs::canonical("/proc/self/exe", ec);
+    if (!ec) return self;
+    return fs::canonical("/proc/curproc/file");
+#endif
 }
 
 std::string env(const std::string& key, std::string fallback) {

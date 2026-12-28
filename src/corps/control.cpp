@@ -148,6 +148,7 @@ Json Corps::control(const Json& req) {
         } else if (action == "resume") {
             if (state_ == CorpsState::Halted) throw Error("use kilncode resume after a halt");
             paused_ = false;
+            if (!busy_) interrupted = 0;
         } else if (action == "abort_tool") {
             if (busy_) {
                 interrupted = 1;

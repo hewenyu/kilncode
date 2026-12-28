@@ -14,13 +14,21 @@ namespace kilncode {
 namespace {
 struct Pipe {
     Fd r, w;
+    static Fd lift(int fd) {
+        if (fd >= 3) {
+            if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) system_error("fcntl CLOEXEC");
+            return Fd(fd);
+        }
+        int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (moved < 0) system_error("fcntl F_DUPFD_CLOEXEC");
+        close(fd);
+        return Fd(moved);
+    }
     Pipe() {
         int fds[2];
         if (pipe(fds) != 0) system_error("open process pipe");
-        r = Fd(fds[0]);
-        w = Fd(fds[1]);
-        for (int fd : fds)
-            if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) system_error("fcntl CLOEXEC");
+        r = lift(fds[0]);
+        w = lift(fds[1]);
     }
 };
 void nonblock(int fd) {
@@ -85,8 +93,10 @@ Child::Child(const std::vector<std::string>& args, bool shell, int unit_channel)
 
 bool Child::reap() {
     if (finished_ || pid_ <= 0) return true;
-    auto rc = waitpid(pid_, &status_, WNOHANG);
-    if (rc == pid_ || (rc < 0 && errno == ECHILD)) finished_ = true;
+    // Pin the zombie leader with WNOWAIT so signaling -pid_ cannot hit a reused PGID.
+    siginfo_t info{};
+    auto rc = waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT);
+    if ((rc == 0 && info.si_pid == pid_) || (rc < 0 && errno == ECHILD)) finished_ = true;
     return finished_;
 }
 bool Child::alive() {
@@ -102,16 +112,37 @@ void Child::detach_in_fork() noexcept {
 void Child::stop() {
     if (pid_ <= 0) return;
     writer_ = Fd();
+    auto discard = [](Fd& fd) {
+        std::array<char, 4096> buf;
+        for (int i = 0; fd && i < 16; ++i) {
+            auto n = ::read(fd.get(), buf.data(), buf.size());
+            if (n == 0) {
+                fd = Fd();
+                break;
+            }
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                fd = Fd();
+                break;
+            }
+        }
+    };
     kill(-pid_, SIGTERM);
     auto end = Clock::now() + std::chrono::milliseconds(1500);
     while (Clock::now() < end) {
-        if (reap() && kill(-pid_, 0) < 0 && errno == ESRCH) break;
-        poll(nullptr, 0, 15);
+        discard(reader_);
+        discard(errors_);
+        if (reap() && !reader_ && !errors_) break;
+        pollfd fds[] = {{reader_.get(), POLLIN, 0}, {errors_.get(), POLLIN, 0}};
+        poll(fds, 2, 15);
     }
-    if (kill(-pid_, 0) == 0) kill(-pid_, SIGKILL);
-    if (!finished_)
-        while (waitpid(pid_, &status_, 0) < 0 && errno == EINTR) {
-        }
+    if (!finished_ || reader_ || errors_) kill(-pid_, SIGKILL);
+    // Only reap pid_ after all signals to -pid_ have been sent.
+    while (waitpid(pid_, &status_, 0) < 0 && errno == EINTR) {
+    }
+    reader_ = Fd();
+    errors_ = Fd();
     if (unit_channel_ >= 0) {
         try {
             write_all(unit_channel_, dump({{"type", "group_closed"}, {"pid", pid_}}) + "\n");
@@ -195,12 +226,16 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
         drain(reader_, pending_, kOutCap + margin, stdout_clipped);
         drain(errors_, err, kErrCap + margin, stderr_clipped);
         if (daemon) {
-            auto end = pending_.find('\n');
             if (stdout_clipped || pending_.size() > kOutCap) throw Error("daemon response too large");
-            if (end != pending_.npos) {
-                auto response = pending_.substr(0, end);
-                pending_.erase(0, end + 1);
-                return complete(clean ? clean(std::move(response)) : std::move(response));
+            if (!writer_ && sent < input.size())
+                throw Error("daemon closed input before request completed");
+            if (sent == input.size()) {
+                auto end = pending_.find('\n');
+                if (end != pending_.npos) {
+                    auto response = pending_.substr(0, end);
+                    pending_.erase(0, end + 1);
+                    return complete(clean ? clean(std::move(response)) : std::move(response));
+                }
             }
         }
         if (reap()) {

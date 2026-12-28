@@ -207,6 +207,53 @@ print(json.dumps("done"))""", harness={"mutates_files": False})
         self.assertTrue(report["ok"])
         self.assertEqual(report["risks"], [])
 
+    def test_partial_wave_can_finish_after_verification_tool(self):
+        members = [{"name": name, "task": name, "files": []} for name in ("one", "two")]
+        self.sequence(answer(call("spawn_unit", {"units": members}, "dispatch")),
+                      answer(text="first report"), answer(text="second report"), answer(text="done"))
+        self.cli("--name", "lead", "swarm", "collect reports")
+        log = next(self.home.glob("workspaces/*/sessions/lead.jsonl"))
+        snapshot = log.parent.parent / "run/lead.meta.json"
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        reports = [e for e in events if e["type"] == "subagent_result"]
+        cut = reports[0]["seq"]
+        log.write_text("".join(json.dumps(e) + "\n" for e in events[:cut]))
+        meta = json.loads(snapshot.read_text())
+        meta.update(seq=cut, status="tool_running", tool="spawn_unit", unfinished=True,
+                    summary="", last_units=[])
+        snapshot.write_text(json.dumps(meta))
+        (self.root / "checked.txt").write_text("ok\n")
+        self.sequence(answer(call("read_file", {"path": "checked.txt"}, "verify")),
+                      answer(text="verified side effects"))
+        res = self.cli("resume", "lead", code=0)
+        self.assertIn("verified side effects", res.stdout)
+
+    def test_distinct_shell_failure_not_cleared_by_unrelated_shell(self):
+        self.sequence(answer(call("spawn_unit", {"task": "build and check"})),
+                      answer(call("shell", {"command": "exit 2"}, "fail_cmd")),
+                      answer(call("shell", {"command": "echo unrelated"}, "ok_cmd")),
+                      answer(text="worker done"), answer(text="reviewed"))
+        self.cli("--name", "lead", "swarm", "delegate", code=1)
+        report = json.loads(outputs(self.api.requests[-1][2])[0])["reports"][0]
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("fail_cmd" in r for r in report["risks"]))
+
+    def test_daemon_ignores_notification_and_handles_large_request(self):
+        self.install("chatty", """for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"jsonrpc":"2.0", "method":"progress", "params":{"pct":50}}), flush=True)
+    print(json.dumps({"jsonrpc":"2.0", "id":req["id"], "result":{"len":len(req["params"]["blob"])}}), flush=True)""",
+                     mode="daemon", harness={"mutates_files": False})
+        blob = "x" * 70000
+        self.sequence(answer(call("chatty", {"blob": blob}, "c1")),
+                      answer(call("chatty", {"blob": "small"}, "c2")),
+                      answer(text="done"))
+        self.cli("--name", "lead", "run chatty")
+        rows = [e["payload"] for e in self.events("lead") if e["type"] == "tool_result"]
+        self.assertEqual([r["status"] for r in rows], ["ok", "ok"])
+        self.assertEqual(json.loads(rows[0]["content"])["len"], 70000)
+        self.assertEqual(json.loads(rows[1]["content"])["len"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

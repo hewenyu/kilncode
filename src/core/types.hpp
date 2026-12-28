@@ -87,6 +87,7 @@ struct Settings {
     TransportOptions wire(const ModelProfile& profile, const Pump& pump = {}) const;
     std::string clean(std::string text) const;
     void scrub(Json& value) const;
+    void rebuild_secret_values();
     std::string mode() const { return permission == PermissionMode::Full ? "full" : "auto"; }
 };
 
@@ -112,6 +113,7 @@ struct Unit {
 };
 
 int64_t now_ms();
+fs::path program_path();
 Json effort_options(const ModelProfile& profile);
 ModelProfile with_effort(ModelProfile profile, const std::string& effort);
 std::string env(const std::string& key, std::string fallback = {});

@@ -205,10 +205,10 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
         text += "\nInstalled presets: ";
         for (auto& item : corps_.plugins_.list())
             if (item.at("kind") == "preset") text += item.value("name", "") + " ";
-        if (corps_.opt_.swarm && corps_.incomplete_wave_)
+        if (corps_.opt_.swarm && corps_.incomplete_wave_ && !corps_.verified_wave_)
             text += "\nA worker wave was interrupted. Verify missing results and any side effects "
                     "before planning further work. Do not repeat completed assignments.";
-        else if (corps_.opt_.swarm && corps_.swarmed_)
+        else if (corps_.opt_.swarm && (corps_.swarmed_ || corps_.verified_wave_))
             text += "\nA worker wave has completed successfully for this goal. Review the results "
                     "and verify the changes. Do not repeat completed work.";
         else if (corps_.opt_.swarm)

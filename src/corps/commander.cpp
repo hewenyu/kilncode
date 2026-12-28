@@ -31,10 +31,38 @@ void reconcile_turn(Json& meta, const Json& events) {
                    i + 1 < events.size() && events[i + 1].at("type") == "user_input" &&
                    events[i + 1].at("payload").at("turn_id") == p.at("turn_id")) {
             // Consuming an instruction commits with its user_input, not its snapshot.
-            meta["mail_cursor"] = p.at("through");
-            if (p.at("from") != "operator")
-                meta["reply_pending"].push_back({{"id", p.at("id")}, {"to", p.at("from")},
-                                                  {"turn_id", p.at("turn_id")}});
+            meta["mail_cursor"] =
+                std::max(meta.value("mail_cursor", uint64_t{}), p.at("through").get<uint64_t>());
+            if (p.at("from") != "operator") {
+                bool exists = false;
+                if (meta.contains("reply_pending") && meta.at("reply_pending").is_array()) {
+                    for (const auto& rp : meta.at("reply_pending"))
+                        if (rp.value("id", "") == p.value("id", "")) exists = true;
+                }
+                if (!exists)
+                    meta["reply_pending"].push_back({{"id", p.at("id")},
+                                                     {"to", p.at("from")},
+                                                     {"turn_id", p.at("turn_id")}});
+            }
+        } else if (type == "corps_msg_in" && !p.contains("turn_id") && p.contains("through")) {
+            meta["mail_cursor"] =
+                std::max(meta.value("mail_cursor", uint64_t{}), p.at("through").get<uint64_t>());
+            if (p.value("kind", "") == "instruction" && !p.contains("decision") &&
+                p.value("from", "") != "operator") {
+                bool exists = false;
+                if (meta.contains("reply_pending") && meta.at("reply_pending").is_array()) {
+                    for (const auto& rp : meta.at("reply_pending"))
+                        if (rp.value("id", "") == p.value("id", "")) exists = true;
+                }
+                if (!exists)
+                    meta["reply_pending"].push_back({{"id", p.at("id")},
+                                                     {"to", p.at("from")},
+                                                     {"turn_id", meta.value("turn_id", uint64_t{})}});
+            }
+        } else if (type == "context_note" && p.value("source", "") == "blackboard" &&
+                   p.contains("through")) {
+            meta["board_cursor"] =
+                std::max(meta.value("board_cursor", uint64_t{}), p.at("through").get<uint64_t>());
         } else if (type == "corps_msg_out" && p.contains("in_reply_to") &&
                    meta.contains("reply_pending")) {
             auto& pending = meta.at("reply_pending");
@@ -128,22 +156,48 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
     busy_ = true;
     swarmed_ = false;
     incomplete_wave_ = false;
+    verified_wave_ = false;
     opt_.swarm = swarm;
     std::map<std::string, std::string> blocked;
     auto track = [&](const std::string& name, const Json& args, const std::string& status,
                      const std::string& id) {
         auto path = args.is_object() && args.contains("path") ? dump(args.at("path")) : "";
-        // Only a retry of the same plugin action resolves its failure. Don't expose
-        // arbitrary arguments in the report; point to the failing call in the log.
+        // Only a retry of the same plugin action or shell command resolves its failure.
+        // Don't expose arbitrary arguments in the report; point to the failing call in the log.
         bool plugin = plugins_.find(name) != nullptr;
-        auto key = name + " " + (plugin ? dump(args) : path);
+        std::string key;
+        if (name == "shell") {
+            auto cmd = args.is_object() && args.contains("command") && args.at("command").is_string()
+                           ? trim(args.at("command").get<std::string>())
+                           : dump(args);
+            key = "shell " + one_line(cmd, 80) + " [" + sha256(cmd).substr(0, 12) + "]";
+        } else {
+            key = name + " " + (plugin ? dump(args) : path);
+        }
         if (status == "ok")
             blocked.erase(key);
         else if (plugin || status == "denied" || name == "edit_file" || name == "shell")
-            blocked[key] = plugin ? name + " (" + id + "): " + status : key;
+            blocked[key] = plugin ? name + " (" + id + "): " + status
+                           : name == "shell" ? "shell (" + id + "): " + status + " [" +
+                                                   sha256(args.is_object() && args.contains("command") &&
+                                                                  args.at("command").is_string()
+                                                              ? trim(args.at("command").get<std::string>())
+                                                              : dump(args))
+                                                       .substr(0, 12) +
+                                                   "]"
+                                             : key;
         if (name == "spawn_unit") {
-            if (status == "ok") swarmed_ = true;
-            if (status == "unknown") incomplete_wave_ = true;
+            if (status == "ok") {
+                swarmed_ = true;
+                incomplete_wave_ = false;
+                verified_wave_ = false;
+            }
+            if (status == "unknown") {
+                incomplete_wave_ = true;
+                verified_wave_ = false;
+            }
+        } else if (incomplete_wave_ && status == "ok") {
+            verified_wave_ = true;
         }
     };
     struct Done {
@@ -227,7 +281,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
                      {{"text", msg}, {"usage", reply.at("usage")}, {"final", calls.empty()}},
                      reply.value("provider_opaque", Json(nullptr)), &used);
         if (calls.empty()) {
-            if (opt_.swarm && !swarmed_)
+            if (opt_.swarm && !swarmed_ && !(incomplete_wave_ && verified_wave_))
                 throw Error(incomplete_wave_ ? "incomplete wave; verify missing reports"
                                              : "swarm did not complete a successful wave");
             // A pipe cannot retract failed attempts or intermediate tool progress.
@@ -296,6 +350,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
 }
 
 void Corps::halt(const std::string& reason) {
+    close_pending(actor_);
     approvals_.clear_console();
     meta_["last_error"] = reason;
     meta_["tool"] = "";

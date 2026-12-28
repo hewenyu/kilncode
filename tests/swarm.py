@@ -288,6 +288,57 @@ class Swarm(CLI):
             self.cli("rollback", actor)
             self.assertEqual((self.root / path).read_text(), "original\n")
 
+    def test_single_executor_crash_isolates_sibling(self):
+        def respond(body):
+            prompt = body["input"][0]["content"]
+            out = outputs(body)
+            if prompt == "isolate":
+                if not out:
+                    return answer(call("spawn_unit", {"units": [
+                        {"name": "crasher", "task": "crash"},
+                        {"name": "healthy", "task": "healthy", "files": ["good.txt"]}
+                    ]}))
+                reports = {r["name"]: r for r in json.loads(out[0])["reports"]}
+                self.assertFalse(reports["crasher"]["ok"])
+                self.assertFalse(reports["crasher"]["process_ok"])
+                self.assertTrue(reports["healthy"]["ok"])
+                self.assertEqual((self.root / "good.txt").read_text(), "alive")
+                return answer(text="isolated")
+            if prompt == "crash":
+                if not out:
+                    return answer(call("shell", {"command": "kill -9 $PPID"}))
+                return answer(text="unreachable")
+            if not out:
+                return answer(call("edit_file", {"path": "good.txt", "new_str": "alive"}))
+            return answer(text="healthy done")
+
+        self.api.respond = respond
+        res = self.cli("--name", "iso", "isolate")
+        self.assertIn("isolated", res.stdout)
+        row, = [e["payload"] for e in self.events("iso") if e["type"] == "tool_result"]
+        reports = {r["name"]: r for r in json.loads(row["content"])["reports"]}
+        self.assertFalse(reports["crasher"]["ok"])
+        self.assertFalse(reports["crasher"]["process_ok"])
+        self.assertTrue(reports["healthy"]["ok"])
+        self.assertEqual((self.root / "good.txt").read_text(), "alive")
+
+    def test_stale_wave_dir_and_orphan_log_cleanup(self):
+        self.sequence(answer(call("spawn_unit", {"task": "work"})),
+                      answer(text="done"), answer(text="ok"))
+        self.cli("--name", "wavelead", "swarm", "check stale")
+        run = next(self.home.glob("workspaces/*/run"))
+        sessions = run.parent / "sessions"
+        stale = run / "wavelead.wave-01"
+        stale.mkdir()
+        (stale / "unit-1.inbox.jsonl").write_text('{"id":"ghost","content":"old"}\n')
+        orphan = sessions / "orphan-one.jsonl"
+        orphan.write_text('{"seq":1,"actor":"orphan-one","corps_id":"orphan-one","type":"session_meta","payload":{"session_id":"s-orphan"}}\n')
+        cleaned = json.loads(self.cli("clean", "--json").stdout)["cleaned"]
+        self.assertIn("wavelead", cleaned)
+        self.assertIn("orphan-one", cleaned)
+        self.assertFalse(stale.exists())
+        self.assertFalse(orphan.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
