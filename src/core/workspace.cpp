@@ -15,11 +15,39 @@
 #include <random>
 #include <sys/file.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#elif defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#endif
 
 namespace kilncode {
 int64_t now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+fs::path program_path() {
+#ifdef __APPLE__
+    uint32_t length = 0;
+    _NSGetExecutablePath(nullptr, &length);
+    std::string name(length, '\0');
+    if (_NSGetExecutablePath(name.data(), &length)) throw Error("cannot find executable");
+    return fs::canonical(name.c_str());
+#elif defined(__FreeBSD__)
+    int mib[4]{CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    size_t len = 0;
+    if (sysctl(mib, 4, nullptr, &len, nullptr, 0) == 0 && len > 0) {
+        std::string buf(len, '\0');
+        if (sysctl(mib, 4, buf.data(), &len, nullptr, 0) == 0) return fs::canonical(buf.c_str());
+    }
+    return fs::canonical("/proc/curproc/file");
+#else
+    std::error_code ec;
+    auto self = fs::canonical("/proc/self/exe", ec);
+    if (!ec) return self;
+    return fs::canonical("/proc/curproc/file");
+#endif
 }
 
 std::string env(const std::string& key, std::string fallback) {
@@ -75,7 +103,8 @@ Paths::Paths(const fs::path& dir) {
         if (env("HOME").empty()) throw Error("set HOME or KILNCODE_HOME");
         base = env("HOME") + "/.kilncode";
     }
-    home = fs::weakly_canonical(fs::absolute(base));
+    home = fs::weakly_canonical(fs::absolute(base)).lexically_normal();
+    if (home.filename().empty() && home != home.root_path()) home = home.parent_path();
     bool inside_home = home == root || root.string().starts_with(home.string() + "/");
 #ifdef __APPLE__
     auto fold = [](std::string s) {
@@ -93,6 +122,15 @@ Paths::Paths(const fs::path& dir) {
     space = home / "workspaces" / sha256(root.string()).substr(0, 16);
     run = space / "run";
     sessions = space / "sessions";
+}
+Paths Paths::from_space(const fs::path& home, const fs::path& space, const fs::path& root_hint) {
+    Paths p;
+    p.home = home;
+    p.space = space;
+    p.run = space / "run";
+    p.sessions = space / "sessions";
+    p.root = root_hint.empty() ? space : root_hint;
+    return p;
 }
 void Paths::init() const {
     // A pre-existing home may contain public configuration. Keep all runtime data private.
@@ -113,7 +151,7 @@ void check_id(std::string_view id) {
 
 std::string state_name(CorpsState state) {
     static const char* names[] = {
-        "idle", "thinking", "tool_running", "auditing", "awaiting_approval", "paused", "halted"};
+        "idle", "thinking", "tool_running", "auditing", "awaiting_approval", "halted"};
     return names[static_cast<unsigned>(state)];
 }
 
@@ -239,6 +277,7 @@ void atomic_json(const fs::path& path, const Json& value, bool sync) {
         write_all(fd.get(), dump(value) + "\n");
         if (sync && fsync(fd.get()) < 0) system_error("sync " + tmp);
         fs::rename(tmp, path);
+        if (sync) sync_parent(path);
     } catch (...) {
         unlink(tmp.c_str());
         throw;
@@ -293,6 +332,7 @@ void preserve_line_tail(int fd, const fs::path& path, off_t offset) {
             pos += got;
         }
         if (fsync(saved.get()) < 0) system_error("sync crash tail");
+        sync_parent(partial);
     } catch (...) {
         unlink(partial.c_str());
         throw;
@@ -304,7 +344,10 @@ void append_line(const fs::path& path, const Json& row, bool sync) {
     auto bytes = dump(row) + "\n";
     Fd fd(open(path.c_str(), O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (!fd) system_error("append " + path.string());
-    if (flock(fd.get(), LOCK_EX) < 0) system_error("lock journal");
+    while (flock(fd.get(), LOCK_EX) < 0) {
+        if (errno == EINTR) continue;
+        system_error("lock journal");
+    }
     auto end = journal_size(fd.get(), path);
     auto offset = line_boundary(fd.get(), end);
     if (offset < end) preserve_line_tail(fd.get(), path, offset);
@@ -319,20 +362,57 @@ void append_line(const fs::path& path, const Json& row, bool sync) {
 
 std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,
                                                           size_t limit) {
+    constexpr size_t kMaxLine = 8 * 1024 * 1024;
     std::vector<std::pair<Json, uint64_t>> rows;
-    if (!fs::exists(path)) return rows;
-    if (fs::is_symlink(path)) throw Error("invalid journal path");
-    std::ifstream src(path);
-    if (!src) throw Error("cannot open " + path.string());
-    src.seekg(static_cast<std::streamoff>(from));
-    std::string line;
-    while (rows.size() < limit && std::getline(src, line)) {
-        if (src.eof()) break;
-        auto item = Json::parse(line, nullptr, false);
-        if (!item.is_object())
-            throw Error("invalid record at byte " + std::to_string(from) + " in " + path.string());
-        from += line.size() + 1;
-        rows.emplace_back(std::move(item), from);
+    Fd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd) {
+        if (errno == ENOENT) return rows;
+        if (errno == ELOOP) throw Error("invalid journal path");
+        system_error("open " + path.string());
+    }
+    const auto fname = path.filename().string();
+    const bool shared_jsonl = fname.ends_with(".inbox.jsonl") || fname == "blackboard.jsonl" ||
+                              fname == "file_journal.jsonl";
+    if (shared_jsonl) {
+        while (flock(fd.get(), LOCK_SH) < 0) {
+            if (errno == EINTR) continue;
+            system_error("lock journal for reading");
+        }
+    }
+    const auto end = static_cast<uint64_t>(journal_size(fd.get(), path));
+    if (from > end) from = static_cast<uint64_t>(line_boundary(fd.get(), static_cast<off_t>(end)));
+    if (limit == 0 || from == end) return rows;
+    std::string pending;
+    char buf[16384];
+    uint64_t pos = from;
+    while (rows.size() < limit && pos < end) {
+        auto want = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), end - pos));
+        auto got = pread(fd.get(), buf, want, static_cast<off_t>(pos));
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) system_error("read " + path.string());
+        if (got == 0) break;
+        pending.append(buf, static_cast<size_t>(got));
+        pos += static_cast<uint64_t>(got);
+        size_t start = 0;
+        while (rows.size() < limit) {
+            auto nl = pending.find('\n', start);
+            if (nl == std::string::npos) break;
+            if (nl - start > kMaxLine)
+                throw Error("record too large at byte " + std::to_string(from) + " in " +
+                            path.string());
+            auto line = std::string_view(pending.data() + start, nl - start);
+            auto item = Json::parse(line, nullptr, false);
+            if (!item.is_object())
+                throw Error("invalid record at byte " + std::to_string(from) + " in " +
+                            path.string());
+            from += (nl - start) + 1;
+            rows.emplace_back(std::move(item), from);
+            start = nl + 1;
+        }
+        pending.erase(0, start);
+        if (pending.size() > kMaxLine)
+            throw Error("record too large at byte " + std::to_string(from) + " in " +
+                        path.string());
     }
     return rows;
 }

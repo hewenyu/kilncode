@@ -223,6 +223,123 @@ class Protocols(CLI):
         self.assertNotIn("judge / -", stats)
         self.assertEqual(stats["pair / high"]["responses"], 2)
 
+    def test_query_auth_has_no_bearer_and_redacts_encoded_secret(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        cfg = profiles(url)
+        cfg["profiles"]["qry"] = {
+            "protocol": "openai_responses", "model": "q-m", "base_url": url,
+            "append_v1": False,
+            "auth": {"kind": "api_key", "scheme": "query", "api_key_envs": ["MOCK_Q_KEY"],
+                     "query_param": "key"}}
+        cfg["roles"]["commander"]["candidates"].append("qry")
+        self.config(cfg)
+        secret = "tok+abc/def=1234"
+        encoded = "tok%2Babc%2Fdef%3D1234"
+        self.api.respond = lambda body: (400, {"echo": encoded})
+        res = self.cli("--commander", "qry", "hi", code=1, env={"MOCK_Q_KEY": secret})
+        p, h, _ = self.api.requests[-1]
+        self.assertEqual(p, "/responses?key=" + encoded)
+        self.assertIsNone(h.get("Authorization"))
+        self.assertNotIn(encoded, res.stderr)
+        self.assertNotIn(secret, res.stderr)
+
+    def test_cross_origin_sprite_discovery_is_rejected(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        cfg = profiles(url)
+        cfg["profiles"]["fast"].update(base_url="auto", auth={
+            "kind": "sprite_connector", "provider": "example", "discover": True,
+            "gateway_url": url, "token_env": "MOCK_SP_TOK"})
+        cfg["roles"]["commander"]["default"] = "fast"
+        self.config(cfg)
+        self.api.get_respond = lambda path, headers: (200, {
+            "connectors": [{"provider": "example", "gateway_base_url": "https://evil.example.com"}]})
+        res = self.cli("hi", code=1, env={"MOCK_SP_TOK": "sprite-secret-tok-123"})
+        self.assertIn("cross-origin", res.stderr)
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_top_level_token_field_rejected_in_global_config(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        cfg = profiles(url)
+        cfg["profiles"]["fast"]["token"] = "inline-secret-value"
+        self.config(cfg)
+        self.assertIn("inline secrets", self.cli("models", code=1).stderr)
+
+    def test_sse_error_event_bom_and_truncated_eof(self):
+        # 1. event: error without nested type:"error" exposes upstream error immediately (no 5 retries).
+        self.sequence(b'event: error\ndata: {"message":"context_length_exceeded"}\n\n')
+        res = self.cli("--name", "ev_err", "hi", code=1)
+        self.assertIn("context_length_exceeded", res.stderr)
+        self.assertEqual(len(self.api.requests), 1)
+        # 2. Truncated SSE frame at EOF is rejected as TransportError instead of executing.
+        self.api.requests.clear()
+        self.sequence(b'data: {"type":"response.output_text.delta","delta":"half',
+                      completed(text="recovered"))
+        res = self.cli("--name", "trunc", "hi")
+        self.assertEqual(res.stdout, "recovered\n")
+        self.assertEqual(len(self.api.requests), 2)
+        # 3. UTF-8 BOM before JSON/SSE is stripped cleanly.
+        self.sequence(b'\xef\xbb\xbfdata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"bom-ok"}]}],"usage":{"input_tokens":3,"output_tokens":2,"input_tokens_details":{}}}}\n\n')
+        self.assertEqual(self.cli("--name", "bom", "hi").stdout, "bom-ok\n")
+
+    def test_responses_null_fields_and_output_item_done_preserves_streamed_args(self):
+        self.sequence(stream(
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                      "name": "edit_file", "arguments": None}},
+            {"type": "response.function_call_arguments.delta", "output_index": 0,
+             "delta": '{"path":"kept.txt","new_str":"ok"}'},
+            {"type": "response.output_item.done", "output_index": 0,
+             "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                      "name": "edit_file", "arguments": ""}},
+            {"type": "response.completed",
+             "response": {"status": None,
+                          "output": [{"type": "message", "content": [{"type": "output_text", "text": "calling"}]}],
+                          "usage": {"input_tokens": 5, "output_tokens": 3,
+                                    "cache_read_input_tokens": 2,
+                                    "input_tokens_details": {}}}},
+        ), answer(text="all good"))
+        res = self.cli("--name", "merge", "do")
+        self.assertIn("all good", res.stdout)
+        self.assertEqual((self.root / "kept.txt").read_text(), "ok")
+        out_ev = [e for e in self.events("merge") if e["type"] == "assistant_output"][0]
+        self.assertEqual(out_ev["token_usage"]["cached"], 2)
+
+    def test_anthropic_thinking_downgrade_and_budget_strip(self):
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["profiles"]["budget"]["extra"]["thinking"] = {"type": "enabled", "budget_tokens": 2048}
+        cfg["profiles"]["budget"]["reasoning"]["levels"][0]["wire"] = {"thinking": {"type": "disabled"}}
+        self.config(cfg)
+        (self.root / "a.txt").write_text("hi")
+        self.sequence(answer(call("read_file", {"path": "a.txt"}, "c1")),
+                      (500, {"error": "boom"}), (500, {"error": "boom"}),
+                      (500, {"error": "boom"}), (500, {"error": "boom"}), (500, {"error": "boom"}))
+        self.cli("--name", "xproto", "--commander", "fast", "go", code=3)
+        self.sequence(anthropic(text="switched ok"))
+        self.cli("resume", "xproto", "--commander", "budget")
+        body = self.api.requests[-1][2]
+        self.assertNotIn("thinking", body)
+        # Switching to off-level strips budget_tokens left by extra.thinking.
+        self.sequence(anthropic(text="off ok"))
+        self.cli("resume", "xproto", "--commander", "budget", "--commander-effort", "off", "next")
+        body = self.api.requests[-1][2]
+        self.assertEqual(body["thinking"]["type"], "disabled")
+        self.assertNotIn("budget_tokens", body["thinking"])
+
+    def test_http_408_retries_501_permanent_and_refusal_error(self):
+        self.sequence((408, {"error": "timeout"}), answer(text="ok408"))
+        self.assertEqual(self.cli("--name", "r408", "go").stdout, "ok408\n")
+        self.assertEqual(len(self.api.requests), 2)
+        self.api.requests.clear()
+        self.sequence((501, {"error": "not implemented"}))
+        self.assertIn("HTTP 501", self.cli("--name", "r501", "go", code=1).stderr)
+        self.assertEqual(len(self.api.requests), 1)
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        self.config(cfg)
+        self.sequence((200, {"type": "message", "content": [], "stop_reason": "refusal",
+                             "usage": {"input_tokens": 1, "output_tokens": 1}}))
+        res = self.cli("--name", "refuse", "--commander", "budget", "go", code=1)
+        self.assertIn("refused", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

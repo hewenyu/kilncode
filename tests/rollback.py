@@ -237,6 +237,38 @@ class Rollback(CLI):
         self.assertIn("rolled back 1 files", self.cli("rollback", "dev").stdout)
         self.assertFalse((self.root / "z/b").exists())
 
+    def test_umask_0077_crlf_patch_and_symlink_pending(self):
+        # Under umask 0077, new file mode matches WAL after_mode without conflict.
+        self.sequence(create("secret_mode.txt"), answer(text="done"))
+        p = subprocess.run(["/bin/sh", "-c", 'umask 0077; exec "$@"', "sh", BIN, "--name", "um", "make"],
+                           cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        row = self.journal("um")[0]
+        self.assertEqual(row["after_mode"], 0o600)
+        self.assertEqual((self.root / "secret_mode.txt").stat().st_mode & 0o777, 0o600)
+        # CRLF single-line match with multiline new_str preserves CRLF; patch() handles prefix insert.
+        crlf = self.root / "win.txt"
+        crlf.write_bytes(b"foo\r\nbar\r\n")
+        self.sequence(
+            answer(call("read_file", {"path": "win.txt"})),
+            answer(call("edit_file", {"path": "win.txt", "old_str": "bar", "new_str": "Xbar\nbaz"})),
+            answer(text="ok"))
+        self.cli("--name", "cr", "edit crlf")
+        self.assertEqual(crlf.read_bytes(), b"foo\r\nXbar\r\nbaz\r\n")
+        cr_row = self.journal("cr")[0]
+        self.assertIn("-bar", cr_row["patch"])
+        self.assertIn("+Xbar", cr_row["patch"])
+        # Pending conflict when target file became a symlink reports clean conflict error.
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        pending = journal.with_name("file_journal.pending")
+        target = self.root / "sym_target"
+        target.symlink_to("missing")
+        fake = dict(row, path="sym_target", after_hash="0" * 64, before_hash="")
+        pending.write_text(json.dumps({"offset": len(journal.read_bytes()), "change": fake}))
+        self.assertIn("symbolic link", self.cli("journal", "--json", code=1).stderr)
+        self.assertTrue(pending.exists())
+        pending.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

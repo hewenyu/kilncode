@@ -152,6 +152,29 @@ class Console(CLI):
         self.assertGreater(paused.get("revision", 0), first.get("revision", 0))
         self.assertEqual(paused["revision"], self.fetch("/api/corps")["corps"][0]["revision"])
 
+    def test_sec_fetch_site_cross_site_rejected(self):
+        self.fetch("/api/corps", status=403, headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(self.fetch("/api/corps", headers={"Sec-Fetch-Site": "same-origin"})["corps"], [])
+        self.assertEqual(self.fetch("/api/corps", headers={"Sec-Fetch-Site": "none"})["corps"], [])
+
+    def test_sse_stream_cap_returns_429_without_starving_control(self):
+        streams = [self.fetch("/api/events") for _ in range(16)]
+        for s in streams:
+            self.assertEqual(s.readline(), b": connected\n")
+        err = self.fetch("/api/events", status=429)
+        self.assertIn(b"too many", err.read())
+        self.assertEqual(self.fetch("/api/corps")["corps"], [])
+
+    def test_journal_works_with_dash_c_and_relative_home(self):
+        self.sequence(answer(call("edit_file", {"path": "note.txt", "new_str": "hello"})),
+                      answer(text="done"))
+        self.cli("--name", "ci", "write note")
+        self.stop_web(self.web)
+        rel_home = os.path.relpath(self.home, self.base)
+        self.start_web(self.base, rel_home)
+        changes = self.fetch("/api/corps/ci", {"op": "journal"})["changes"]
+        self.assertEqual(changes[-1]["path"], "note.txt")
+
 
 if __name__ == "__main__":
     unittest.main()

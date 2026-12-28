@@ -41,7 +41,7 @@
       "protocol": "openai_responses",
       "base_url": "https://2api.i6dc.com",
       "api_key_env": "KILNCODE_API_KEY",
-      "auth": {"kind": "api_key", "api_key_envs": ["KILNCODE_API_KEY", "ANTHROPIC_AUTH_TOKEN"]},
+      "auth": {"kind": "api_key", "scheme": "bearer", "api_key_envs": ["KILNCODE_API_KEY", "ANTHROPIC_AUTH_TOKEN"]},
       "context_limit": 32768
     }
   },

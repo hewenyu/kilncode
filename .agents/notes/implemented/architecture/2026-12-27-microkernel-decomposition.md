@@ -18,4 +18,4 @@ Touches: src/core/**, src/corps/**, src/security/**, src/tools/**, src/swarm/**,
 
 ## Consequences
 
-`src/security/` 不再依赖 `<termios.h>` 或终端转义；本地 `.kilncode/config.json` 无法将全局 `auto` 模式降级为 `full` 或扩张白名单；工作区钩子在 `auto` 模式下必须经独立审核/用户裁决；`shell` 执行期间允许并发 `edit_file`。前后两次扫描与受管写入仍竞争账本锁。不同租约的两个扫描型操作需要排队，否则仅凭目录差量无法确定各自的写入者。
+`src/security/` 不再依赖 `<termios.h>` 或终端转义；未加入全局 `trusted_workspaces` 的 `.kilncode/config.json` 不能新增/删除 Profile、覆写 `base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs` 或修改 `roles.auditor`；全局 `auto` 与 CLI `--mode auto` 均会锁定项目白名单；工作区插件不会因全局同名 `allowed_tools` 跳过审核，且审核请求附带 `local` 标记与截断脱敏后的脚本预览；工作区本地钩子默认 `mutates_files: true`；`shell` 执行期间允许并发 `edit_file`。`Corps::command` 已迁回 `src/corps/control.cpp`，使 `src/tui/app_ui.cpp` 专注终端绘制与裁决按键读取。前后两次扫描与受管写入仍竞争账本锁。不同租约的两个扫描型操作需要排队，否则仅凭目录差量无法确定各自的写入者。

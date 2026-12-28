@@ -39,18 +39,18 @@ printf '%s\n' '{"regex":"^kernel$"}' | examples/plugins/ctest_summary/run.py
 
 ## 进程约定
 
-工具的 `exec` 必须指向插件目录内的可执行文件。进程工作目录为项目根目录。若入口要读同目录资源，用脚本自身的路径定位。程序应只把协议数据放在标准输出。程序崩溃、超时、非零退出码或非法 JSON 都会成为失败结果。
+工具的 `exec` 必须指向插件目录内的可执行文件（拒绝指向目录外的符号链接）。进程工作目录为项目根目录。若入口要读同目录资源，用脚本自身的路径定位。程序应只把协议数据放在标准输出。程序崩溃、超时、非零退出码或非法 JSON 都会成为失败结果。
 
 | 类型 | 输入 | 返回 |
 | --- | --- | --- |
 | `tool`，`oneshot` | 标准输入读一个参数对象 | 标准输出写一个 JSON 值后退出 |
-| `tool`，`daemon` | 每行一个 JSON-RPC 2.0 请求，方法默认为插件名 | 每行返回一个匹配 `id` 的 `result` 或 `error`，及时刷新 |
+| `tool`，`daemon` | 每行一个 JSON-RPC 2.0 请求，方法默认为 `manifest.method`（未指定时为插件名） | 每行返回一个匹配 `id` 的 `result` 或 `error`，及时刷新 |
 | `hook` | 含 `actor`、`hook_point` 和该事件数据的对象 | `{"action":"continue"}`、`{"action":"inject","message":"…"}` 或 `{"action":"block","message":"…"}` |
 | `preset` | 无进程。清单定义 `system_prompt` 和可选的 `allowed_tools`、`preferred_profile`、`preferred_reasoning` | 只作用于本次派工 |
 
-- 标准输出用来传递 JSON，限 1 MiB。诊断信息写到标准错误，超过 16 KiB 时工具事件带 `stderr_truncated=true`，不会截断有效的协议响应。
+- 标准输出用来传递 JSON，解析上限为 1 MiB；进入模型上下文的 JSON 超过 24 KiB 时压缩为带 `truncated: true`、`bytes` 与 16384 字节 `preview` 的摘要对象。诊断信息写到标准错误，超过 16 KiB 时工具事件带 `stderr_truncated=true`，不会截断有效的协议响应。
 - `harness.timeout_sec` 控制单次运行时间。常驻插件首次调用时启动，`harness.idle_sec` 默认为 60 秒。超时、协议错误、重载和所属兵团退出都会清理相应进程。
-- `harness.lease` 可为 `git-write`、`pkg-install`、`build-test`。修改文件的插件要声明 `mutates_files: true`。工具默认扫描改动，钩子默认不扫描。全局安装的工具可声明 `default_whitelisted: true`。项目覆盖不会自动继承全局放行。
+- `harness.lease` 可为 `git-write`、`pkg-install`、`build-test`。修改文件的插件要声明 `mutates_files: true`。工具与工作区本地钩子默认扫描改动，全局钩子默认不扫描。全局安装的工具可声明 `default_whitelisted: true`。项目覆盖不会自动继承全局放行。
 - `hook_point` 可为 `pre_turn`、`pre_tool`、`post_file_edit` 或 `on_corps_msg`。前置钩子可以阻止后续操作。后置钩子作用于已经完成的改动，失败不会抹掉已写入的文件。工具结果保留 `changed=true`、原操作状态 `operation_status`、路径列表 `changes` 和后置错误 `hook_error`。先检查后处理，避免重复编辑。
 - 可写的 `on_corps_msg` 钩子按每条消息单独记账。可用 `corps_msg_in.operation_id` 对照账本中的 `turn_id`，再按该编号回滚。由指令触发的新任务有自己的轮次。
 - 执行者只在指定的候选池内选择模型。传入 `files` 后移除 Shell 和可能改文件的插件，同时跳过声明 `mutates_files: true` 的钩子。只读插件还需要由模板明确允许。`allowed_tools` 不能给执行者增加递归派工或跨兵团发令权限。

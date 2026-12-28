@@ -16,7 +16,26 @@ int64_t mtime(const struct stat& st) {
 #endif
     return int64_t(t.tv_sec) * 1000000000LL + t.tv_nsec;
 }
-std::string patch(const std::string& name, const Version& a, const Version& b) {
+int64_t ctime_ns(const struct stat& st) {
+#ifdef __APPLE__
+    auto t = st.st_ctimespec;
+#else
+    auto t = st.st_ctim;
+#endif
+    return int64_t(t.tv_sec) * 1000000000LL + t.tv_nsec;
+}
+mode_t probe_create_mode(const fs::path& run_dir) {
+    auto probe = run_dir / (".kiln-mode-" + new_id());
+    Fd fd(open(probe.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644));
+    if (!fd) return 0644;
+    struct stat st{};
+    mode_t mode = 0644;
+    if (fstat(fd.get(), &st) == 0) mode = st.st_mode & 0777;
+    unlink(probe.c_str());
+    return mode;
+}
+std::string patch(const std::string& name, const Version& a, const Version& b,
+                  const std::function<std::string(std::string)>& clean = {}) {
     std::string out = "--- " + (a.present() ? "a/" + name : "/dev/null") + "\n+++ " +
                       (b.present() ? "b/" + name : "/dev/null") + "\n";
     if (a.hash == "unknown" || b.hash == "unknown") return out + "[file version unavailable]";
@@ -32,11 +51,13 @@ std::string patch(const std::string& name, const Version& a, const Version& b) {
     while (suffix < std::min(a.text.size(), b.text.size()) - start &&
            a.text[a.text.size() - suffix - 1] == b.text[b.text.size() - suffix - 1])
         ++suffix;
-    while (suffix && suffix < a.text.size() && a.text[a.text.size() - suffix - 1] != '\n')
+    while (suffix && ((suffix < a.text.size() && a.text[a.text.size() - suffix - 1] != '\n') ||
+                      (suffix < b.text.size() && b.text[b.text.size() - suffix - 1] != '\n')))
         --suffix;
     auto add = [&](const std::string& s, char mark) {
-        std::istringstream input(
-            clip(std::string_view(s).substr(start, s.size() - start - suffix), 3500));
+        std::string slice = s.substr(start, s.size() - start - suffix);
+        if (clean) slice = clean(std::move(slice));
+        std::istringstream input(clip(slice, 3500));
         std::string l;
         while (std::getline(input, l))
             out += mark + l + "\n";
@@ -71,6 +92,7 @@ void keep(const fs::path& dir, const Version& v) {
             }
             system_error("commit archived file version");
         }
+        sync_parent(target);
     } catch (...) {
         unlink(tmp.c_str());
         throw;
@@ -108,8 +130,12 @@ void recover_pending(const Paths& paths) {
         unsigned mode = 0644;
         struct stat st{};
         if (lstat((paths.root / path).c_str(), &st) == 0) {
-            hash = sha256(files.load(path));
-            mode = st.st_mode & 0777;
+            if (!S_ISREG(st.st_mode))
+                hash = "non-regular";
+            else {
+                hash = sha256(files.load(path));
+                mode = st.st_mode & 0777;
+            }
         } else if (errno != ENOENT)
             system_error("inspect pending edit");
         if (row.at("after_hash") == hash && row.at("after_mode") == mode)
@@ -129,13 +155,17 @@ std::string lower_ascii(std::string_view s) {
 }
 
 bool skip_dir_or_file(std::string_view name) {
+    if (is_private_name(name)) return true;
     auto lower = lower_ascii(name);
-    return lower == ".ds_store" || lower == ".git" || lower == ".kilncode" || lower == ".ssh" ||
-           lower == ".gnupg" || lower == "node_modules" || lower == "__pycache__" ||
+    return lower == ".ds_store" || lower == "node_modules" || lower == "__pycache__" ||
            lower == ".venv" || lower == "build" || lower.starts_with("build-") ||
            lower == "target" || lower == "vendor" || lower == "dist" || lower == "out" ||
-           lower == ".next" || lower == ".gradle" || lower == ".cache" || lower == ".env" ||
-           lower.starts_with(".env.");
+           lower == ".next" || lower == ".gradle" || lower == ".cache";
+}
+bool has_skipped_component(const fs::path& rel) {
+    for (const auto& part : rel)
+        if (skip_dir_or_file(part.string())) return true;
+    return false;
 }
 Version load_archived_version(const Paths& paths, const std::string& hash, unsigned mode) {
     Version v;
@@ -194,6 +224,13 @@ std::string Harness::checked(const std::string& path) const {
     return rel;
 }
 
+fs::path Harness::checked_read_target(const Json& raw) const {
+    if (!raw.is_string()) throw Error("expected a relative file path");
+    auto s = raw.get<std::string>();
+    if (s.find_first_of("\r\n") != s.npos) throw Error("expected a relative file path");
+    return files_.checked(s);
+}
+
 Version Harness::snapshot(const std::string& path, bool text_only) const {
     auto file = cfg_.paths.root / path;
     struct stat st{};
@@ -205,11 +242,13 @@ Version Harness::snapshot(const std::string& path, bool text_only) const {
     Version v;
     v.mode = st.st_mode & 0777;
     v.mtime = mtime(st);
+    v.ctime = ctime_ns(st);
+    v.ino = static_cast<uint64_t>(st.st_ino);
     v.size = static_cast<uint64_t>(st.st_size);
     if (text_only)
         v.text = files_.load(path);
     else {
-        v.text = slurp(file, 64 * 1024 * 1024);
+        v.text = files_.load_raw(path, 64 * 1024 * 1024);
         v.stored = v.text.size() <= 1024 * 1024 && v.text.find('\0') == v.text.npos &&
                    cfg_.clean(v.text) == v.text;
     }
@@ -226,16 +265,10 @@ std::string Harness::read(const Json& args) {
     auto full = cfg_.paths.root / rel_path;
     struct stat st{};
     if (lstat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-        auto is_private = [](const std::string& n) {
-            auto lower = lower_ascii(n);
-            return lower == ".git" || lower == ".kilncode" || lower == ".ssh" ||
-                   lower == ".gnupg" || lower == ".env" ||
-                   (lower.starts_with(".env.") && lower != ".env.example");
-        };
         std::vector<std::string> dirs, items;
         for (const auto& entry : fs::directory_iterator(full)) {
             auto name = entry.path().filename().string();
-            if (is_private(name) || entry.path() == cfg_.paths.home) continue;
+            if (is_private_name(name) || entry.path() == cfg_.paths.home) continue;
             struct stat est{};
             if (lstat(entry.path().c_str(), &est) != 0) continue;
             if (S_ISDIR(est.st_mode))
@@ -276,8 +309,9 @@ std::string Harness::conflict(const std::string& path, const Version& a, const V
         if (it->at("after_hash") == b.hash) who = it->at("actor");
         break;
     }
+    auto clean = [this](std::string s) { return cfg_.clean(std::move(s)); };
     return "CAS conflict: " + path + "; last_actor=" + who + "; re-read before editing\n" +
-           cfg_.clean(patch(path, a, b));
+           cfg_.clean(patch(path, a, b, clean));
 }
 
 Json Harness::prepare(const std::string& path, const Version& a, const Version& b,
@@ -288,6 +322,7 @@ Json Harness::prepare(const std::string& path, const Version& a, const Version& 
         keep(cfg_.paths.space / "objects", a);
         keep(cfg_.paths.space / "objects", b);
     }
+    auto clean = [this](std::string s) { return cfg_.clean(std::move(s)); };
     Json row = {{"actor", actor_},
                 {"session_id", session_id},
                 {"turn_id", turn_id},
@@ -298,7 +333,7 @@ Json Harness::prepare(const std::string& path, const Version& a, const Version& 
                 {"after_hash", b.hash},
                 {"before_mode", a.mode},
                 {"after_mode", b.mode},
-                {"patch", cfg_.clean(patch(path, a, b))},
+                {"patch", cfg_.clean(patch(path, a, b, clean))},
                 {"reversible", can_undo}};
     cfg_.scrub(row);
     return row;
@@ -323,8 +358,17 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
     if (!before.same(verified) || before.mode != verified.mode)
         throw Error(conflict(path, before, verified));
 
+    // Compute exact final mode before archiving pending WAL intent to avoid umask mismatch or fchmod windows.
+    Version target = after;
+    std::optional<mode_t> write_mode;
+    if (after.present()) {
+        mode_t mode = (!before.present() && via != "rollback") ? probe_create_mode(cfg_.paths.run)
+                                                               : static_cast<mode_t>(after.mode);
+        target.mode = mode;
+        write_mode = mode;
+    }
     // Archive and persist the intended change before touching the working file.
-    auto row = prepare(path, before, after, via);
+    auto row = prepare(path, before, target, via);
     if (rolled_back_turn) {
         row["rolled_back_turn"] = rolled_back_turn;
         row["rolled_back_owner"] = rolled_back_owner;
@@ -339,9 +383,9 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
     atomic_json(pending, {{"offset", offset}, {"change", row}}, true);
     std::error_code cleanup;
     try {
-        if (after.present())
+        if (target.present())
             cleanup = files_.write_checked(path, before.present() ? &before.text : nullptr,
-                                           after.text);
+                                           target.text, write_mode);
         else
             files_.remove_checked(path, before.text);
     } catch (...) {
@@ -349,18 +393,13 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
         throw;
     }
     try {
-        if (after.present() && via == "rollback" && after.mode != verified.mode) {
-            Fd file(open((cfg_.paths.root / path).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
-            if (!file || fchmod(file.get(), after.mode) < 0) system_error("restore permissions");
-        }
         auto current = snapshot(path, true);
-        if (current.hash != after.hash) throw Error("file changed during replacement");
+        if (current.hash != target.hash) throw Error("file changed during replacement");
         if (current.present())
             remember_seen(path, current);
         else
             forget_seen(path);
-        if (current.mode != after.mode) {
-            // A newly created file may inherit a more restrictive umask.
+        if (current.mode != target.mode) {
             row["after_mode"] = current.mode;
             atomic_json(pending, {{"offset", offset}, {"change", row}}, true);
         }
@@ -380,7 +419,7 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
     if (cleanup)
         return {"Created " + path + ", temporary link cleanup failed: " + cleanup.message(),
                 "error", true};
-    return {std::string(after.present() ? "Updated " : "Deleted ") + path, "ok", true};
+    return {std::string(target.present() ? "Updated " : "Deleted ") + path, "ok", true};
 }
 
 Result Harness::edit(const Json& args) {
@@ -413,20 +452,21 @@ Result Harness::edit(const Json& args) {
             }
             return out;
         };
+        const bool is_crlf = before.text.find("\r\n") != before.text.npos;
         auto pos = before.text.find(old);
-        if (pos == old.npos && before.text.find("\r\n") != before.text.npos &&
-            old.find("\r\n") == old.npos) {
+        if (pos == old.npos && is_crlf && old.find("\r\n") == old.npos) {
             auto old_crlf = to_crlf(old);
             pos = before.text.find(old_crlf);
             if (pos != before.text.npos && before.text.find(old_crlf, pos + 1) == before.text.npos) {
                 old = std::move(old_crlf);
-                if (text.find("\r\n") == text.npos) text = to_crlf(text);
             } else {
                 pos = old.npos;
             }
         }
         if (pos == old.npos || before.text.find(old, pos + 1) != old.npos)
             throw Error("old_str must match exactly once");
+        if (is_crlf && text.find("\r\n") == text.npos && text.find('\n') != text.npos)
+            text = to_crlf(text);
         text = std::string(before.text).replace(pos, old.size(), text);
     } else if (!before.text.empty() && !args.value("replace_all", false))
         throw Error("existing file requires unique old_str or replace_all=true");
@@ -472,6 +512,8 @@ Changes Harness::scan(std::map<fs::path, bool>& nonfiles, const Changes* prev) c
         if (prev && known) {
             auto found = prev->find(rel);
             if (found != prev->end() && found->second.mtime == mtime(st) &&
+                found->second.ctime == ctime_ns(st) &&
+                found->second.ino == static_cast<uint64_t>(st.st_ino) &&
                 found->second.size == static_cast<uint64_t>(st.st_size) &&
                 found->second.mode == (st.st_mode & 0777))
                 v = found->second;
@@ -485,6 +527,8 @@ Changes Harness::scan(std::map<fs::path, bool>& nonfiles, const Changes* prev) c
                 v.hash = "unknown";
                 v.stored = false;
                 v.mtime = mtime(st);
+                v.ctime = ctime_ns(st);
+                v.ino = static_cast<uint64_t>(st.st_ino);
                 v.size = static_cast<uint64_t>(st.st_size);
                 v.mode = st.st_mode & 0777;
             }
@@ -570,6 +614,7 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
         }
         for (auto& [key, state] : concurrent) {
             if (!state.first.empty() && !after.contains(key)) {
+                if (has_skipped_component(key)) continue;
                 journal(key, load_archived_version(cfg_.paths, state.first, state.second),
                         missing(key), name);
             }
@@ -669,7 +714,7 @@ std::string Harness::territory(const std::string& path) const {
         if (id.empty() || id == actor_ || actor_.starts_with(id + "/") ||
             !meta.value("online", false))
             continue;
-        auto probe = lock_file(cfg_.paths.run / (id + ".lock"), LOCK_EX | LOCK_NB);
+        auto probe = lock_file(cfg_.paths.run / (id + ".lock"), LOCK_SH | LOCK_NB);
         if (probe || pid <= 0 || (kill(pid, 0) != 0 && errno != EPERM)) continue;
         for (auto& claim : meta.value("territory", Json::array())) {
             auto pat = claim.get<std::string>();

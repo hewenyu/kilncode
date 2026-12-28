@@ -3,9 +3,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 namespace kilncode {
 namespace {
@@ -51,18 +48,23 @@ std::string join(const std::vector<std::string>& words, size_t begin = 0) {
     }
     return out;
 }
-fs::path program_path() {
-#ifdef __APPLE__
-    uint32_t length = 0;
-    _NSGetExecutablePath(nullptr, &length);
-    std::string name(length, '\0');
-    if (_NSGetExecutablePath(name.data(), &length)) throw Error("cannot find executable");
-    return fs::canonical(name.c_str());
-#else
-    return fs::canonical("/proc/self/exe");
-#endif
+void install_signals() {
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sig{};
+    sig.sa_handler = [](int signo) {
+        interrupted = 1;
+        if (signo == SIGTERM || signo == SIGHUP) terminating = 1;
+    };
+    sigemptyset(&sig.sa_mask);
+    for (auto n : {SIGTERM, SIGINT, SIGHUP})
+        sigaction(n, &sig, nullptr);
 }
 int cli(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--internal-worker-fd") {
+        install_signals();
+        int fd = number(argv[2], 3, 1048576);
+        return run_wave_worker(fd);
+    }
     Options opt;
     fs::path root = ".";
     bool literal = false, all = false, urgent = false;
@@ -125,19 +127,14 @@ int cli(int argc, char** argv) {
         else
             opt.args.push_back(arg);
     }
-    signal(SIGPIPE, SIG_IGN);
-    struct sigaction sig{};
-    sig.sa_handler = [](int signo) {
-        interrupted = 1;
-        if (signo == SIGTERM || signo == SIGHUP) terminating = 1;
-    };
-    sigemptyset(&sig.sa_mask);
-    for (auto n : {SIGTERM, SIGINT, SIGHUP})
-        sigaction(n, &sig, nullptr);
+    install_signals();
     Paths paths(root);
     auto& a = opt.args;
     auto cmd = opt.command;
     if (opt.step && cmd != "context") throw Error("--step requires context");
+    if (all && cmd != "status" && cmd != "ls") throw Error("--all requires status or ls");
+    if (urgent && cmd != "send") throw Error("--urgent requires send");
+    if (opt.port && cmd != "ui") throw Error("--port requires ui");
     if (cmd == "status" || cmd == "ls") {
         if (a.size() > 1) throw Error("expected at most one corps ID");
         auto rows = a.empty() ? discover(paths, all) : Json::array({find_corps(paths, a.front())});
@@ -176,7 +173,11 @@ int cli(int argc, char** argv) {
         opt.session_id = saved.value("session_id", "");
         opt.resume = true;
     }
-    Settings cfg(paths);
+    const std::string effective_cli_mode =
+        !opt.permission.empty() ? opt.permission
+                                : (opt.resume ? saved.value("permission_mode", std::string{})
+                                              : std::string{});
+    Settings cfg(paths, effective_cli_mode);
     fs::current_path(paths.root);
     if (cmd == "ui") return web(std::move(cfg), opt, program_path());
     for (const auto& [var, key] : cfg.secrets)
@@ -223,9 +224,15 @@ int cli(int argc, char** argv) {
     if (opt.json) throw Error("--json is for offline queries, not model turns");
     opt.prompt = join(a);
     if (a.empty() && !isatty(STDIN_FILENO) && !opt.headless && !opt.resume) {
-        std::ostringstream content;
-        content << std::cin.rdbuf();
-        opt.prompt = trim(content.str());
+        constexpr size_t kMaxPrompt = 128 * 1024;
+        std::string raw;
+        char buf[8192];
+        while (std::cin.read(buf, sizeof(buf)) || std::cin.gcount() > 0) {
+            auto n = static_cast<size_t>(std::cin.gcount());
+            if (raw.size() + n > kMaxPrompt) throw Error("task exceeds 128 KiB");
+            raw.append(buf, n);
+        }
+        opt.prompt = trim(raw);
         if (opt.prompt.empty()) throw Error("empty task; see --help");
     }
     opt.swarm = cmd == "swarm";

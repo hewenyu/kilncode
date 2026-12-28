@@ -53,7 +53,7 @@ jobs:
     inputs: ["**"]
     network: true
     resources: { cpu: 2, memory: 4Gi }
-    timeout-minutes: 25
+    timeout-minutes: 30
     toolcache:
       - { name: sccache, env: SCCACHE_DIR }
     env:
@@ -71,6 +71,14 @@ jobs:
           cmake --build build --parallel 2
           ctest --test-dir build --output-on-failure --no-tests=error -j 3
           node npm/test-launcher.mjs build/kilncode
+      - name: Build and test Linux binary under ASan and UBSan
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-asan --parallel 2
+          ctest --test-dir build-asan --output-on-failure --no-tests=error -j 3
+          rm -rf build-asan
       - name: Checkout pinned dsh-osc for v1 acceptance replay
         run: |
           rm -rf ../dsh-osc

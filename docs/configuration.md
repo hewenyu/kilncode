@@ -12,7 +12,7 @@
 
 三者默认指向 `https://2api.i6dc.com` 的 `deepseek-v4.1-flash`。审核配置独立，默认使用同一个上游模型。需要不同的审核模型时，增加一个 Profile 并修改 `roles.auditor.profile`。
 
-配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
+配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并。对象按字段覆盖，数组整体替换，`null` 删除继承的字段（项目配置仅可在全局 `trusted_workspaces` 白名单目录中增删 Profile、覆盖 `base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs` 或修改 `roles.auditor`）。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
 
 可以用 `KILNCODE_HOME` 指定独立的状态目录。`KILNCODE_BASE_URL`（或别名 `KILN_BASE_URL`）、`KILNCODE_MODEL`（或 `KILN_MODEL`）和 `KILNCODE_PROTOCOL`（或 `KILN_PROTOCOL`）调整内置默认值。当 `KILNCODE_PROTOCOL=anthropic_messages` 时，`audit` Profile 会同步切为 `anthropic_messages`。自定义模型建议用独立 Profile，避免同时改动审核模型。支持 HTTPS，上游根地址可带 `/v1`，也可用 `endpoint_path` 覆盖请求路径或用 `append_v1: false` 关闭自动补 `/v1`。仅本机服务（或 `sprite_connector` 的 `*.internal` 内网网关）可以使用 HTTP。无鉴权的本机模型可省略 `api_key_env`。
 
@@ -57,7 +57,7 @@
 ```
 
 - `scheme` 支持：`auto`（默认：Responses 或 `*_AUTH_TOKEN` / `*_BEARER_TOKEN` 环境变量用 `Authorization: Bearer`，其他 `anthropic_messages` API Key 用 `x-api-key`）、`bearer`、`x-api-key`、`header`（配合 `header` 与可选 `prefix`）、`query`（配合 `query_param`，默认 `api_key`）、`none`。
-- `auth.headers` 添加固定请求头；`auth.header_envs` 从环境变量读取敏感请求头（自动加入进程 `unsetenv` 与脱敏集合）。禁止覆盖 `Content-Type`、`Host`、`Content-Length`、`Transfer-Encoding`。
+- `auth.headers` 添加固定请求头（禁止大小写重复）；`auth.header_envs` 从环境变量读取敏感请求头（自动加入进程 `unsetenv` 与含 URL 编码形式的脱敏集合）。禁止覆盖 `Content-Type`、`Host`、`Content-Length`、`Transfer-Encoding`，且拒绝控制字符（含 `\0`）。
 - 匿名本机服务可设 `"auth": {"kind": "none"}` 或省略 `api_key_env`。
 
 ### 2. Fly.io Sprite Connectors 免密网关（`kind: "sprite_connector"`）
@@ -95,9 +95,9 @@
 }
 ```
 
-- **Sprites 2 内网网关**：默认 `http://sprite.internal/v1/gateway/<provider>/<connection_id>`（也可通过 `SPRITES_GATEWAY_URL` 覆盖）。仅在 `kind: "sprite_connector"` 下允许 `http://sprite.internal` 与 `http://*.internal`。
-- **Sprites 1 / 自动发现**：设置 `"discover": true` 或 `"base_url": "auto"` 时，自动请求 `<gateway_url>/list`（或显式 `discovery_url`）匹配 `connection_id`/`provider` 的 `gateway_base_url`。
-- 发现地址和发送模型请求共用五次尝试。发现阶段的网络故障、HTTP 429 和 5xx 会触发退避重试。发现成功后，本次推理重试时复用同一地址。其他 4xx、配置错误和用户中断直接结束。
+- **Sprites 2 内网网关**：默认 `http://sprite.internal/v1/gateway/<provider>/<connection_id>`（也可通过 `SPRITES_GATEWAY_URL` 覆盖，配置未显式指定 `gateway_url` 时优先生效）。仅在 `kind: "sprite_connector"` 下允许 `http://sprite.internal` 与 `http://*.internal`。
+- **Sprites 1 / 自动发现**：设置 `"discover": true` 或 `"base_url": "auto"` 时，自动请求 `<gateway_url>/list`（或显式 `discovery_url`，支持查询参数）匹配 `connection_id`/`provider` 的 `gateway_base_url` 或 `base_url`（不接受模糊 `"url"` 字段）。发现结果必须与 `gateway_url` 同源（`scheme + host + port`），否则拒绝附带凭证并报错。
+- 发现地址和发送模型请求共用五次尝试（支持 `Retry-After` 与抖动退避）。发现阶段的网络故障、HTTP 408/429 和 5xx（不含 501/505）会触发退避重试。发现成功后，本次推理重试时复用同一地址。其他 4xx、配置错误、响应超限和用户中断直接结束。
 - 未配置 `token_env` 时不发送 `Authorization` / `x-api-key`，避免凭证泄漏。
 
 ## 只给出上游实际接受的选项

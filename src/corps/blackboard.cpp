@@ -156,10 +156,8 @@ void Corps::receive(bool idle) {
     }
     const bool start_turn = answer.empty() && idle && kind == "instruction";
     row["operation_id"] = operation;
-    if (start_turn) {
-        row["turn_id"] = log_->seq() + 2;
-        row["through"] = through;
-    }
+    row["through"] = through;
+    if (start_turn) row["turn_id"] = log_->seq() + 2;
     log_->append("corps_msg_in", row);
     if (answer.empty() && kind == "instruction" && from != "operator") {
         auto target = start_turn ? log_->seq() + 1 : turn_id_;

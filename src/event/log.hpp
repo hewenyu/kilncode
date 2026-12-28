@@ -21,8 +21,6 @@ class Log {
         RoleKind role = RoleKind::Commander);
     ~Log();
     const Json& events() const { return events_; }
-    const std::string& actor() const { return actor_; }
-    RoleKind role() const { return role_; }
     uint64_t seq() const { return events_.size(); }
     void append(std::string type, Json payload, Json opaque = Json(nullptr),
                 const ModelProfile* used = nullptr);

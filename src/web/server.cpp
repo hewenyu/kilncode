@@ -14,15 +14,28 @@
 extern char** environ;
 namespace kilncode {
 namespace {
+constexpr int kMaxSseStreams = 16;
+
 void reply(httplib::Response& res, Json data, int status = 200) {
     res.status = status;
     res.set_content(dump(data), "application/json; charset=utf-8");
 }
+
+bool constant_time_eq(std::string_view a, std::string_view b) {
+    if (a.size() != b.size() || a.empty()) return false;
+    volatile unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    return diff == 0;
+}
+
 struct Spawned {
     pid_t pid = -1;
-    Fd err;
+    fs::path err_log;
 };
-Spawned resume_process(const fs::path& binary, const std::string& id, const fs::path& home) {
+
+Spawned resume_process(const fs::path& binary, const std::string& id, const fs::path& home,
+                       const fs::path& run_dir) {
     // -C changed cwd after Paths resolved the original relative state directory.
     auto state = "KILNCODE_HOME=" + home.string();
     std::vector<char*> envp;
@@ -30,11 +43,16 @@ Spawned resume_process(const fs::path& binary, const std::string& id, const fs::
         if (!std::string_view(*entry).starts_with("KILNCODE_HOME=")) envp.push_back(*entry);
     envp.push_back(state.data());
     envp.push_back(nullptr);
-    int err_pipe[2]{-1, -1};
-    if (pipe(err_pipe) != 0) system_error("create resume pipe");
-    Fd err_r(err_pipe[0]), err_w(err_pipe[1]);
-    fcntl(err_r.get(), F_SETFD, FD_CLOEXEC);
-    fcntl(err_r.get(), F_SETFL, O_NONBLOCK);
+    auto err_log = run_dir / (id + ".stderr.log");
+    int raw_fd = open(err_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (raw_fd < 0) system_error("open resume stderr log");
+    if (raw_fd < 3) {
+        int moved = fcntl(raw_fd, F_DUPFD_CLOEXEC, 3);
+        close(raw_fd);
+        if (moved < 0) system_error("relocate resume stderr log");
+        raw_fd = moved;
+    }
+    Fd err_fd(raw_fd);
     std::string program = binary.string();
     posix_spawn_file_actions_t actions{};
     posix_spawnattr_t attr{};
@@ -42,9 +60,7 @@ Spawned resume_process(const fs::path& binary, const std::string& id, const fs::
     posix_spawnattr_init(&attr);
     posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, err_w.get(), 2);
-    posix_spawn_file_actions_addclose(&actions, err_r.get());
-    posix_spawn_file_actions_addclose(&actions, err_w.get());
+    posix_spawn_file_actions_adddup2(&actions, err_fd.get(), 2);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
     posix_spawnattr_setpgroup(&attr, 0);
     std::vector<char*> args{program.data(), const_cast<char*>("resume"),
@@ -55,31 +71,27 @@ Spawned resume_process(const fs::path& binary, const std::string& id, const fs::
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
     if (code) throw std::system_error(code, std::generic_category(), "resume commander");
-    return {pid, std::move(err_r)};
+    return {pid, std::move(err_log)};
 }
-std::string drain_stderr(Fd& fd) {
-    std::string out;
-    char buf[1024];
-    while (fd && out.size() < 4096) {
-        auto n = ::read(fd.get(), buf, sizeof(buf));
-        if (n > 0)
-            out.append(buf, static_cast<size_t>(n));
-        else if (n < 0 && errno == EINTR)
-            continue;
-        else
-            break;
+
+std::string read_stderr_log(const fs::path& file) {
+    try {
+        return trim(slurp(file, 4096));
+    } catch (const std::exception&) {
+        return {};
     }
-    return trim(out);
 }
+
 struct Subscription {
     Fd socket;
     std::string input;
 };
+
 bool stream_events(const Paths& paths, httplib::DataSink& sink) {
     std::map<std::string, Subscription> peers;
     auto refresh = Clock::time_point{};
     auto heartbeat = Clock::time_point{};
-    const auto end = Clock::now() + std::chrono::seconds(30);
+    const auto end = Clock::now() + std::chrono::seconds(300);
     try {
         if (!sink.write(": connected\n\n", 13)) return false;
         while (!interrupted && Clock::now() < end) {
@@ -121,7 +133,16 @@ bool stream_events(const Paths& paths, httplib::DataSink& sink) {
                 if (!sink.write(": ping\n\n", 8)) return false;
                 heartbeat = Clock::now() + std::chrono::seconds(2);
             }
-            poll(nullptr, 0, 80);
+            std::vector<pollfd> fds;
+            fds.reserve(peers.size());
+            for (const auto& [id, sub] : peers) {
+                (void)id;
+                fds.push_back({sub.socket.get(), POLLIN, 0});
+            }
+            if (fds.empty())
+                poll(nullptr, 0, 200);
+            else
+                poll(fds.data(), fds.size(), 200);
         }
         sink.done();
         return true;
@@ -129,7 +150,7 @@ bool stream_events(const Paths& paths, httplib::DataSink& sink) {
         return false;
     }
 }
-}
+} // namespace
 
 int web(Settings cfg, Options options, const fs::path& program) {
     httplib::Server server;
@@ -144,6 +165,13 @@ int web(Settings cfg, Options options, const fs::path& program) {
     if (port <= 0) throw Error("cannot bind local dashboard port");
     auto address = host + ":" + std::to_string(port);
     auto token = sha256(new_id() + new_id() + new_id() + new_id());
+    std::atomic<int> active_sse{0};
+    std::mutex reap_mutex;
+    std::vector<pid_t> reap_pids;
+    auto enqueue_reap = [&](pid_t pid) {
+        std::lock_guard lock(reap_mutex);
+        reap_pids.push_back(pid);
+    };
     using Req = httplib::Request;
     using Res = httplib::Response;
     server.set_pre_routing_handler([&](const Req& req, Res& res) {
@@ -153,9 +181,18 @@ int web(Settings cfg, Options options, const fs::path& program) {
                        "default-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors "
                        "'none'; object-src 'none'; style-src 'self' 'unsafe-inline'");
         res.set_header("Referrer-Policy", "no-referrer");
-        if (req.get_header_value("Host") != address ||
-            (req.has_header("Origin") && req.get_header_value("Origin") != "http://" + address) ||
-            (req.path.starts_with("/api/") && req.get_header_value("X-Kiln-Token") != token)) {
+        const bool host_count_ok = req.get_header_value_count("Host") == 1;
+        const auto host_hdr = req.get_header_value("Host");
+        const bool host_ok = host_count_ok && (host_hdr == address || (port == 80 && host_hdr == host));
+        const bool origin_ok =
+            !req.has_header("Origin") || req.get_header_value("Origin") == "http://" + address ||
+            (port == 80 && req.get_header_value("Origin") == "http://" + host);
+        const auto fetch_site = req.get_header_value("Sec-Fetch-Site");
+        const bool fetch_ok =
+            fetch_site.empty() || fetch_site == "same-origin" || fetch_site == "none";
+        const bool auth_ok = !req.path.starts_with("/api/") ||
+                             constant_time_eq(req.get_header_value("X-Kiln-Token"), token);
+        if (!host_ok || !origin_ok || !fetch_ok || !auth_ok) {
             reply(res, {{"error", "local dashboard authorization required"}}, 403);
             return httplib::Server::HandlerResponse::Handled;
         }
@@ -178,9 +215,24 @@ int web(Settings cfg, Options options, const fs::path& program) {
         }
     });
     server.Get("/api/events", [&](const Req&, Res& res) {
-        res.set_chunked_content_provider("text/event-stream", [&](size_t, httplib::DataSink& sink) {
-            return stream_events(cfg.paths, sink);
-        });
+        int cur = active_sse.load();
+        for (;;) {
+            if (cur >= kMaxSseStreams) {
+                reply(res, {{"error", "too many concurrent event streams"}}, 429);
+                return;
+            }
+            if (active_sse.compare_exchange_weak(cur, cur + 1)) break;
+        }
+        auto guard = std::make_shared<std::atomic<bool>>(false);
+        auto release = [&, guard] {
+            if (!guard->exchange(true)) active_sse.fetch_sub(1);
+        };
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [&, release](size_t, httplib::DataSink& sink) {
+                return stream_events(cfg.paths, sink);
+            },
+            [release](bool) { release(); });
     });
     std::mutex resume_mutex;
     server.Post(R"(/api/corps/([a-zA-Z0-9_-]+))", [&](const Req& req, Res& res) {
@@ -190,33 +242,38 @@ int web(Settings cfg, Options options, const fs::path& program) {
             auto name = op.at("op").get<std::string>();
             if (name == "resume") {
                 std::lock_guard guard(resume_mutex);
-                if (find_corps(cfg.paths, id).at("online")) throw Error("corps already online");
-                auto spawned = resume_process(program, id, cfg.paths.home);
-                bool reaped = false;
+                auto existing = find_corps(cfg.paths, id, true);
+                if (existing.at("online")) throw Error("corps already online");
+                fs::path sock_dir = fs::path(existing.at("socket").get<std::string>()).parent_path();
+                auto spawned = resume_process(program, id, cfg.paths.home, sock_dir);
                 for (int i = 0; i < 60; ++i) {
                     auto row = find_corps(cfg.paths, id);
                     if (row.at("online")) {
-                        std::thread([pid = spawned.pid] {
-                            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-                            }
-                        }).detach();
+                        enqueue_reap(spawned.pid);
                         reply(res, row);
                         return;
                     }
                     int status = 0;
                     if (waitpid(spawned.pid, &status, WNOHANG) == spawned.pid) {
-                        reaped = true;
-                        auto msg = cfg.clean(drain_stderr(spawned.err));
+                        auto msg = cfg.clean(read_stderr_log(spawned.err_log));
                         throw Error(msg.empty() ? ("resume failed for " + id) : msg);
                     }
                     poll(nullptr, 0, 40);
                 }
-                if (!reaped)
-                    std::thread([pid = spawned.pid] {
-                        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-                        }
-                    }).detach();
-                auto msg = cfg.clean(drain_stderr(spawned.err));
+                // Stop timed-out resume child before returning 409 so it cannot appear as a ghost.
+                kill(-spawned.pid, SIGTERM);
+                for (int i = 0; i < 10; ++i) {
+                    if (waitpid(spawned.pid, nullptr, WNOHANG) == spawned.pid) {
+                        spawned.pid = -1;
+                        break;
+                    }
+                    poll(nullptr, 0, 15);
+                }
+                if (spawned.pid > 0) {
+                    kill(-spawned.pid, SIGKILL);
+                    enqueue_reap(spawned.pid);
+                }
+                auto msg = cfg.clean(read_stderr_log(spawned.err_log));
                 throw Error(msg.empty()
                                 ? ("resume did not start; check configuration with kilncode resume " + id)
                                 : msg);
@@ -224,7 +281,8 @@ int web(Settings cfg, Options options, const fs::path& program) {
             auto row = find_corps(cfg.paths, id);
             fs::path sock = row.at("socket").get<std::string>();
             if (name == "journal") {
-                auto p = Paths(row.at("root").get<std::string>());
+                auto p = Paths::from_space(cfg.paths.home, sock.parent_path().parent_path(),
+                                           row.value("root", std::string{}));
                 reply(res, {{"changes", journal_view(p, id, 50)}});
                 return;
             }
@@ -237,7 +295,8 @@ int web(Settings cfg, Options options, const fs::path& program) {
             if (!row.at("online")) {
                 if (name == "tail_turns") {
                     auto path = sock.parent_path().parent_path() / "sessions" / (id + ".jsonl");
-                    reply(res, {{"turns", tail_turns(lines(path), 5)}});
+                    int limit = std::clamp(op.value("limit", 5), 1, 50);
+                    reply(res, {{"turns", tail_turns(lines(path), limit)}});
                     return;
                 }
                 throw Error("corps offline");
@@ -252,9 +311,22 @@ int web(Settings cfg, Options options, const fs::path& program) {
     std::cout << "kilncode · 本机控制台\nhttp://" << address << "/#" << token << std::endl;
     std::atomic_bool done{false};
     std::thread shutdown([&] {
-        while (!done && !interrupted)
+        auto reap_all = [&](bool block) {
+            std::lock_guard lock(reap_mutex);
+            for (auto it = reap_pids.begin(); it != reap_pids.end();) {
+                auto rc = waitpid(*it, nullptr, block ? 0 : WNOHANG);
+                if (rc == *it || (rc < 0 && errno == ECHILD))
+                    it = reap_pids.erase(it);
+                else
+                    ++it;
+            }
+        };
+        while (!done && !interrupted) {
+            reap_all(false);
             poll(nullptr, 0, 100);
+        }
         if (interrupted) server.stop();
+        reap_all(false);
     });
     auto ok = server.listen_after_bind();
     done = true;

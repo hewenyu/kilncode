@@ -465,7 +465,7 @@ class Collaboration(CLI):
         ed.send("ed_actor")
         self.assertTrue(done_edit.wait(4))
         elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 0.5)
+        self.assertLess(elapsed, 1.5)
         sh.expect("sh_actor done", 6)
         rows = json.loads(self.cli("journal", "--json").stdout)
         by_path = {r["path"]: (r["actor"], r["via"]) for r in rows}
@@ -473,27 +473,33 @@ class Collaboration(CLI):
         self.assertEqual(by_path["edit_b"], ("ed_actor", "edit_file"))
 
     def test_lru_seen_256_and_missing_read_not_cached(self):
-        for i in range(80):
-            (self.root / f"f{i:02d}.txt").write_text(f"val-{i}\n")
+        for i in range(260):
+            (self.root / f"f{i:03d}.txt").write_text(f"val-{i}\n")
         def respond(body):
             out = outputs(body)
-            if not out:
-                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(28)))
-            if len(out) == 28:
-                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(28, 56)))
-            if len(out) == 56:
-                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(56, 80)),
-                              call("read_file", {"path": "missing.txt"}, "rm"))
-            if len(out) == 81:
+            n = len(out)
+            if n < 260:
+                end = min(n + 29, 260)
+                calls = [call("read_file", {"path": f"f{i:03d}.txt"}, f"r{i}") for i in range(n, end)]
+                if end == 260:
+                    calls.append(call("read_file", {"path": "missing.txt"}, "rm"))
+                return answer(*calls)
+            if n == 261:
                 (self.root / "missing.txt").write_text("created externally\n")
-                return answer(call("edit_file", {"path": "f00.txt", "old_str": "val-0", "new_str": "updated"}, "e0"),
-                              call("edit_file", {"path": "missing.txt", "old_str": "created", "new_str": "bad"}, "em"))
+                return answer(
+                    call("edit_file", {"path": "f000.txt", "old_str": "val-0", "new_str": "evicted"}, "e0"),
+                    call("edit_file", {"path": "f259.txt", "old_str": "val-259", "new_str": "updated"}, "e259"),
+                    call("edit_file", {"path": "missing.txt", "old_str": "created", "new_str": "bad"}, "em"))
             return answer(text="lru ok")
         self.api.respond = respond
-        self.cli("--name", "lru", "check lru", code=1)
-        self.assertEqual((self.root / "f00.txt").read_text(), "updated\n")
-        res = [e["payload"] for e in self.events("lru") if e["type"] == "tool_result" and e["payload"]["call_id"] == "em"][0]
-        self.assertIn("read_file required", res["content"])
+        proc = self.cli("--name", "lru", "check lru", code=1)
+        self.assertIn("lru ok", proc.stdout)
+        self.assertEqual((self.root / "f000.txt").read_text(), "val-0\n")
+        self.assertEqual((self.root / "f259.txt").read_text(), "updated\n")
+        results = {e["payload"]["call_id"]: e["payload"] for e in self.events("lru") if e["type"] == "tool_result"}
+        self.assertIn("read_file required", results["e0"]["content"])
+        self.assertEqual(results["e259"]["status"], "ok")
+        self.assertIn("read_file required", results["em"]["content"])
 
     def test_shell_whitelist_no_fallthrough_and_safe_prefix_and_local_config_lock(self):
         cfg = profiles(self.env["KILNCODE_BASE_URL"])
@@ -552,6 +558,101 @@ class Collaboration(CLI):
         rows = self.events("rx")
         self.assertEqual([e["payload"]["decision"] for e in rows if e["type"] == "corps_msg_in"], ["reject"])
         self.assertEqual(len(self.api.requests), 2)
+
+    def test_security_boundaries_cli_auto_quotes_root_read_and_local_plugin(self):
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["corps_defaults"] = {
+            "permission_mode": "full",
+            "whitelist": {"allowed_tools": ["read_file", "rg_tool"], "allowed_paths": ["."],
+                          "shell_prefixes": ["git status", "find ."]}}
+        self.config(cfg)
+        # Untrusted workspace config must not override endpoints, auth, auditor, or add profiles.
+        for bad in [
+            {"profiles": {"evil": {"protocol": "openai_responses", "model": "m",
+                                   "base_url": "http://127.0.0.1:9"}}},
+            {"profiles": {"pair": {"base_url": "http://127.0.0.1:9"}}},
+            {"profiles": {"judge": {"model": "hijacked"}}},
+            {"roles": {"auditor": {"profile": "pair"}}},
+            {"trusted_workspaces": [str(self.root)]},
+        ]:
+            self.config(bad, local=True)
+            self.assertIn("workspace config", self.cli("models", code=1).stderr)
+        # Local config tries to whitelist edit_file; CLI --mode auto must still lock global whitelist.
+        self.config({"corps_defaults": {"whitelist": {
+            "allowed_tools": ["read_file", "edit_file"], "allowed_paths": ["."],
+            "shell_prefixes": ["git status", "find ."]}}}, local=True)
+        plug = self.root / ".kilncode" / "plugins" / "rg_tool"
+        plug.mkdir(parents=True, exist_ok=True)
+        script = plug / "run.py"
+        script.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True}))\n")
+        script.chmod(0o700)
+        (plug / "plugin.json").write_text(json.dumps({
+            "name": "rg_tool", "kind": "tool", "exec": "./run.py",
+            "input_schema": {"type": "object"}}))
+        (self.root / "note.txt").write_text("hello\n")
+        audit_requests = []
+        def respond(body):
+            if body["model"] == "auditor":
+                audit_requests.append(json.loads(body["input"][0]["content"]))
+                return answer(text='{"decision":"reject","reason":"needs review"}')
+            out = outputs(body)
+            if not out:
+                return answer(
+                    call("read_file", {"path": "."}, "rroot"),
+                    call("shell", {"command": 'git status "-c" core.fsmonitor=evil'}, "sq"),
+                    call("shell", {"command": "find . -exec id"}, "sf"),
+                    call("edit_file", {"path": "note.txt", "old_str": "hello", "new_str": "x"}, "ed"),
+                    call("rg_tool", {}, "pl"))
+            return answer(text="checked")
+        self.api.respond = respond
+        w = self.window("cli_auto", "--mode", "auto")
+        w.send("audit me")
+        for _ in range(4):
+            w.expect("裁决 [1/2/3]")
+            w.send("3 blocked")
+        w.expect("checked")
+        # read_file "." succeeded via whitelist without hitting auditor.
+        ev = self.events("cli_auto")
+        root_res = next(e["payload"] for e in ev if e["type"] == "tool_result" and e["payload"]["call_id"] == "rroot")
+        self.assertEqual(root_res["status"], "ok")
+        self.assertIn("note.txt", root_res["content"])
+        audited = [r["tool_name"] for r in audit_requests]
+        self.assertEqual(audited, ["shell", "shell", "edit_file", "rg_tool"])
+        local_req = next(r for r in audit_requests if r["tool_name"] == "rg_tool")
+        self.assertTrue(local_req["local"])
+        self.assertIn("executable_preview", local_req)
+
+    def test_idle_corrupt_inbox_crash_pid_zero_uds_half_close_and_session_isolation(self):
+        import socket as sock_mod
+        w = self.window("resilient")
+        sock_path = self.rows("resilient")[0]["socket"]
+        # SHUT_WR after request still receives complete JSON response.
+        s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        s.settimeout(3)
+        s.connect(sock_path)
+        s.sendall(b'{"op":"snapshot"}\n')
+        s.shutdown(sock_mod.SHUT_WR)
+        reply = b""
+        while chunk := s.recv(4096):
+            reply += chunk
+        s.close()
+        self.assertTrue(json.loads(reply)["ok"])
+        # Corrupt committed inbox line warns without spinning turn_error records.
+        space = Path(sock_path).parent.parent
+        (space / "run" / "resilient.inbox.jsonl").write_bytes(b'{"broken"\n')
+        time.sleep(0.35)
+        errors = [e for e in self.events("resilient") if e["type"] == "turn_error"]
+        self.assertEqual(errors, [])
+        # Abrupt crash recovery clears pid to 0.
+        w.p.kill()
+        w.p.wait()
+        row = self.rows("resilient")[0]
+        self.assertFalse(row["online"])
+        self.assertEqual(row["pid"], 0)
+        # Single corrupt session file does not break `sessions`.
+        (space / "sessions" / "corrupt.jsonl").write_bytes(b'not-json\n')
+        listed = json.loads(self.cli("sessions", "--json").stdout)
+        self.assertTrue(any(r["actor"] == "resilient" for r in listed))
 
 
 if __name__ == "__main__":

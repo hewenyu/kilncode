@@ -1,17 +1,49 @@
 #include "corps/commander.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <system_error>
+
+extern char** environ;
 
 namespace kilncode {
 namespace {
 void signal_group(pid_t pid, int sig) {
     if (kill(-pid, sig) < 0 && errno == ESRCH) kill(pid, sig);
 }
+
+int relocate_high(int fd) {
+    if (fd >= 3) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) system_error("fcntl CLOEXEC");
+        return fd;
+    }
+    int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (moved < 0) system_error("relocate executor channel");
+    close(fd);
+    return moved;
+}
+
+struct SpawnGuard {
+    posix_spawn_file_actions_t actions{};
+    posix_spawnattr_t attrs{};
+    static void check(int e) {
+        if (e) throw std::system_error(e, std::generic_category(), "posix_spawn worker");
+    }
+    SpawnGuard() {
+        check(posix_spawn_file_actions_init(&actions));
+        check(posix_spawnattr_init(&attrs));
+    }
+    ~SpawnGuard() {
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attrs);
+    }
+};
 
 struct Job {
     Unit unit;
@@ -48,22 +80,182 @@ struct Job {
         if (now >= deadline + std::chrono::milliseconds(700)) signal_group(pid, SIGKILL);
     }
 };
+
 std::string folded(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
+
 std::string wave_name(uint64_t n) {
     return std::string("wave-") + (n < 10 ? "0" : "") + std::to_string(n);
 }
-void send_decision(int fd, const Json& data) {
+
+bool send_decision(Fd& link, const Json& data) noexcept {
+    if (!link) return false;
     try {
-        write_all(fd, dump(data) + "\n");
-    } catch (const std::exception&) {
-        throw Error("executor approval channel closed");
+        write_all(link.get(), dump(data) + "\n");
+        return true;
+    } catch (...) {
+        link = Fd();
+        return false;
     }
 }
+
+bool write_bootstrap(Fd& link, const std::string& payload, const Pump& pump,
+                     const std::function<bool()>& should_stop) {
+    size_t sent = 0;
+    auto deadline = Clock::now() + std::chrono::seconds(10);
+    while (link && sent < payload.size()) {
+        if (pump) pump();
+        if (should_stop && should_stop()) {
+            link = Fd();
+            return false;
+        }
+        if (Clock::now() >= deadline) {
+            link = Fd();
+            return false;
+        }
+        auto n = ::write(link.get(), payload.data() + sent, payload.size() - sent);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pfd{link.get(), POLLOUT, 0};
+            auto rc = poll(&pfd, 1, 25);
+            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                link = Fd();
+                return false;
+            }
+            continue;
+        }
+        link = Fd();
+        return false;
+    }
+    return sent == payload.size();
+}
 } // namespace
+
+int run_wave_worker(int fd) {
+    Fd channel_guard(fd);
+    nonblocking(fd);
+    std::string pending, line;
+    auto deadline = Clock::now() + std::chrono::seconds(10);
+    while (line.empty()) {
+        if (interrupted || terminating) return 130;
+        if (Clock::now() >= deadline) return 1;
+        line = read_frame(fd, pending);
+        if (!line.empty()) break;
+        pollfd pfd{fd, POLLIN, 0};
+        auto rc = poll(&pfd, 1, 25);
+        if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            line = read_frame(fd, pending);
+            if (line.empty()) return 1;
+        }
+    }
+    std::vector<std::string> fallback_secrets;
+    auto redact_fallback = [&](std::string text) {
+        for (const auto& s : fallback_secrets)
+            text = redact(std::move(text), s);
+        return text;
+    };
+    std::string actor_id;
+    try {
+        auto boot = Json::parse(line);
+        const auto home = boot.at("home").get<std::string>();
+        const auto root = boot.at("root").get<std::string>();
+        const auto permission = boot.at("permission").get<std::string>();
+        if (setenv("KILNCODE_HOME", home.c_str(), 1) != 0) system_error("set KILNCODE_HOME");
+        if (boot.contains("secrets") && boot.at("secrets").is_object()) {
+            for (const auto& [var, val] : boot.at("secrets").items()) {
+                if (val.is_string() && val.get<std::string>().size() >= 4)
+                    fallback_secrets.push_back(val.get<std::string>());
+            }
+            std::sort(fallback_secrets.begin(), fallback_secrets.end(),
+                      [](const std::string& a, const std::string& b) {
+                          return a.size() > b.size();
+                      });
+        }
+        Paths paths(root);
+        fs::current_path(paths.root);
+        Settings cfg(paths, permission);
+        if (boot.contains("secrets") && boot.at("secrets").is_object()) {
+            for (const auto& [var, val] : boot.at("secrets").items()) {
+                if (val.is_string()) cfg.secrets[var] = val.get<std::string>();
+            }
+        }
+        cfg.explicitly_cleared.clear();
+        if (boot.contains("explicitly_cleared") && boot.at("explicitly_cleared").is_array()) {
+            for (const auto& var : boot.at("explicitly_cleared")) {
+                if (var.is_string()) cfg.explicitly_cleared.insert(var.get<std::string>());
+            }
+        }
+        cfg.rebuild_secret_values();
+        fallback_secrets = cfg.secret_values;
+        for (const auto& [var, val] : cfg.secrets) {
+            (void)val;
+            unsetenv(var.c_str());
+        }
+        cfg.slots = boot.at("slots").get<int>();
+        cfg.set_permission(permission);
+        const auto commander = boot.at("commander").get<std::string>();
+        const auto commander_effort = boot.value("commander_effort", std::string{});
+        const auto& u = boot.at("unit");
+        Unit child;
+        child.name = u.at("name").get<std::string>();
+        child.actor = u.at("actor").get<std::string>();
+        actor_id = child.actor;
+        child.profile = u.at("profile").get<std::string>();
+        child.effort = u.value("effort", std::string{});
+        child.task = u.at("task").get<std::string>();
+        child.system = u.value("system", std::string{});
+        child.files = u.value("files", std::vector<std::string>{});
+        child.restricted = u.value("restricted", false);
+        if (u.contains("peers") && u.at("peers").is_array())
+            child.peers = u.at("peers").get<std::set<std::string>>();
+        if (u.contains("allowed") && u.at("allowed").is_array())
+            child.allowed = u.at("allowed").get<std::set<std::string>>();
+        child.dir = u.at("dir").get<std::string>();
+        child.turn_id = u.value("turn_id", uint64_t{});
+        child.timeout = u.value("timeout", cfg.timeout);
+        child.channel = fd;
+
+        cfg.assign("commander", commander, commander_effort);
+        cfg.assign("executor", child.profile, child.effort);
+
+        Options child_opt;
+        child_opt.id = boot.at("id").get<std::string>();
+        child_opt.session_id = boot.at("session_id").get<std::string>();
+        child_opt.permission = permission;
+        child_opt.commander = commander;
+        child_opt.commander_effort = commander_effort;
+        child_opt.executor = child.profile;
+        child_opt.executor_effort = child.effort;
+        child_opt.resume = false;
+        child_opt.headless = false;
+        child_opt.swarm = false;
+        child_opt.prompt = child.task;
+        child_opt.steps = boot.at("steps").get<int>();
+
+        Corps worker(std::move(cfg), std::move(child_opt), Fd(), child);
+        return worker.run();
+    } catch (const std::exception& e) {
+        try {
+            Json result = {{"type", "subagent_result"},
+                           {"payload",
+                            {{"ok", false},
+                             {"actor", actor_id},
+                             {"summary", redact_fallback(e.what())},
+                             {"changes", Json::array()},
+                             {"risks", {"worker exception"}}}}};
+            write_all(fd, dump(result) + "\n");
+        } catch (...) {
+        }
+        return 1;
+    }
+}
 
 Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
     auto& cfg = corps_.cfg_;
@@ -99,8 +291,14 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
         mailboxes.insert(unit.name);
         unit.task = trim(task.value("task", ""));
         if (unit.task.empty() || unit.task.size() > 32768) throw Error("invalid execution brief");
-        if (task.contains("context"))
-            unit.task += "\nRelevant context:\n" + task.value("context", "");
+        if (task.contains("context")) {
+            if (!task.at("context").is_string())
+                throw Error("execution context must be a string");
+            auto ctx = task.at("context").get<std::string>();
+            if (ctx.size() > 65536) throw Error("execution context exceeds 64 KiB");
+            unit.task += "\nRelevant context:\n" + ctx;
+        }
+        if (unit.task.size() > 128 * 1024) throw Error("execution brief exceeds 128 KiB");
         Json preset = Json::object();
         if (task.contains("preset")) {
             auto found = plugins.find(task.at("preset"), "preset");
@@ -139,6 +337,10 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
         jobs.push_back(std::move(job));
     }
     ++corps_.wave_;
+    {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
     private_dir(dir);
     private_dir(cfg.paths.sessions / (actor + ".sub"));
     meta["active_units"] = Json::array();
@@ -185,94 +387,144 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
                 break;
             }
             if (line.empty()) break;
-            auto event = Json::parse(line);
-            auto type = event.at("type").get<std::string>();
-            if (type == "group_open" || type == "group_closed") {
-                auto group = event.at("pid").get<pid_t>();
-                if (group <= 0) throw Error("invalid executor process group");
-                if (type == "group_open") {
-                    job.groups.insert(group);
-                    if (job.stopping) kill(-group, SIGTERM);
-                } else
-                    job.groups.erase(group);
-                continue;
+            try {
+                auto event = Json::parse(line);
+                auto type = event.at("type").get<std::string>();
+                if (type == "group_open" || type == "group_closed") {
+                    auto group = event.at("pid").get<pid_t>();
+                    if (group <= 0) {
+                        job.link = Fd();
+                        if (!cleanup && !job.stopping) job.cancel("invalid executor process group");
+                        break;
+                    }
+                    if (type == "group_open") {
+                        job.groups.insert(group);
+                        if (job.stopping) kill(-group, SIGTERM);
+                    } else
+                        job.groups.erase(group);
+                    continue;
+                }
+                if (cleanup) continue;
+                if (type == "unit_state") {
+                    row["status"] = event.at("status");
+                    row["context_tokens"] = event.at("context_tokens");
+                } else if (type == "approval_requested") {
+                    approvals.enqueue_external(event.at("payload"));
+                    row["status"] = "awaiting_approval";
+                } else if (type == "file_mutation") {
+                    auto file = event.at("payload").at("path").get<std::string>();
+                    corps_.changes_.insert(file);
+                    row["changes"].push_back(file);
+                } else if (type == "subagent_result") {
+                    job.result = event.at("payload");
+                    continue;
+                }
+                if (type != "approval_resolved") corps_.emit(event);
+                if (type == "approval_requested" || type == "unit_state" || type == "file_mutation")
+                    dirty = true;
+            } catch (const std::exception&) {
+                job.link = Fd();
+                if (!cleanup && !job.stopping) job.cancel("invalid executor frame");
+                break;
             }
-            if (cleanup) continue;
-            if (type == "unit_state") {
-                row["status"] = event.at("status");
-                row["context_tokens"] = event.at("context_tokens");
-            } else if (type == "approval_requested") {
-                approvals.enqueue_external(event.at("payload"));
-                row["status"] = "awaiting_approval";
-            } else if (type == "file_mutation") {
-                auto file = event.at("payload").at("path").get<std::string>();
-                corps_.changes_.insert(file);
-                row["changes"].push_back(file);
-            } else if (type == "subagent_result") {
-                job.result = event.at("payload");
-                continue;
-            }
-            if (type != "approval_resolved") corps_.emit(event);
-            if (type == "approval_requested" || type == "unit_state" || type == "file_mutation")
-                dirty = true;
         }
-        if (dirty) corps_.refresh();
+        if (dirty && !cleanup) corps_.refresh();
     };
+    const auto exe = program_path().string();
+    auto state_env = "KILNCODE_HOME=" + cfg.paths.home.string();
+    std::vector<char*> envp;
+    for (char** entry = environ; *entry; ++entry)
+        if (!std::string_view(*entry).starts_with("KILNCODE_HOME=")) envp.push_back(*entry);
+    envp.push_back(state_env.data());
+    envp.push_back(nullptr);
+    Json secrets_json = Json::object();
+    for (const auto& [var, val] : cfg.secrets)
+        secrets_json[var] = val;
+    Json cleared_json = Json::array();
+    for (const auto& var : cfg.explicitly_cleared)
+        cleared_json.push_back(var);
+
     std::cout.flush();
     std::cerr.flush();
     try {
         for (auto& job : jobs) {
             corps_.check();
-            int pair[2];
+            int pair[2]{-1, -1};
             if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
                 system_error("open executor channel");
-            job.link = Fd(pair[0]);
-            Fd peer(pair[1]);
+            job.link = Fd(relocate_high(pair[0]));
+            Fd peer(relocate_high(pair[1]));
             nonblocking(job.link.get());
-            nonblocking(peer.get());
-            pid_t pid = fork();
-            if (pid < 0) system_error("fork executor");
-            if (pid == 0) {
-                setpgid(0, 0);
-                corps_.server_->detach();
-                corps_.plugins_.detach_in_child();
-                log.reset();
-                corps_.ownership_ = Fd();
-                for (auto& other : jobs)
-                    other.link = Fd();
-                auto child = job.unit;
-                child.channel = peer.get();
-                auto config = cfg;
-                config.executor = child.profile;
-                config.executor_effort = child.effort;
-                auto child_opt = opt;
-                child_opt.resume = false;
-                child_opt.headless = false;
-                child_opt.swarm = false;
-                child_opt.prompt = child.task;
-                child_opt.steps = job.steps;
-                int rc = 1;
-                try {
-                    Corps worker(std::move(config), std::move(child_opt), Fd(), child);
-                    rc = worker.run();
-                } catch (const std::exception& e) {
-                    try {
-                        Json result = {{"type", "subagent_result"},
-                                       {"payload",
-                                        {{"ok", false},
-                                         {"actor", child.actor},
-                                         {"summary", cfg.clean(e.what())},
-                                         {"changes", Json::array()},
-                                         {"risks", {"worker exception"}}}}};
-                        write_all(peer.get(), dump(result) + "\n");
-                    } catch (...) {
-                    }
-                }
-                _exit(rc);
-            }
+            int child_fd = (peer.get() == 3) ? 4 : 3;
+            std::string fd_arg = std::to_string(child_fd);
+
+            SpawnGuard spawn_guard;
+            SpawnGuard::check(posix_spawn_file_actions_adddup2(&spawn_guard.actions, peer.get(),
+                                                               child_fd));
+            SpawnGuard::check(posix_spawn_file_actions_addopen(&spawn_guard.actions, 0, "/dev/null",
+                                                               O_RDONLY, 0));
+            SpawnGuard::check(posix_spawn_file_actions_addopen(&spawn_guard.actions, 1, "/dev/null",
+                                                               O_WRONLY, 0));
+            SpawnGuard::check(posix_spawn_file_actions_addopen(&spawn_guard.actions, 2, "/dev/null",
+                                                               O_WRONLY, 0));
+            sigset_t signals;
+            sigemptyset(&signals);
+            sigaddset(&signals, SIGPIPE);
+            sigaddset(&signals, SIGINT);
+            sigaddset(&signals, SIGTERM);
+            sigaddset(&signals, SIGHUP);
+            SpawnGuard::check(posix_spawnattr_setsigdefault(&spawn_guard.attrs, &signals));
+            SpawnGuard::check(posix_spawnattr_setflags(&spawn_guard.attrs,
+                                                       POSIX_SPAWN_SETPGROUP |
+                                                           POSIX_SPAWN_SETSIGDEF));
+            SpawnGuard::check(posix_spawnattr_setpgroup(&spawn_guard.attrs, 0));
+
+            std::vector<char*> argv{const_cast<char*>(exe.c_str()),
+                                    const_cast<char*>("--internal-worker-fd"),
+                                    const_cast<char*>(fd_arg.c_str()), nullptr};
+            pid_t pid = -1;
+            SpawnGuard::check(posix_spawn(&pid, exe.c_str(), &spawn_guard.actions,
+                                          &spawn_guard.attrs, argv.data(), envp.data()));
+            peer = Fd();
             job.pid = pid;
-            setpgid(pid, pid);
             job.deadline = Clock::now() + std::chrono::seconds(job.unit.timeout);
+
+            const auto& u = job.unit;
+            Json unit_json = {{"name", u.name},
+                              {"actor", u.actor},
+                              {"profile", u.profile},
+                              {"effort", u.effort},
+                              {"task", u.task},
+                              {"system", u.system},
+                              {"files", u.files},
+                              {"restricted", u.restricted},
+                              {"peers", u.peers},
+                              {"allowed", u.allowed ? Json(*u.allowed) : Json(nullptr)},
+                              {"dir", u.dir.string()},
+                              {"turn_id", u.turn_id},
+                              {"timeout", u.timeout}};
+            Json boot = {{"root", cfg.paths.root.string()},
+                         {"home", cfg.paths.home.string()},
+                         {"secrets", secrets_json},
+                         {"explicitly_cleared", cleared_json},
+                         {"permission", cfg.mode()},
+                         {"commander", cfg.commander},
+                         {"commander_effort", cfg.commander_effort},
+                         {"slots", cfg.slots},
+                         {"steps", job.steps},
+                         {"id", opt.id},
+                         {"session_id", opt.session_id},
+                         {"unit", unit_json}};
+            auto frame = dump(boot) + "\n";
+            if (!write_bootstrap(
+                    job.link, frame, [&] { corps_.pulse(); },
+                    [&] { return interrupted || terminating || corps_.paused_ || corps_.stop_; })) {
+                if (interrupted || terminating || corps_.paused_ || corps_.stop_) {
+                    job.cancel(corps_.paused_ ? "paused" : "interrupted");
+                } else if (!job.stopping) {
+                    job.cancel("failed to initialize executor");
+                }
+            }
         }
         size_t remaining = jobs.size();
         while (remaining) {
@@ -282,17 +534,20 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
                 if (job.pid < 0) continue;
                 auto& row = meta["active_units"][i];
                 consume(job, row);
-                if (interrupted || terminating || corps_.paused_)
+                if (interrupted || terminating || corps_.paused_ || corps_.stop_)
                     job.cancel(corps_.paused_ ? "paused" : "interrupted");
                 job.check_timeout();
-                if (job.link && !job.stopping) {
-                    for (const auto& decision : approvals.take_decisions_for(job.unit.actor))
-                        send_decision(job.link.get(), decision);
-                }
                 int status = 0;
                 auto done = waitpid(job.pid, &status, WNOHANG);
                 if (done < 0 && errno != EINTR) system_error("wait for executor");
-                if (done != job.pid) continue;
+                if (done != job.pid) {
+                    if (job.link && !job.stopping) {
+                        for (const auto& decision : approvals.take_decisions_for(job.unit.actor)) {
+                            if (!send_decision(job.link, decision)) break;
+                        }
+                    }
+                    continue;
+                }
                 job.pid = -1;
                 --remaining;
                 consume(job, row);
@@ -324,25 +579,42 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
             if (remaining) poll(nullptr, 0, 20);
         }
     } catch (...) {
-        for (auto& job : jobs)
-            job.cancel("cancelled");
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            try {
+                consume(jobs[i], meta["active_units"][i], true);
+            } catch (...) {
+            }
+            jobs[i].cancel("cancelled");
+        }
         for (size_t i = 0; i < jobs.size(); ++i) {
             auto& job = jobs[i];
             if (job.pid > 0) {
                 for (;;) {
                     auto done = waitpid(job.pid, nullptr, WNOHANG);
                     if (done == job.pid || (done < 0 && errno != EINTR)) break;
-                    consume(job, meta["active_units"][i], true);
+                    try {
+                        consume(job, meta["active_units"][i], true);
+                    } catch (...) {
+                    }
                     job.check_timeout();
                     poll(nullptr, 0, 20);
                 }
                 job.pid = -1;
-                consume(job, meta["active_units"][i], true);
+                try {
+                    consume(job, meta["active_units"][i], true);
+                } catch (...) {
+                }
             }
             job.kill_groups();
-            corps_.close_pending(job.unit.actor);
+            try {
+                corps_.close_pending(job.unit.actor);
+            } catch (...) {
+            }
         }
-        finalize();
+        try {
+            finalize();
+        } catch (...) {
+        }
         throw;
     }
     Json report = {{"wave", wave}, {"reports", Json::array()}, {"messages", Json::array()}};
@@ -359,8 +631,14 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
         else
             report["messages_omitted"] = report.value("messages_omitted", 0) + 1;
     }
+    auto encoded = encode_wave_report(report);
     finalize();
-    corps_.check();
-    return {encode_wave_report(report), ok ? "ok" : "error"};
+    // Do not throw Cancelled after finalize() has already unlinked leader.inbox.jsonl;
+    // Corps::turn checks cancellation right after committing this tool_result.
+    try {
+        corps_.pulse();
+    } catch (...) {
+    }
+    return {encoded, ok ? "ok" : "error"};
 }
 } // namespace kilncode

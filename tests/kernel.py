@@ -573,6 +573,64 @@ class Kernel(CLI):
                           if e["type"] == "user_input"], ["first\nsecond"])
         self.assertEqual(len(self.api.requests), 1)
 
+    def test_stdin_cap_flags_null_profile_redact_and_last_actor(self):
+        # Misplaced flags fail fast.
+        self.assertIn("--all", self.cli("models", "--all", code=1).stderr)
+        self.assertIn("--urgent", self.cli("models", "--urgent", code=1).stderr)
+        self.assertIn("--port", self.cli("models", "--port", "8080", code=1).stderr)
+        # Bounded stdin rejects >128 KiB before launching model calls.
+        self.assertIn("128 KiB", self.cli(input="a" * (128 * 1024 + 10), code=1).stderr)
+        self.assertEqual(self.api.requests, [])
+        # RFC 7396 null deletion removes a profile in global config.
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["profiles"]["unused"] = {"protocol": "openai_responses", "model": "m",
+                                     "base_url": self.env["KILNCODE_BASE_URL"],
+                                     "api_key_env": "KILNCODE_API_KEY"}
+        self.config(cfg)
+        cfg["profiles"]["unused"] = None
+        self.config(cfg)
+        self.cli("models")
+        # Redact secret spanning the 1000-byte timeout tail boundary.
+        secret = "tok-boundary-secret-123456"
+        env = {**self.env, "KILNCODE_API_KEY": secret}
+        pad = 1000 - 10
+        self.sequence(answer(call("shell", {"command": f"python3 -c 'import sys,time; sys.stdout.write(\"x\"*{pad}+\"{secret}\"); sys.stdout.flush(); time.sleep(5)'",
+                                            "timeout_sec": 1})),
+                      answer(text="ok"))
+        self.cli("--name", "clipsec", "check timeout", env=env, code=1)
+        self.assertNotIn(secret, self.cli("show", "clipsec", "--json", env=env).stdout)
+        self.assertNotIn(secret[:12], self.cli("show", "clipsec", "--json", env=env).stdout)
+        # Literal corps named "last" resolves to itself instead of a newer corps.
+        self.sequence(answer(text="from last"), answer(text="from newer"))
+        self.cli("--name", "last", "first")
+        self.cli("--name", "newer", "second")
+        last_ev = json.loads("[" + ",".join(self.cli("show", "last", "--json").stdout.splitlines()) + "]")
+        self.assertEqual(last_ev[0]["corps_id"], "last")
+
+    def test_trailing_slash_home_utf8_compaction_and_completed_goal_order(self):
+        # Trailing slash on non-existent KILNCODE_HOME must create 0700 dir instead of 0755 self-lock.
+        slash_home = str(self.base / "new-slash-home") + "/"
+        self.cli("--name", "slash", "hi", env={**self.env, "KILNCODE_HOME": slash_home})
+        self.assertEqual((self.base / "new-slash-home").stat().st_mode & 0o777, 0o700)
+        # CJK error tail compaction stays valid UTF-8 and completed goal stays chronological.
+        self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
+        cjk_err = "中" * 300 + "结尾错误"
+        self.sequence(
+            answer(call("shell", {"command": f"python3 -c 'import sys; sys.stdout.write(\"{cjk_err}\"); sys.exit(1)'"})),
+            dict(answer(text="已处理第一轮任务"), usage={"input_tokens": 7000, "output_tokens": 100}),
+            answer(text="第二轮完成"))
+        self.cli("--name", "cjk", "第一轮删除临时文件", code=1)
+        events = self.events("cjk")
+        comp = next(e for e in events if e["type"] == "compaction")
+        self.assertTrue(comp["payload"].get("goal_completed"))
+        self.assertNotIn("\ufffd", comp["payload"]["summary"])
+        self.cli("resume", "cjk", "第二轮任务")
+        inputs = [i["content"] for i in self.api.requests[-1][2]["input"] if i.get("role") == "user"]
+        self.assertEqual(inputs[-1], "第二轮任务")
+        self.assertFalse(any(c == "第一轮删除临时文件" for c in inputs))
+        self.assertIn("第一轮删除临时文件", inputs[0])
+        self.assertLess(inputs[0].index("Goal: 第一轮删除临时文件"), inputs[0].index("Answer: 已处理第一轮任务"))
+
     def test_case_insensitive_private_paths_and_canonical_edits(self):
         (self.root / ".env").write_text("SECRET_TOKEN=never-leak\n")
         (self.root / ".env.prod").write_text("PROD_TOKEN=never-leak\n")

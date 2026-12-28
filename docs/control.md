@@ -36,8 +36,8 @@ kilncode rpc ci '{"op":"control","action":"resume"}'
 
 - `snapshot` 含 `routing`、`candidates`、`context`、`territory`、`active_units`、`last_units`、`changes` 和 `pending_approvals`。非法档位的 UDS 错误对象包含 `available_levels`。
 - 同一 `session_id` 内按 `revision` 比较快照新旧。每次刷新都会递增，即使日志序号和毫秒时间戳都未变化。控制台用列表确认代号对应的会话，丢弃较旧的状态和上一会话迟到的推送。
-- `text_delta.attempt` 从 1 开始。收到指挥官的 `upstream_retry` 后丢弃本次显示的草稿，再从下一次尝试接收片段。
-- `control` 支持 `pause`、`resume`、`abort_tool`。`shutdown` 只适用于后台兵团。已关闭的兵团需要 `kilncode resume <代号>`。关闭后仍可以 `send` 投递离线消息。
+- `subscribe` 除日志事件外还会推送 `state`、`offline`、`unit_state`、`urgent` 和 `blackboard` 控制事件。`text_delta` 含 `turn_id` 与从 1 开始的 `attempt`；收到指挥官的 `upstream_retry` 后丢弃本次显示的草稿，再从下一次尝试接收片段。
+- `control` 支持 `pause`、`resume`、`abort_tool`。`shutdown` 只适用于后台兵团。已关闭的兵团需要 `kilncode resume <代号>`。关闭后仍可以 `send` 投递离线消息。交互终端支持 `/quit` 与 `/exit` 退出。
 - `send_msg` 含 `from`、`content`、`priority` 和可选 `kind`。优先级为 `normal` 或 `urgent`。默认 `instruction` 会进入收件方的审核与任务循环，`note` 仅提供上下文，`reply` 用 `in_reply_to` 关联原始请求。发送方名称用于协作寻址，同一系统用户下的进程彼此信任。
 - `approval_requested` 的 `payload` 包含 `approval_id`、执行者、参数、目标和审核原因。取最新快照中的编号发 `{"op":"resolve_approval","approval_id":"…","decision":"reject","note":"请缩小范围"}`。裁决可为 `allow_once`、`allow_and_whitelist`、`reject`。第一份有效裁决生效，重复提交返回错误。
 
@@ -58,4 +58,4 @@ with socket.socket(socket.AF_UNIX) as client:
 
 运行 `kilncode ui`，或指定 `--port 8321`。服务只监听 IPv4 环回地址，随机生成访问凭据。网址片段不会发给 HTTP 服务，页面读取后将其移入当前标签页的会话存储并清除网址片段。请使用启动时的完整链接。
 
-控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。所有 API 请求要带 `X-Kiln-Token`。网页还支持 `journal`、`board`、`resume`，以及对历史兵团的 `tail_turns`。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程。通过 `-C` 从其他目录启动时，后台进程继承解析后的绝对状态目录。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。
+控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。服务校验唯一 `Host`、`Origin`、`Sec-Fetch-Site`（仅接受缺省、`same-origin` 或 `none`），所有 API 请求使用常量时间比对 `X-Kiln-Token`。`/api/events` 同时最多允许 16 条并发 SSE 流（超出返回 HTTP `429`），多标签页通过 Web Locks 与 `BroadcastChannel` 共享单条连接以免耗尽浏览器连接或服务端线程。网页还支持 `journal`（按兵团真实工作区路径解析，兼容 `-C` 与相对 `KILNCODE_HOME`）、`board`、`resume`，以及对历史兵团的 `tail_turns`（`limit` 限 `1..50`）。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程，并将标准错误重定向至 `run/<代号>.stderr.log` 以便排查启动失败；启动超时会终止并回收子进程组。通过 `-C` 从其他目录启动时，后台进程继承解析后的绝对状态目录。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。

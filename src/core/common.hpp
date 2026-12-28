@@ -17,7 +17,9 @@ using Events = std::vector<Json>;
 using TextSink = std::function<void(std::string_view)>;
 using Error = std::runtime_error;
 struct TransportError : Error {
-    using Error::Error;
+    int retry_after_ms = 0;
+    explicit TransportError(const std::string& msg, int retry_after = 0)
+        : Error(msg), retry_after_ms(retry_after) {}
 };
 struct Cancelled : Error {
     using Error::Error;
@@ -68,6 +70,7 @@ constexpr size_t output_limit = 24 * 1024;
 std::string timestamp();
 std::string new_id();
 void private_dir(const fs::path& path);
+void sync_parent(const fs::path& path);
 std::string trim(std::string_view text);
 std::string printable(std::string_view text);
 std::string clip(std::string_view text, size_t limit = output_limit);

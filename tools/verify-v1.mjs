@@ -14,8 +14,8 @@ const original = "const PROJECT = '.github/acceptance.json'"
 const versioned = "const PROJECT = '.github/acceptance-v1.json'"
 if (!source.includes(original)) throw Error('Cannot select the v1 project ledger')
 if (process.argv.length !== 3) throw Error('Usage: node tools/verify-v1.mjs <base-commit>')
-// A regression command can run an entire CTest suite. Use its 120 s ceiling on macOS.
-const timeout = process.platform === 'darwin' ? '120000' : '60000'
+// A regression command can run an entire CTest suite. Match CTest's 120 s ceiling on all platforms.
+const timeout = '120000'
 const result = spawnSync(process.execPath, [
   '--input-type=module', '-', '--project', '--base', process.argv[2], '--timeout-ms', timeout, '--json',
 ], { input: source.replace(original, versioned), stdio: ['pipe', 'inherit', 'inherit'] })

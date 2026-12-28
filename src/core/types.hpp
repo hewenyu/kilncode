@@ -12,7 +12,7 @@ using Clock = std::chrono::steady_clock;
 using Pump = std::function<void()>;
 enum class PermissionMode { Full, Auto };
 enum class RoleKind { Commander, Executor, Auditor };
-enum class CorpsState { Idle, Thinking, ToolRunning, Auditing, AwaitingApproval, Paused, Halted };
+enum class CorpsState { Idle, Thinking, ToolRunning, Auditing, AwaitingApproval, Halted };
 
 struct InvalidEffort : Error {
     Json available;
@@ -37,7 +37,7 @@ struct ReasoningSchema {
 };
 
 struct ModelProfile {
-    std::string name, model, base_url, api_key_env;
+    std::string name, model, base_url;
     AuthSpec auth;
     ProtocolKind protocol = ProtocolKind::OpenAIResponses;
     uint32_t context_limit = 200000;
@@ -57,7 +57,10 @@ struct ModelProfile {
 
 struct Paths {
     fs::path root, home, space, run, sessions;
+    Paths() = default;
     explicit Paths(const fs::path& dir);
+    static Paths from_space(const fs::path& home, const fs::path& space,
+                            const fs::path& root_hint = {});
     void init() const;
     fs::path meta(const std::string& id) const { return run / (id + ".meta.json"); }
     fs::path socket(const std::string& id) const { return run / (id + ".sock"); }
@@ -75,7 +78,7 @@ struct Settings {
     PermissionMode permission = PermissionMode::Full;
     int slots = 4, unit_turns = 25, timeout = 300, attempts = 5, base_delay = 1000,
         max_delay = 16000;
-    explicit Settings(Paths p);
+    explicit Settings(Paths p, std::string cli_permission = {});
     const ModelProfile& select(const std::string& role, const std::string& name) const;
     void assign(const std::string& role, const std::string& name, std::string effort = {});
     void choose(const std::string& role, const std::string& name, std::string effort = {});
@@ -87,6 +90,7 @@ struct Settings {
     TransportOptions wire(const ModelProfile& profile, const Pump& pump = {}) const;
     std::string clean(std::string text) const;
     void scrub(Json& value) const;
+    void rebuild_secret_values();
     std::string mode() const { return permission == PermissionMode::Full ? "full" : "auto"; }
 };
 
@@ -112,6 +116,7 @@ struct Unit {
 };
 
 int64_t now_ms();
+fs::path program_path();
 Json effort_options(const ModelProfile& profile);
 ModelProfile with_effort(ModelProfile profile, const std::string& effort);
 std::string env(const std::string& key, std::string fallback = {});

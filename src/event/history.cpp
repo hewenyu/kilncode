@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <iostream>
+#include <poll.h>
 #include <sstream>
 #include <sys/file.h>
 
@@ -15,16 +16,20 @@ Json session_files(const Paths& paths) {
     if (!fs::exists(paths.sessions)) return result;
     for (const auto& f : fs::recursive_directory_iterator(paths.sessions)) {
         if (!f.is_regular_file() || f.is_symlink() || f.path().extension() != ".jsonl") continue;
-        uint64_t offset = 0;
-        auto headers = lines(f.path(), offset, 1);
-        if (headers.empty()) continue;
-        auto& row = headers[0];
-        if (!row.contains("actor")) continue;
-        result.push_back({{"actor", row.at("actor")},
-                          {"corps_id", row.at("corps_id")},
-                          {"start", row.at("ts_ms")},
-                          {"file", f.path().string()},
-                          {"mtime", f.last_write_time().time_since_epoch().count()}});
+        try {
+            uint64_t offset = 0;
+            auto headers = lines(f.path(), offset, 1);
+            if (headers.empty()) continue;
+            auto& row = headers[0];
+            if (!row.contains("actor")) continue;
+            result.push_back({{"actor", row.at("actor")},
+                              {"corps_id", row.at("corps_id")},
+                              {"start", row.at("ts_ms")},
+                              {"file", f.path().string()},
+                              {"mtime", f.last_write_time().time_since_epoch().count()}});
+        } catch (const std::exception&) {
+            continue;
+        }
     }
     std::sort(result.begin(), result.end(),
               [](auto& a, auto& b) { return a.at("mtime") > b.at("mtime"); });
@@ -39,10 +44,15 @@ void print(const Json& data, bool json) {
             std::cout << dump(item) << "\n";
 }
 Json resolve(const Paths& p, const std::string& actor) {
-    for (const auto& file : session_files(p)) {
-        if (file.at("actor") == actor ||
-            (actor == "last" && file.at("actor") == file.at("corps_id")))
-            return lines(file.at("file").get<std::string>());
+    auto files = session_files(p);
+    for (const auto& file : files) {
+        if (file.at("actor") == actor) return lines(file.at("file").get<std::string>());
+    }
+    if (actor == "last") {
+        for (const auto& file : files) {
+            if (file.at("actor") == file.at("corps_id"))
+                return lines(file.at("file").get<std::string>());
+        }
     }
     throw Error("session not found in this workspace: " + actor);
 }
@@ -111,6 +121,85 @@ void remove_log(const fs::path& path) {
     }
     fs::remove(path);
 }
+void remove_wave_dirs(const fs::path& run, const std::string& cid) {
+    if (!fs::is_directory(run)) return;
+    const std::string prefix = cid + ".wave-";
+    for (const auto& entry : fs::directory_iterator(run)) {
+        if (entry.is_symlink() || !entry.is_directory()) continue;
+        if (entry.path().filename().string().starts_with(prefix)) fs::remove_all(entry.path());
+    }
+}
+bool is_hex64(std::string_view s) {
+    return s.size() == 64 &&
+           s.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+void gc_objects(const Paths& paths) {
+    auto objects = paths.space / "objects";
+    if (!fs::is_directory(objects) || fs::is_symlink(objects)) return;
+    auto journal_lock = lock_file(paths.run / "journal.lock", LOCK_EX | LOCK_NB);
+    if (!journal_lock) return;
+    if (fs::exists(paths.space / "file_journal.pending")) return;
+    std::set<std::string> live_sessions;
+    if (fs::is_directory(paths.run)) {
+        for (const auto& entry : fs::directory_iterator(paths.run)) {
+            if (entry.is_symlink()) continue;
+            auto name = entry.path().filename().string();
+            if (name.ends_with(".lock") && name != "journal.lock" && name != "scan.lock") {
+                if (!lock_file(entry.path(), LOCK_EX | LOCK_NB)) return;
+            }
+            if (name.ends_with(".meta.json")) {
+                try {
+                    auto meta = load_json(entry.path());
+                    auto sid = meta.value("session_id", std::string{});
+                    if (!sid.empty()) live_sessions.insert(sid);
+                } catch (...) {
+                    return;
+                }
+            }
+        }
+    }
+    if (fs::is_directory(paths.sessions)) {
+        for (const auto& entry : fs::directory_iterator(paths.sessions)) {
+            if (entry.is_symlink() || !entry.is_regular_file() ||
+                entry.path().extension() != ".jsonl")
+                continue;
+            try {
+                uint64_t offset = 0;
+                auto head = lines(entry.path(), offset, 1);
+                if (!head.empty() && head[0].contains("payload") &&
+                    head[0]["payload"].is_object()) {
+                    auto sid = head[0]["payload"].value("session_id", std::string{});
+                    if (!sid.empty()) live_sessions.insert(sid);
+                }
+            } catch (...) {
+                return;
+            }
+        }
+    }
+    std::set<std::string> keep;
+    try {
+        for (const auto& row : lines(paths.space / "file_journal.jsonl")) {
+            auto sid = row.value("session_id", std::string{});
+            auto actor = row.value("actor", std::string{});
+            if (!sid.empty() && !live_sessions.contains(sid) && actor != "operator") continue;
+            for (const char* key : {"before_hash", "after_hash"}) {
+                if (row.contains(key) && row.at(key).is_string()) {
+                    auto h = row.at(key).get<std::string>();
+                    if (is_hex64(h)) keep.insert(std::move(h));
+                }
+            }
+        }
+    } catch (...) {
+        return;
+    }
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(objects, ec)) {
+        if (ec) break;
+        if (entry.is_symlink() || !entry.is_regular_file()) continue;
+        auto name = entry.path().filename().string();
+        if (is_hex64(name) && !keep.contains(name)) fs::remove(entry.path(), ec);
+    }
+}
 }
 int history(const Settings& cfg, const Options& opt) {
     const auto& cmd = opt.command;
@@ -120,14 +209,21 @@ int history(const Settings& cfg, const Options& opt) {
         if (args.size() > 1) throw Error("use kilncode clean [corps_id]");
         if (!id.empty()) check_id(id);
         Json removed = Json::array();
+        std::set<std::string> seen;
         const auto& paths = cfg.paths;
-        if (fs::is_directory(paths.run)) {
+        if (fs::is_directory(paths.run) || fs::is_directory(paths.sessions)) {
             // Match start()'s lock order. No name can be reused between discovery and removal.
             auto names = lock_file(paths.home / "workspaces" / ".names.lock", LOCK_EX);
             for (const auto& row : discover(paths, false)) {
                 auto cid = row.at("corps_id").get<std::string>();
+                seen.insert(cid);
                 if (!id.empty() && cid != id) continue;
-                auto owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
+                Fd owner;
+                for (int attempt = 0; attempt < (row.value("online", false) ? 1 : 5); ++attempt) {
+                    owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
+                    if (owner) break;
+                    poll(nullptr, 0, 15);
+                }
                 if (!owner || row.value("online", false)) {
                     if (!id.empty()) throw Error("cannot clean an online corps: " + id);
                     continue;
@@ -135,11 +231,43 @@ int history(const Settings& cfg, const Options& opt) {
                 // Never unlink the lock inode. Keep the discovery record until cleanup succeeds.
                 for (const char* ext : {".sock", ".whitelist.json", ".policy.lock"})
                     fs::remove(paths.run / (cid + ext));
+                remove_wave_dirs(paths.run, cid);
                 remove_log(paths.run / (cid + ".inbox.jsonl"));
                 fs::remove_all(paths.sessions / (cid + ".sub"));
                 remove_log(paths.sessions / (cid + ".jsonl"));
                 if (fs::remove(paths.meta(cid))) removed.push_back(cid);
             }
+            if (fs::is_directory(paths.sessions)) {
+                for (const auto& entry : fs::directory_iterator(paths.sessions)) {
+                    if (entry.is_symlink() || !entry.is_regular_file() ||
+                        entry.path().extension() != ".jsonl")
+                        continue;
+                    auto cid = entry.path().stem().string();
+                    if (!identifier(cid) || seen.contains(cid)) continue;
+                    if (!id.empty() && cid != id) continue;
+                    if (fs::exists(paths.meta(cid))) continue;
+                    Fd owner;
+                    if (fs::is_directory(paths.run)) {
+                        for (int attempt = 0; attempt < 5; ++attempt) {
+                            owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
+                            if (owner) break;
+                            poll(nullptr, 0, 15);
+                        }
+                        if (!owner) {
+                            if (!id.empty()) throw Error("cannot clean an online corps: " + id);
+                            continue;
+                        }
+                        for (const char* ext : {".sock", ".whitelist.json", ".policy.lock"})
+                            fs::remove(paths.run / (cid + ext));
+                        remove_wave_dirs(paths.run, cid);
+                        remove_log(paths.run / (cid + ".inbox.jsonl"));
+                    }
+                    fs::remove_all(paths.sessions / (cid + ".sub"));
+                    remove_log(entry.path());
+                    removed.push_back(cid);
+                }
+            }
+            if (!removed.empty()) gc_objects(paths);
         }
         if (!id.empty() && removed.empty()) throw Error("unknown corps: " + id);
         if (opt.json)
