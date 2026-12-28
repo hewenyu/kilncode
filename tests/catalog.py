@@ -2,7 +2,7 @@
 import json
 import os
 import unittest
-from support import CLI, KEY, Window
+from support import CLI, KEY, Window, answer, call, outputs
 
 
 class Catalog(CLI):
@@ -120,6 +120,82 @@ roles:
         self.assertNotIn(temporary, self.file.read_text())
         self.cli("--model", "model-2", "next")
         self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer " + KEY)
+
+    def session_worker(self, name):
+        win = self.window(name)
+        win.send("/provider")
+        for prompt, value in [("选择 API 提供商", "更新"), ("输入 API 密钥", "mock-worker-session"),
+                              ("密钥保存方式", "仅本次"), ("本次会话已设置", "/window"),
+                              ("上下文窗口", "512K"), ("自动压缩比例", "80%"),
+                              ("应用范围", "仅本次")]:
+            win.expect(prompt)
+            win.send(value)
+        win.expect("仅本次会话")
+        win.expect(name + " ›")
+        return win
+
+    def run_worker(self, win):
+        def reply(body):
+            if "messages" in body:
+                return {"type": "message", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "worker checked"}]}
+            if "spawn_unit" in {tool["name"] for tool in body["tools"]} and not outputs(body):
+                return answer(call("spawn_unit", {"task": "check worker settings"}))
+            return answer(text="worker checked")
+        self.api.requests.clear()
+        self.api.respond = reply
+        win.send("/swarm check")
+        win.expect("spawn_unit")
+        win.expect(win.name + " ›")
+        win.exit()
+        return next(e["payload"] for e in self.events(win.name) if e["type"] == "subagent_result")
+
+    def test_worker_inherits_session_provider_key_and_profile_window(self):
+        original = self.file.read_text()
+        for name, source, separate in [("env", "api_key_env: KILNCODE_API_KEY", False),
+                                       ("missing", "api_key_env: KILNCODE_TEST_MISSING", False),
+                                       ("anonymous", "", True), ("saved", f'api_key: "{KEY}"', False)]:
+            with self.subTest(name=name):
+                config = original.replace(f'api_key: "{KEY}"', source)
+                if separate:
+                    other = "  other: {model: model-2, provider: lab, compact_ratio: 0.65}"
+                    config = config.replace("roles:", other + "\nroles:")
+                    config = config.replace("executor: {default: lead", "executor: {default: other")
+                self.file.write_text(config)
+                report = self.run_worker(self.session_worker(name))
+                self.assertTrue(report["ok"], report)
+                self.assertEqual(self.file.read_text(), config)
+                self.assertEqual([h.get("Authorization") for _, h, _ in self.api.requests],
+                                 ["Bearer mock-worker-session"] * 3)
+                requests = [e["payload"] for e in self.events(name + "/wave-01/unit-1")
+                            if e["type"] == "model_request"]
+                self.assertEqual([(r["context_limit"], r["compact_ratio"]) for r in requests],
+                                 [(128000, 0.65) if separate else (512000, 0.8)])
+        for path in self.home.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"mock-worker-session", path.read_bytes(), path)
+
+    def test_worker_rejects_changed_provider_target_before_request(self):
+        original = self.file.read_text()
+        messages = original.replace("responses", "messages").replace(", default_reasoning: high", "")
+        for name, changed in [("url", original.replace("/gateway/", "/changed/")),
+                              ("endpoint", original.replace("model: ", "endpoint_path: /other, model: ")),
+                              ("model", original.replace("model-1", "model-2")),
+                              ("profile", original.replace("lead", "other")),
+                              ("protocol", messages.replace(", default_reasoning: low", "")),
+                              ("provider", original.replace("lab", "other"))]:
+            with self.subTest(name=name):
+                self.file.write_text(original)
+                win = self.session_worker(name)
+                self.file.write_text(changed)
+                report = self.run_worker(win)
+                self.assertFalse(report["ok"], report)
+                self.assertIn("配置已变更", report["summary"])
+                # Only the commander can dispatch and read the failed worker report.
+                self.assertEqual([path for path, _, _ in self.api.requests], ["/gateway/v1/responses"] * 2)
+                for _, _, body in self.api.requests:
+                    self.assertIn("spawn_unit", {tool["name"] for tool in body["tools"]})
+                self.assertEqual(self.file.read_text(), changed)
 
     def test_changed_connection_rejects_a_pending_addition(self):
         win = self.models()
