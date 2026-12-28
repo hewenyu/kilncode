@@ -2,13 +2,14 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import time
 import unittest
 
-from support import CLI, answer, call, outputs
+from support import BIN, CLI, answer, call, outputs
 import extensions
 
 
@@ -276,6 +277,23 @@ print(json.dumps("done"))""", harness={"mutates_files": False})
 #include <dlfcn.h>
 #endif
 
+static char **filter_envp(char *const envp[]) {
+    if (!envp) return NULL;
+    size_t count = 0;
+    while (envp[count]) ++count;
+    char **out = (char **)malloc((count + 1) * sizeof(char *));
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0 ||
+            strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0)
+            continue;
+        out[j++] = envp[i];
+    }
+    out[j] = NULL;
+    return out;
+}
+
 static int spawn_impl(
     int (*real_fn)(pid_t *, const char *, const posix_spawn_file_actions_t *,
                    const posix_spawnattr_t *, char *const[], char *const[]),
@@ -285,14 +303,21 @@ static int spawn_impl(
     const char *marker = getenv("KILN_TEST_ROGUE_MARKER");
     if (script && marker && argv && argv[1] &&
         strcmp(argv[1], "--internal-worker-fd") == 0 && argv[2]) {
+        char **clean_env = filter_envp(envp);
+        char *const *use_env = clean_env ? clean_env : envp;
+        int rc;
         int mfd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
         if (mfd >= 0) {
             close(mfd);
             const char *py = getenv("KILN_TEST_PYTHON");
             if (!py || !*py) py = "/usr/bin/python3";
             char *new_argv[] = {(char *)py, (char *)script, argv[2], NULL};
-            return real_fn(pid, py, fa, attr, new_argv, envp);
+            rc = real_fn(pid, py, fa, attr, new_argv, use_env);
+        } else {
+            rc = real_fn(pid, path, fa, attr, argv, use_env);
         }
+        free(clean_env);
+        return rc;
     }
     return real_fn(pid, path, fa, attr, argv, envp);
 }
@@ -353,8 +378,20 @@ int posix_spawn(pid_t *pid, const char *path,
         )
         saved_env = dict(self.env)
         try:
-            preload_var = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
-            self.env[preload_var] = str(lib)
+            if sys.platform == "darwin":
+                self.env["DYLD_INSERT_LIBRARIES"] = str(lib)
+            else:
+                asan_path = None
+                try:
+                    ldd_out = subprocess.check_output(
+                        ["ldd", BIN], text=True, stderr=subprocess.DEVNULL
+                    )
+                    m = re.search(r"=>\s*(\S*libasan\.so\S*)", ldd_out)
+                    if m:
+                        asan_path = m.group(1)
+                except Exception:
+                    pass
+                self.env["LD_PRELOAD"] = f"{asan_path}:{lib}" if asan_path else str(lib)
             self.env["KILN_TEST_ROGUE_SCRIPT"] = str(script)
             self.env["KILN_TEST_ROGUE_MARKER"] = str(marker)
             self.env["KILN_TEST_PYTHON"] = sys.executable
