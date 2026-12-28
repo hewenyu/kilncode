@@ -1,6 +1,7 @@
 """Check the embedded dashboard over loopback with real socket-backed commanders."""
 import http.client
 import json
+import os
 import subprocess
 import unittest
 import urllib.parse
@@ -12,18 +13,24 @@ class Console(CLI):
     def setUp(self):
         super().setUp()
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
-        self.web = subprocess.Popen([BIN, "ui"], cwd=self.root, env=self.env, text=True,
+        self.start_web(self.root, self.home)
+
+    def start_web(self, cwd, home):
+        args = [BIN, "ui"] if cwd == self.root and home == self.home else [BIN, "-C", str(self.root), "ui"]
+        self.web = subprocess.Popen(args, cwd=cwd,
+                                    env={**self.env, "KILNCODE_HOME": str(home)}, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(self.stop_web)
+        self.addCleanup(self.stop_web, self.web)
         self.web.stdout.readline()
         url = urllib.parse.urlsplit(self.web.stdout.readline().strip())
         self.assertEqual(url.hostname, "127.0.0.1")
         self.address, self.token = url.netloc, url.fragment
         self.assertGreaterEqual(len(self.token), 32)
 
-    def stop_web(self):
-        self.web.terminate()
-        self.web.communicate(timeout=6)
+    def stop_web(self, web):
+        if web.poll() is None:
+            web.terminate()
+        web.communicate(timeout=6)
 
     def fetch(self, path, data=None, status=200, headers=None):
         conn = http.client.HTTPConnection(self.address, timeout=8)
@@ -119,6 +126,31 @@ class Console(CLI):
         # Control plane remains responsive despite 10 active SSE streams (ThreadPool(32)).
         corps = self.fetch("/api/corps")["corps"]
         self.assertEqual(corps[0]["corps_id"], "multi")
+
+    def test_resume_uses_original_home_across_directory_changes(self):
+        self.cli("--name", "ci", "first")
+        self.addCleanup(self.close_headless)
+        original = self.rows("ci")[0]["session_id"]
+        for cwd in (self.base, self.root):
+            for home in (os.path.relpath(self.home, cwd), self.home):
+                with self.subTest(cwd=cwd, home=home):
+                    self.stop_web(self.web)
+                    self.start_web(cwd, home)
+                    self.assertEqual(self.fetch("/api/corps")["corps"][0]["session_id"], original)
+                    api = "/api/corps/ci"
+                    self.assertEqual(self.fetch(api, {"op": "resume"})["session_id"], original)
+                    self.fetch(api, {"op": "control", "action": "shutdown"})
+                    self.wait(lambda: not self.rows("ci")[0]["online"])
+                    self.assertFalse(self.fetch("/api/corps")["corps"][0]["online"])
+
+    def test_revision_orders_refreshes_without_new_log_events(self):
+        self.window("watch")
+        first = self.rpc("watch")
+        self.rpc("watch", "control", action="pause")
+        paused = self.rpc("watch")
+        self.assertEqual(first["seq"], paused["seq"])
+        self.assertGreater(paused.get("revision", 0), first.get("revision", 0))
+        self.assertEqual(paused["revision"], self.fetch("/api/corps")["corps"][0]["revision"])
 
 
 if __name__ == "__main__":

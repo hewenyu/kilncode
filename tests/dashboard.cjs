@@ -3,6 +3,58 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const {chromium} = require("playwright");
 
+// Use a real embedded page and snapshot, controlling only the arrival order.
+async function streamOrdering(browser) {
+  const page = await browser.newPage();
+  await page.addInitScript(() => {
+    const request = window.fetch;
+    window.fetch = (url, init) => url === "/api/events" ? new Promise(() => {}) : request(url, init);
+    window.setInterval = () => 0;
+  });
+  await page.goto(process.env.DASHBOARD_URL);
+  await page.waitForSelector("#title .state");
+  const observed = await page.evaluate(async () => {
+    const first = {...current(), status:"idle", revision:(current().revision || 0) + 10};
+    const id = first.corps_id;
+    const push = row => event({type:"state",corps_id:id,status:row.status,snapshot:row});
+    const stream = e => event({corps_id:id,actor:id,...e});
+    const list = row => new Response(JSON.stringify({root:row.root,corps:[row]}));
+    const get = window.fetch;
+    let release;
+    window.fetch = (url, init) => url === "/api/corps"
+      ? new Promise(resolve => { release = row => resolve(list(row)); }) : get(url,init);
+    // Several transitions within the same millisecond and without new log rows.
+    const paused = {...first, status:"paused", revision:first.revision + 1};
+    const thinking = {...first, status:"thinking", revision:first.revision + 2};
+    const initial = refresh();
+    release(first);
+    await initial;
+    const pending = refresh();
+    push(paused);
+    release(first);
+    await pending;
+    const afterList = [document.querySelector("#title .state").textContent,
+                       document.querySelector(".peer i.dot").title];
+    push(thinking);
+    push(paused);
+    const afterEvent = current().status;
+    push(thinking);
+    stream({type:"text_delta",attempt:1,text:"discarded"});
+    stream({type:"upstream_retry",payload:{attempt:1}});
+    const cleared = !document.querySelector(".stream");
+    stream({type:"text_delta",attempt:2,text:"valid"});
+    const delta = document.querySelector(".stream p").textContent;
+    const later = refresh();
+    release({...first,session_id:"replacement",revision:1});
+    await later;
+    push(thinking);
+    return {afterList,afterEvent,cleared,delta,replacement:current().session_id};
+  });
+  await page.close();
+  assert.deepEqual(observed, {afterList:["已暂停","已暂停"],afterEvent:"thinking",
+                              cleared:true,delta:"valid",replacement:"replacement"});
+}
+
 async function run() {
   const errors = [];
   const browser = await chromium.launch({
@@ -10,6 +62,7 @@ async function run() {
     args: ["--disable-dev-shm-usage"]
   });
   try {
+    await streamOrdering(browser);
     const page = await browser.newPage({viewport: {width: 1450, height: 960}});
     page.setDefaultTimeout(5000);
     page.on("pageerror", error => errors.push(error.message));
