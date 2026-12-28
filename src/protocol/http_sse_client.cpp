@@ -522,6 +522,7 @@ void post(const TransportOptions& config, const Json& body,
     if (status < 200 || status >= 300) {
         auto detail = redact_many(std::move(stream.buffer), config.api_key, config.secret_values);
         auto message = "HTTP " + std::to_string(status) + " " + clip(trim(detail), 480);
+        if (status == 401 || status == 403) throw AuthenticationError(message);
         if (is_retryable_status(status)) throw TransportError(message, retry_after.retry_after_ms);
         throw Error(message);
     }

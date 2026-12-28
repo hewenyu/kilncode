@@ -2,6 +2,9 @@
 #include "core/common.hpp"
 
 namespace kilncode {
+struct AuthenticationError : Error {
+    using Error::Error;
+};
 struct Settings;
 struct ModelProfile;
 struct AuthSpec;

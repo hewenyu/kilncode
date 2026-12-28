@@ -6,6 +6,12 @@
 
 namespace kilncode {
 namespace {
+// Only a rejection of the first request can exclude an interactive input.
+// A later failure must preserve the goal of any already executed tools.
+struct RejectedInput : AuthenticationError {
+    using AuthenticationError::AuthenticationError;
+};
+
 std::string unit_file(const std::string& actor) {
     auto id = actor.substr(actor.find('/') + 1);
     std::replace(id.begin(), id.end(), '/', '-');
@@ -404,7 +410,13 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             waiting.poll();
             check();
         };
-        auto reply = exchange_model(cfg_, used, body, pump, delta, retry);
+        Json reply;
+        try {
+            reply = exchange_model(cfg_, used, body, pump, delta, retry);
+        } catch (const AuthenticationError& e) {
+            if (interactive_ && !step && !continuing && !inbound) throw RejectedInput(e.what());
+            throw;
+        }
         waiting.finish();
         auto msg = reply.value("text", "");
         auto& calls = reply.at("calls");
@@ -643,6 +655,10 @@ int Corps::run() {
                 std::cerr << "  已中止 · 可以继续编辑下一条消息\n";
             else
                 std::cerr << "kilncode: " << printable(message) << "\n";
+            const bool rejected = dynamic_cast<const RejectedInput*>(&e);
+            if (rejected)
+                std::cerr << "  访问被拒绝 · /login 更新密钥，或 /provider 更换提供商。"
+                             "用 Ctrl+R 找回任务后再发送。\n";
             if (turn_started_) {
                 close_pending(actor_);
                 meta_["last_error"] = clip(message, 600);
@@ -652,7 +668,9 @@ int Corps::run() {
                     log_->repair();
                     reply_pending("未完成。" + message);
                     refresh(false);
-                    log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+                    Json failure = {{"reason", message}, {"cancelled", cancelled}};
+                    if (rejected) failure["input_rejected"] = true;
+                    log_->append("turn_error", std::move(failure));
                 } catch (...) {
                 }
                 transition(CorpsState::Idle);

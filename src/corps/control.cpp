@@ -367,13 +367,21 @@ std::optional<std::string> prompt_provider(Settings& cfg, const Pump& tick) {
     std::array<std::string, 4> fields;
     auto& [name, address, model, env] = fields;
     size_t field = 0;
+    auto preview = [&] {
+        const char* labels[] = {"名称", "地址", "模型", "变量"};
+        std::vector<std::string> rows;
+        for (size_t i = 0; i < field; ++i)
+            rows.emplace_back(std::string("  ") + labels[i] + "  " + fields[i]);
+        return rows;
+    };
     int protocol = 0;
     const std::vector<MenuItem> protocols = {{"responses", "OpenAI Responses", "/responses"},
                                              {"messages", "Anthropic Messages", "/messages"}};
     for (;;) {
         while (field < fields.size()) {
             bool back = false;
-            auto value = read_field(titles[field], tick, false, fields[field], field ? &back : nullptr);
+            auto value = read_field(titles[field], tick, false, fields[field],
+                                    field ? &back : nullptr, preview());
             if (back) {
                 --field;
                 continue;
@@ -400,22 +408,21 @@ std::optional<std::string> prompt_provider(Settings& cfg, const Pump& tick) {
             }
             fields[field++] = std::move(value);
         }
-        int pos = pick_option("5/6  选择 API 协议", protocols, protocol, tick, false);
+        int pos = pick_option("5/6  选择 API 协议", protocols, protocol, tick, false, preview(), true);
         if (pos == -2) return std::nullopt;
         if (pos < 0) {
             --field;
             continue;
         }
         protocol = pos;
-        std::cerr << "  " << printable(address) << " · " << env << "\n";
         std::vector<MenuItem> actions = {{"cancel", "取消", ""},
                                          {"save", "保存", "保留当前模型"}};
         const bool pinned = cfg.project_pins("commander");
         if (!pinned) actions.push_back({"use", "保存并使用", "只切换本次会话"});
         actions.push_back({"edit", "返回修改", "保留已填写的内容"});
-        const auto title = "6/6  保存到全局配置 · " + name + " · " + model + " · " +
-                           protocols[protocol].value;
-        const int choice = pick_option(title, actions, 0, tick, false);
+        const auto title = "6/6  保存到全局配置 · " + protocols[protocol].value;
+        const int choice = pick_option(title, actions, 0, tick, false, preview());
+        if (choice == -1) continue; // Esc goes back to the selected protocol.
         if (choice <= 0) return std::nullopt;
         if (actions[choice].value == "edit") {
             field = 0;
@@ -445,6 +452,9 @@ void Corps::pick_route(const std::string& command) {
                                      [&](const auto& row) { return row.value == current; });
         return pick_option(title, rows, static_cast<size_t>(pos - rows.begin()), tick, mark_current);
     };
+    auto protocol_label = [](const ModelProfile& m) {
+        return m.protocol == ProtocolKind::AnthropicMessages ? "Messages" : "Responses";
+    };
     enum class Step { Provider, Model, Effort };
     auto first = command == "/provider" ? Step::Provider
                  : command == "/model" ? Step::Model : Step::Effort;
@@ -456,9 +466,11 @@ void Corps::pick_route(const std::string& command) {
             std::set<std::string> seen;
             for (const auto& item : candidates) {
                 auto id = item.at("provider").get<std::string>();
-                if (seen.insert(id).second)
-                    rows.push_back({id, id, item.value("protocol", "") + " · " +
+                if (seen.insert(id).second) {
+                    const auto& m = cfg_.profiles.at(item.at("profile").get<std::string>());
+                    rows.push_back({id, id, std::string(protocol_label(m)) + " · " +
                                             item.value("auth_source", "")});
+                }
             }
             rows.push_back({"", "+ 新增 API 提供商", "保存至全局配置"});
             int choice = pick("选择 API 提供商", rows, before.provider);
@@ -486,7 +498,7 @@ void Corps::pick_route(const std::string& command) {
                 const auto label = m.model == id ? m.model : m.model + " · " + id;
                 const auto source = m.provider == id ? "" : m.provider + " · ";
                 rows.push_back({id, label, source + effort + " · 上下文 " +
-                                           std::to_string(m.context_limit) + " · " + m.origin()});
+                                           std::to_string(m.context_limit) + " · " + protocol_label(m)});
             }
             int choice = pick("选择模型" + (provider.empty() ? "" : " · " + provider), rows, before.name);
             if (choice == -2 || (choice < 0 && step == first)) return;

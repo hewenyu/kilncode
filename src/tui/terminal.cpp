@@ -44,10 +44,14 @@ class RawInput {
   public:
     void apply_raw() const {
         auto raw = saved_;
-        raw.c_lflag &= ~(ICANON | ECHO);
+        raw.c_lflag &= ~(ICANON | ECHO | IEXTEN);
+#ifdef VDSUSP
+        // Darwin reserves Ctrl+Y for delayed suspend. Leave Ctrl+Z available.
+        raw.c_cc[VDSUSP] = _POSIX_VDISABLE;
+#endif
         raw.c_iflag &= ~ICRNL;
         // Handle Ctrl+C as an editor key even on PTYs without a foreground
-        // group. Keep job control enabled and restore VINTR before each task.
+        // group. Keep job control enabled and restore VINTR outside the editor.
         raw.c_cc[VINTR] = _POSIX_VDISABLE;
         raw.c_cc[VMIN] = 1;
         raw.c_cc[VTIME] = 0;
@@ -174,24 +178,44 @@ bool light_background() {
 // Repaint only the rows belonging to this prompt. Leave transcript scrollback
 // and the approval screen alone. Coordinates are display cells, not bytes.
 struct InlinePanel {
-    int above = -1;
+    int above = -1, previous_cols = 0;
     bool color = !std::getenv("NO_COLOR"), light = light_background();
+    std::vector<std::string> previous;
 
-    std::string erase() const {
+    std::string erase(int cols) const {
         if (above < 0) return {};
+        int up = above;
+        if (cols < previous_cols) {
+            // xterm reflows from the bottom up on shrink, skipping whichever
+            // row currently holds the cursor. Screen reserves the last cell,
+            // but the terminal uses its full width during reflow.
+            for (int i = int(previous.size()) - 1; i >= 0; --i) {
+                if (i == up) continue;
+                std::string_view rest(previous[i]);
+                while (!rest.empty()) {
+                    auto n = fit(rest, cols + 1);
+                    if (!n || n == rest.size()) break;
+                    rest.remove_prefix(n);
+                    ++up;
+                }
+            }
+        }
         std::string out = "\r";
-        if (above) out += "\033[" + std::to_string(above) + "A";
+        if (up) out += "\033[" + std::to_string(up) + "A";
         return out + "\033[J";
     }
     void clear() {
-        if (above >= 0) std::cerr << erase();
+        if (above >= 0) std::cerr << erase(Screen{}.cols);
         above = -1;
     }
     ~InlinePanel() { clear(); }
 
     void show(const std::vector<std::string>& rows, int cols, int row, int col, int active = -1,
               int band = 0, bool placeholder = false, int offset = 0) {
-        std::string out = erase();
+        std::string out = erase(cols);
+        previous_cols = cols;
+        previous.clear();
+        previous.reserve(rows.size());
         for (int i = 0; i < int(rows.size()); ++i) {
             if (i) out += "\n";
             bool painted = color && (i == active || (i >= offset && i < band + offset));
@@ -201,12 +225,11 @@ struct InlinePanel {
                     out += light ? "\033[48;5;255;38;5;240m" : "\033[48;5;236;38;5;250m";
                 else out += light ? "\033[48;5;255;38;5;234m" : "\033[48;5;236;38;5;255m";
             }
-            auto content = line(rows[i], cols);
-            out += content;
-            if (painted) {
-                out.append(std::max(0, cols - width(content)), ' ');
-                out += "\033[0m";
-            }
+            previous.push_back(line(rows[i], cols));
+            out += previous.back();
+            // EL paints with the active background without adding spaces
+            // that wrap into extra lines when the window narrows.
+            if (painted) out += "\033[K\033[0m";
         }
         out += "\r";
         int back = int(rows.size()) - row - 1;
@@ -299,6 +322,9 @@ std::string read_key() {
             }
         } else if (key[1] == 'O' || (ch >= '@' && ch <= '~')) break;
     }
+    // Application cursor mode emits SS3 rather than CSI arrows.
+    if (key.size() == 3 && key.starts_with("\033O") && key[2] >= 'A' && key[2] <= 'D')
+        key[1] = '[';
     return key;
 }
 
@@ -358,7 +384,8 @@ size_t visible_start(const std::string& text, size_t begin, size_t caret, int ro
 constexpr int mail_ready = -3;
 int inline_prompt(RawInput& raw, const std::string& title, const Items& items, size_t current,
                   const std::function<bool()>& tick, bool mark_current, std::string& query,
-                  bool masked = false, bool can_back = false) {
+                  bool masked = false, bool can_back = false,
+                  const std::vector<std::string>& completed = {}, bool tab_advances = false) {
     InlinePanel panel;
     Menu menu(items);
     menu.filter(query);
@@ -388,20 +415,31 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
             const auto& display = masked ? mask : query;
             auto start = visible_start(display, 0, caret, room, col);
             auto view = std::string_view(display).substr(start);
-            std::vector<std::string> rows{title, prefix + display.substr(start, fit(view, room))};
+            // On small screens keep the active field and choices ahead of the recap.
+            const int spare = std::max(0, size.rows - 3 - std::min(2, int(items.size())));
+            const int shown = std::min(spare, int(completed.size()));
+            std::vector<std::string> rows(completed.end() - shown, completed.end());
+            rows.push_back(title);
+            rows.push_back(prefix + display.substr(start, fit(view, room)));
             int active = -1;
             if (picker)
-                active = menu.rows(rows, size.rows - 3, size.cols, mark_current ? current : items.size());
+                active = menu.rows(rows, size.rows - 3 - shown, size.cols, mark_current ? current : items.size());
             if (!warning.empty()) rows.push_back(warning);
-            else if (!picker)
-                rows.emplace_back(can_back ? "Enter 确认 · Esc 返回 · Ctrl+C 取消" : "Enter 确认 · Esc 取消");
-            else rows.push_back(size.cols >= 34 ? "↑↓ 选择 · Enter 确认 · Esc 返回" : "↑↓ 选择 · Enter · Esc");
-            panel.show(rows, size.cols, 1, width(prefix) + col, active);
+            else if (!picker) {
+                if (masked) rows.emplace_back("Enter 确认 · Esc 取消");
+                else if (can_back) rows.emplace_back("Enter / Tab 下一步 · Esc 返回 · Shift+Tab 上一步 · Ctrl+C 取消");
+                else rows.emplace_back("Enter / Tab 下一步 · Esc 取消");
+            } else rows.push_back(size.cols >= 34 ? "↑↓ 选择 · Enter 确认 · Esc 返回" : "↑↓ 选择 · Enter · Esc");
+            panel.show(rows, size.cols, shown + 1, width(prefix) + col, active);
             dirty = false;
         }
         if (!readable(60)) continue;
         auto key = read_key();
         if (key.empty() || key == "\003" || key == "\004") return -2;
+        if (key == "\033[I" || key == "\033[O") {
+            dirty = true;
+            continue;
+        }
         if (pasting) {
             if (key != "\033[201~") {
                 if (paste.size() + key.size() + query.size() > 4096) warning = "输入过长";
@@ -417,9 +455,17 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
             }
         }
         dirty = !readable(0);
-        if (key == "\033") return -1;
-        if (key == "\r" || key == "\n") {
+        if (key == "\033" || (key == "\033[Z" && (can_back || picker))) return -1;
+        if (key == "\r" || key == "\n" ||
+            (key == "\t" && ((!picker && !masked) || tab_advances))) {
             if (!warning.empty()) continue;
+            if (!picker && !masked && trim(query).empty()) {
+                query.clear();
+                cursor = 0;
+                warning = "此项必填 · Ctrl+C 取消";
+                dirty = true;
+                continue;
+            }
             if (!picker) return 0;
             if (!menu.matches.empty()) return int(menu.matches[menu.selected]);
             continue;
@@ -454,7 +500,8 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
 } // namespace
 
 int pick_option(const std::string& title, const std::vector<MenuItem>& items, size_t current,
-                const std::function<void()>& tick, bool mark_current) {
+                const std::function<void()>& tick, bool mark_current,
+                const std::vector<std::string>& previous, bool tab_advances) {
     if (items.empty()) return -1;
     RawInput raw;
     std::string query;
@@ -462,17 +509,19 @@ int pick_option(const std::string& title, const std::vector<MenuItem>& items, si
         if (tick) tick();
         return false;
     };
-    return inline_prompt(raw, title, items, current, update, mark_current, query);
+    return inline_prompt(raw, title, items, current, update, mark_current, query,
+                         false, false, previous, tab_advances);
 }
 
 std::string read_field(const std::string& title, const std::function<void()>& tick,
-                       bool masked, std::string initial, bool* back) {
+                       bool masked, std::string initial, bool* back,
+                       const std::vector<std::string>& previous) {
     RawInput raw;
     auto update = [&] {
         if (tick) tick();
         return false;
     };
-    auto result = inline_prompt(raw, title, {}, 0, update, false, initial, masked, back != nullptr);
+    auto result = inline_prompt(raw, title, {}, 0, update, false, initial, masked, back != nullptr, previous);
     if (back) *back = result == -1;
     return result == 0 ? trim(initial) : "";
 }
@@ -851,6 +900,10 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             if (!budget-- || !readable(0)) return Input::Pending;
         } else if (!readable(60)) continue;
         auto key = read_key();
+        if (key == "\033[I" || key == "\033[O") {
+            dirty = true;
+            continue;
+        }
         if (running && (key == "\003" || (!pasting && key == "\033"))) {
             paste_state_ = {};
             return Input::Exit;
