@@ -103,7 +103,9 @@ struct Settings {
     void set_permission(const std::string& name);
     std::string missing_key(const ModelProfile& profile) const;
     bool configured() const { return !commander.empty(); }
-    std::string save_provider(const ProviderSetup& setup);
+    std::set<std::string> custom_providers;
+    std::string save_provider(const ProviderSetup& setup, const ModelProfile* existing = nullptr);
+    std::string catalog_key(const ModelProfile& profile) const;
     void save_default(const std::string& profile, const std::string& effort,
                       const std::string& role = "commander");
     void set_context(uint32_t limit, double ratio, bool persist);

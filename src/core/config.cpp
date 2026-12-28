@@ -56,6 +56,12 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
                 for (const auto& c : data.at("roles").at(role).at("candidates"))
                     if (c.is_string()) allowed.insert(c.get<std::string>());
             }
+            // First-run setups may intentionally share one profile with the
+            // auditor. A project can keep that role's own global default.
+            auto permitted = [&](const std::string& id) {
+                return allowed.contains(id) && (id != global_auditor ||
+                       data.at("roles").at(role).value("default", "") == id);
+            };
             if (r.contains("candidates")) {
                 if (!r.at("candidates").is_array())
                     throw Error("candidates must be an array");
@@ -63,7 +69,7 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
                     if (!c.is_string())
                         throw Error("unknown profile in " + std::string(role) + " candidates");
                     const auto id = c.get<std::string>();
-                    if (id == global_auditor || !allowed.contains(id))
+                    if (!permitted(id))
                         throw Error("workspace config cannot steer " + std::string(role) +
                                     " to non-global or auditor profile: " + id);
                 }
@@ -72,7 +78,7 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
                 if (!r.at("default").is_string())
                     throw Error("roles." + std::string(role) + ".default must be a string");
                 const auto id = r.at("default").get<std::string>();
-                if (id == global_auditor || !allowed.contains(id))
+                if (!permitted(id))
                     throw Error("workspace config cannot steer " + std::string(role) +
                                 " to non-global or auditor profile: " + id);
             }

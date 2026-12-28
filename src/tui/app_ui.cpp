@@ -1,5 +1,6 @@
 #include "corps/commander.hpp"
 #include <algorithm>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <ftxui/dom/elements.hpp>
@@ -9,10 +10,21 @@
 #include <iostream>
 #include <memory>
 #include <poll.h>
+#include <sstream>
 #include <sys/ioctl.h>
 #include <termios.h>
 
 namespace kilncode {
+std::string format_compact_threshold(uint64_t limit, double ratio) {
+    const auto tokens = std::ceil(limit * ratio);
+    std::ostringstream out;
+    out << ratio * 100 << "%（约 ";
+    if (tokens >= 1000000) out << tokens / 1000000 << "M";
+    else if (tokens >= 1000) out << tokens / 1000 << "K";
+    else out << tokens;
+    return out.str() + "）";
+}
+
 namespace {
 using namespace ftxui;
 auto accent = Color::RGB(239, 157, 88);
@@ -75,6 +87,14 @@ void draw_frame(Element e) {
     Render(screen, e);
     std::cerr << screen.ToString() << "\n" << std::flush;
 }
+std::string context_summary(const Json& context) {
+    const auto limit = context.at("limit").get<uint64_t>();
+    auto text = dump(context.at("used")) + "/" + format_context(limit);
+    if (context.contains("compact_ratio"))
+        text += " · 压缩阈值 " + format_compact_threshold(limit, context.at("compact_ratio").get<double>());
+    return text;
+}
+
 std::string route(const Json& spec) {
     auto id = spec.at("reasoning_level");
     return spec.value("profile", "") + "(" +
@@ -154,9 +174,9 @@ void render_welcome(const Json& meta) {
     std::cerr << "\n" << accent << title << reset << muted << version << reset
               << (ftxui::string_width(title + version + id) + 3 <= cols ? "   " : "\n ")
               << id << "\n\n";
-    if (routes.empty()) {
-        field("模型", "尚未配置", "按 Enter 开始");
-    } else {
+    // The welcome text stays in scrollback. Keep first-run prompts inside
+    // the editor so saving a connection removes the setup instructions.
+    if (!routes.empty()) {
         field(cols < 48 ? "主力" : "主力模型", describe("commander"), "/model 切换");
         field(cols < 48 ? "执行" : "执行模型", describe("executor"));
     }
@@ -185,7 +205,7 @@ void render_status(const Json& meta) {
     }
     std::string model = "CMD: " + printable(route(routes.at("commander")));
     std::string executor = "EXEC: " + printable(route(routes.at("executor")));
-    std::string usage = "CTX: " + dump(context.at("used")) + "/" + format_context(context.at("limit").get<uint64_t>());
+    std::string usage = "CTX: " + context_summary(context);
     const bool color = !std::getenv("NO_COLOR");
     if (color) std::cerr << "\033[2m";
     int used = 0;
@@ -312,10 +332,9 @@ void show_status(const Json& rows, bool json) {
             std::cout << "  尚未配置模型 · /provider 配置服务\n";
         } else if (row.contains("routing")) {
             std::cout << "  CMD " << printable(route(row["routing"]["commander"])) << "  EXEC "
-                      << printable(route(row["routing"]["executor"])) << "  CTX "
-                      << row.at("context").at("used") << "/"
-                      << format_context(row.at("context").at("limit").get<uint64_t>())
-                      << "  " << printable(row.value("permission_mode", "")) << "\n";
+                      << printable(route(row["routing"]["executor"])) << "  "
+                      << printable(row.value("permission_mode", "")) << "\n"
+                      << "  CTX " << context_summary(row.at("context")) << "\n";
         }
         for (auto field : {"task", "summary", "last_error"})
             if (!row.value(field, "").empty())

@@ -8,6 +8,7 @@ inline std::string format_context(uint64_t tokens) {
     return std::to_string(tokens);
 }
 
+std::string format_compact_threshold(uint64_t limit, double ratio);
 void render_welcome(const Json& meta);
 void render_status(const Json& meta);
 

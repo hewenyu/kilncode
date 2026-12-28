@@ -366,10 +366,13 @@ std::string effort_hint(const ReasoningLevelSpec& level) {
 // "back" and -2 for a cancellation of the entire flow.
 int pick(const std::string& title, const std::vector<MenuItem>& rows,
          const std::string& value, const Pump& tick, bool current = true,
-         const std::vector<std::string>& preview = {}) {
-    const auto pos = std::find_if(rows.begin(), rows.end(),
-                                 [&](const auto& row) { return !value.empty() && row.value == value; });
-    return pick_option(title, rows, static_cast<size_t>(pos - rows.begin()), tick, current, preview);
+         const std::string& highlight = {}) {
+    auto index = [&](const std::string& id) -> size_t {
+        if (id.empty()) return rows.size();
+        auto pos = std::find_if(rows.begin(), rows.end(), [&](const auto& item) { return item.value == id; });
+        return static_cast<size_t>(pos - rows.begin());
+    };
+    return pick_option(title, rows, index(value), tick, current, {}, false, index(highlight));
 }
 
 int scope(const std::string& title, const Pump& tick) {
@@ -384,19 +387,34 @@ std::string percentage(double ratio) {
     return out.str();
 }
 
-int prompt_window(uint32_t& limit, double& ratio, const Pump& tick, bool at_ratio = false) {
+int prompt_window(uint32_t& limit, double& ratio, const Pump& tick, bool at_ratio,
+                  const ModelProfile* active = nullptr, bool shared = false) {
+    const auto target = active ? (shared ? "主力与执行共用 · " : "主力模型 · ") + active->model
+                               : "此提供商的所有模型";
     for (;;) {
         const auto value = at_ratio ? percentage(ratio) : format_context(limit);
-        std::vector<MenuItem> rows = at_ratio
-            ? std::vector<MenuItem>{{"70%", "70%", "提前压缩"}, {"80%", "80%", "预留 20%"},
-                                    {"90%", "90%", "保留更多历史"}}
-            : std::vector<MenuItem>{{"128K", "128K", ""}, {"256K", "256K", ""},
-                                    {"512K", "512K", ""}, {"1M", "1M", ""}};
-        if (std::none_of(rows.begin(), rows.end(), [&](const auto& row) { return row.value == value; }))
-            rows.push_back({value, value, ""});
-        rows.push_back({"", "自定义", at_ratio ? "输入百分比" : "输入 token 数"});
-        int choice = pick(at_ratio ? "自动压缩比例 · 上下文 " + format_context(limit)
-                                   : "上下文窗口 · tokens", rows, value, tick);
+        std::vector<MenuItem> rows;
+        if (at_ratio) {
+            for (double preset : {0.7, 0.8, 0.9})
+                rows.push_back({percentage(preset), format_compact_threshold(limit, preset),
+                                !active && preset == 0.8 ? "建议" : ""});
+        } else {
+            for (auto size : {"128K", "256K", "512K", "1M"})
+                rows.push_back({size, size, !active && size == std::string_view("128K") ? "建议" : ""});
+        }
+        auto add_custom = [&](const std::string& id, double threshold) {
+            if (std::none_of(rows.begin(), rows.end(), [&](const auto& row) { return row.value == id; }))
+                rows.push_back({id, at_ratio ? format_compact_threshold(limit, threshold) : id, ""});
+        };
+        std::string current;
+        if (active) {
+            current = at_ratio ? percentage(active->compact_ratio) : format_context(active->context_limit);
+            add_custom(current, active->compact_ratio);
+        }
+        add_custom(value, ratio);
+        rows.push_back({"", "自定义", at_ratio ? "输入压缩触发百分比" : "输入 token 数"});
+        int choice = pick(at_ratio ? "自动压缩比例 · 上下文 " + format_context(limit) + " · 达到阈值时触发"
+                                   : "上下文窗口 · " + target, rows, current, tick, true, value);
         if (choice < 0) {
             if (choice == -2 || !at_ratio) return choice;
             at_ratio = false;
@@ -618,7 +636,8 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
             std::vector<std::string> preview = {
                 "  " + setup.base_url + " · " + setup.protocol,
                 "  主力  " + main, "  执行  " + executor,
-                "  上下文  " + format_context(setup.context_limit) + " · 压缩 " + percentage(setup.compact_ratio)};
+                "  " + format_context(setup.context_limit) + " · 压缩阈值 " +
+                    format_compact_threshold(setup.context_limit, setup.compact_ratio)};
             std::vector<MenuItem> actions = {
                 {"save", "保存并使用", setup.key.empty() ? "无 API 密钥" : "明文保存密钥 · 仅本人可读写 · config.yaml"}};
             if (!setup.key.empty()) actions.push_back({"session", "仅本次密钥", "保存配置，密钥不写入磁盘"});
@@ -664,11 +683,10 @@ void Corps::pick_route(const std::string& command) {
             meta_["candidates"][role] = cfg_.choices(role);
         refresh();
     };
-    auto apply = [&](const std::string& role, const std::string& name, const std::string& effort,
-                     bool announce) {
+    auto apply = [&](const std::string& role, const std::string& name, const std::string& effort) {
         Json req = {{"op", "switch_model"}, {"role", role}, {"profile", name}};
         if (!effort.empty()) req["reasoning_level"] = effort;
-        switch_route(req, announce);
+        switch_route(req, false);
     };
     auto configure = [&] {
         const bool first = !cfg_.configured();
@@ -688,12 +706,16 @@ void Corps::pick_route(const std::string& command) {
                 cfg_.resolve_model("executor", provider, setup->executor_model);
             const auto& effort = setup->executor_effort.empty() ? setup->effort : setup->executor_effort;
             const bool messages = setup->protocol == "messages";
-            apply("commander", name, messages ? "" : setup->effort, false);
-            apply("executor", executor, messages ? "" : effort, false);
+            apply("commander", name, messages ? "" : setup->effort);
+            apply("executor", executor, messages ? "" : effort);
         }
-        std::cerr << "  已保存并使用 " << provider << " · 主力 " << cfg_.active("commander").model
-                  << " · 执行 " << cfg_.active("executor").model
-                  << (first ? " · 已设为默认" : " · 仅本次会话") << "\n";
+        auto describe = [&](const std::string& role) {
+            const auto model = cfg_.active(role);
+            return model.model + (model.reasoning_level ? " · " + *model.reasoning_level : "");
+        };
+        std::cerr << "  已保存并使用 " << provider << (first ? " · 已设为默认" : " · 仅本次会话")
+                  << " · 下次请求生效\n  主力 " << describe("commander")
+                  << "   执行 " << describe("executor") << "\n";
     };
     if (!cfg_.configured()) return configure();
     auto check = [&](const std::string& role, const ModelProfile& before) {
@@ -706,8 +728,10 @@ void Corps::pick_route(const std::string& command) {
         auto limit = before.context_limit;
         auto ratio = before.compact_ratio;
         bool at_ratio = false;
-        while (prompt_window(limit, ratio, tick, at_ratio) == 0) {
-            auto summary = before.model + " · " + format_context(limit) + " · 压缩 " + percentage(ratio);
+        const auto shared = before.name == cfg_.executor;
+        while (prompt_window(limit, ratio, tick, at_ratio, &before, shared) == 0) {
+            auto summary = before.model + " · " + format_context(limit) + " · 压缩阈值 " +
+                           format_compact_threshold(limit, ratio);
             int choice = scope(summary, tick);
             if (choice == -2) return;
             if (choice < 0) {
@@ -739,6 +763,10 @@ void Corps::pick_route(const std::string& command) {
             }
             int choice = pick("选择角色", rows, role, tick, false);
             if (choice < 0) return;
+            if (role != rows[choice].value) {
+                name.clear();
+                level.clear();
+            }
             role = rows[choice].value;
             before = cfg_.active(role);
             step = Step::Model;
@@ -755,7 +783,8 @@ void Corps::pick_route(const std::string& command) {
             rows.push_back({"+", "+ 新增 API 提供商", "自定义地址与密钥"});
             rows.push_back({"*", "更新 API 密钥", before.provider});
             const bool missing = !cfg_.missing_key(before).empty();
-            int choice = pick("选择 API 提供商", rows, missing ? "*" : before.provider, tick, !missing);
+            int choice = pick("选择 API 提供商", rows, before.provider, tick, true,
+                              provider.empty() && missing ? "*" : provider);
             if (choice < 0) return;
             provider = rows[choice].value;
             if (provider == "+") return configure();
@@ -776,19 +805,92 @@ void Corps::pick_route(const std::string& command) {
                                     std::to_string(m.reasoning.levels.size()) + " 档推理";
                 const auto label = m.model == id ? m.model : m.model + " · " + id;
                 const auto source = m.provider == id ? "" : m.provider + " · ";
-                rows.push_back({id, label, source + effort + " · 上下文 " +
-                                           format_context(m.context_limit) + " · " + protocol(m)});
+                const auto startup = cfg_.data.at("roles").at(role).at("default") == id;
+                rows.push_back({id, label, (startup ? "启动默认 · " : "") + source + effort +
+                                           " · 上下文 " + format_context(m.context_limit) + " · " + protocol(m)});
+            }
+            // Keep /model local and immediate. Network access is an explicit
+            // action under an existing custom provider, never a side effect of browsing.
+            if (!provider.empty() && cfg_.custom_providers.contains(provider)) {
+                rows.push_back({"!", "刷新模型列表", "向该服务查询新模型"});
+                rows.push_back({"+", "手动添加模型", "输入模型 ID"});
             }
             std::string title = role == "executor" ? "选择模型 · 执行模型" : "选择模型 · 主力模型";
             if (!provider.empty()) title += " · " + provider;
-            int choice = pick(title, rows, before.name, tick);
+            int choice = pick(title, rows, before.name, tick, true, name);
             if (choice == -2) return;
             if (choice < 0) {
                 step = first;
                 continue;
             }
+            if (rows[choice].value == "!" || rows[choice].value == "+") {
+                const auto source = cfg_.select(role, cfg_.resolve_model(role, provider, ""));
+                std::vector<std::string> additions;
+                const bool manual = rows[choice].value == "+";
+                if (manual) {
+                    auto id = read_field("手动添加模型 ID · " + provider, tick);
+                    if (id.empty()) continue;
+                    if (!valid_provider_model(id) || cfg_.clean(id) != id) {
+                        std::cerr << "  无效的模型 ID。\n";
+                        continue;
+                    }
+                    additions.push_back(id);
+                } else {
+                    if (!cfg_.missing_key(source).empty()) {
+                        std::cerr << "  请先用 /provider 更新 API 密钥。\n";
+                        continue;
+                    }
+                    std::cerr << "  正在获取模型列表…" << std::flush;
+                    try {
+                        additions = discover_models(source.base_url, cfg_.catalog_key(source), tick);
+                    } catch (const Cancelled&) {
+                        std::cerr << "\r\033[K";
+                        throw;
+                    } catch (const Error&) {
+                        // The manual path stays available even for gateways
+                        // that only grant inference permissions.
+                    }
+                    std::cerr << "\r\033[K";
+                    if (additions.empty()) {
+                        std::cerr << "  未获取到模型列表 · 可手动添加模型，或返回检查密钥。\n";
+                        continue;
+                    }
+                }
+                std::set<std::string> known;
+                for (const auto& [id, m] : cfg_.profiles)
+                    if (m.provider == provider) known.insert(m.model);
+                std::erase_if(additions, [&](const auto& id) { return known.contains(id); });
+                if (additions.empty()) {
+                    std::cerr << (manual ? "  该模型已在列表中。\n" : "  模型列表已是最新。\n");
+                    continue;
+                }
+                auto count = std::to_string(additions.size());
+                auto heading = manual ? "确认添加 · " + additions.front() : "发现 " + count + " 个新模型";
+                std::vector<std::string> preview;
+                for (size_t i = 0; i < std::min(additions.size(), size_t{4}); ++i)
+                    preview.push_back("  " + additions[i]);
+                if (additions.size() > 4) preview.push_back("  …");
+                int confirm = pick_option(heading, {{"add", "添加到 " + provider, "保留已有模型和默认值"},
+                                                    {"cancel", "返回", "不保存"}}, 0, tick, false, preview);
+                if (confirm == -2) return;
+                if (confirm != 0) continue;
+                check(role, before);
+                ProviderSetup setup;
+                setup.model = additions.front();
+                setup.models = std::move(additions);
+                setup.context_limit = source.context_limit;
+                setup.compact_ratio = source.compact_ratio;
+                auto added = cfg_.save_provider(setup, &source);
+                refresh_choices();
+                std::cerr << "  已添加 " << count << " 个模型 · 未切换当前模型";
+                if (cfg_.project_pins(role)) std::cerr << " · 当前项目限制候选列表";
+                else name = added;
+                level.clear();
+                std::cerr << "\n";
+                continue;
+            }
+            if (name != rows[choice].value) level.clear();
             name = rows[choice].value;
-            level.clear();
             step = Step::Effort;
         } else if (step == Step::Effort) {
             if (first == Step::Effort) name = before.name;
@@ -801,13 +903,19 @@ void Corps::pick_route(const std::string& command) {
                 }
                 if (!levels.empty()) level = levels.front().id;
             } else {
-                for (const auto& e : levels)
-                    rows.push_back({e.id, e.label.empty() ? e.id : e.label,
-                                    (e.id == m.reasoning.default_level ? "默认 · " : "") +
-                                        effort_hint(e)});
-                auto highlighted = name == before.name ? before.reasoning_level.value_or("")
-                                                       : m.reasoning.default_level;
-                int choice = pick("选择推理强度 · " + m.model, rows, highlighted, tick, name == before.name);
+                const auto& settings = cfg_.data.at("roles").at(role);
+                const bool startup = settings.at("default") == name;
+                auto initial = m.reasoning.default_level;
+                if (startup && settings.contains("default_reasoning") && settings.at("default_reasoning").is_string())
+                    initial = settings.at("default_reasoning").get<std::string>();
+                for (const auto& e : levels) {
+                    const auto hint = startup && e.id == initial ? "启动默认 · " :
+                                      e.id == m.reasoning.default_level ? "模型预设 · " : "";
+                    rows.push_back({e.id, e.label.empty() ? e.id : e.label, hint + effort_hint(e)});
+                }
+                const auto current = name == before.name ? before.reasoning_level.value_or("") : "";
+                auto focus = level.empty() ? (current.empty() ? initial : current) : level;
+                int choice = pick("选择推理强度 · " + m.model, rows, current, tick, true, focus);
                 if (choice == -2 || (choice < 0 && first == Step::Effort)) return;
                 if (choice < 0) {
                     step = Step::Model;
@@ -819,7 +927,7 @@ void Corps::pick_route(const std::string& command) {
             step = Step::Scope;
         } else {
             const auto& m = cfg_.select(role, name);
-            auto summary = std::string(role == "executor" ? "执行 " : "主力 ") +
+            auto summary = std::string(role == "executor" ? "执行模型 " : "主力模型 ") +
                            m.model + (level.empty() ? "" : " · " + level);
             int choice = scope(summary, tick);
             if (choice == -2) return;
@@ -830,12 +938,13 @@ void Corps::pick_route(const std::string& command) {
             check(role, before);
             if (choice == 1) cfg_.save_default(name, level, role);
             if (name != before.name || level != before.reasoning_level.value_or(""))
-                apply(role, name, level, choice == 0);
-            else if (choice == 0)
-                std::cerr << "  " << summary << " · 仅本次会话\n";
-            if (choice == 1) {
-                refresh_choices();
-                std::cerr << "  " << summary << " · 已设为默认\n";
+                apply(role, name, level);
+            if (choice == 1) refresh_choices();
+            std::cerr << "  " << summary << (choice ? " · 已设为默认" : " · 仅本次会话")
+                      << " · 下次请求生效\n";
+            if (role == "commander") {
+                if (auto key = cfg_.missing_key(cfg_.active(role)); !key.empty())
+                    std::cerr << "  未设置 " << key << " · 输入 /provider 更新 API 密钥。\n";
             }
             return;
         }
