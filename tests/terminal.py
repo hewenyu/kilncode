@@ -1,12 +1,13 @@
 """Exercise the inline composer and pickers through a real terminal."""
 import fcntl
 import os
+import re
 import signal
 import struct
 import termios
 import unittest
 
-from support import CLI, profiles
+from support import CLI, Window, profiles
 
 
 class Terminal(CLI):
@@ -21,6 +22,127 @@ class Terminal(CLI):
 
     def tasks(self):
         return [e["payload"]["text"] for e in self.events("term") if e["type"] == "user_input"]
+
+    def test_three_row_input_has_contrasting_light_and_dark_styles(self):
+        colors = []
+        for name, palette in (("light", "0;15"), ("dark", "15;0")):
+            with self.subTest(palette=palette):
+                env = dict(self.env, COLORFGBG=palette, TERM="xterm-256color")
+                env.pop("NO_COLOR")
+                win = Window(env, self.root, name)
+                self.addCleanup(win.exit)
+                win.expect("\033[?2004h", timeout=2)
+                frame = win.expect("上下文剩余", timeout=2)
+                rows = frame.splitlines()
+                pos = next(i for i, row in enumerate(rows) if name + " ›" in row)
+                self.assertGreater(pos, 0)
+                self.assertIn("输入任务，或按 / 查看命令", rows[pos])
+                for i in range(pos - 1, pos + 2):
+                    self.assertRegex(rows[i], r"\033\[[\d;]*48;5;\d+")
+                    if i != pos:
+                        self.assertFalse(re.sub(r"\033\[[\d;]*m", "", rows[i]).strip())
+                colors.append(re.search(r"48;5;(\d+)", rows[pos])[1])
+        self.assertEqual(len(set(colors)), 2)
+
+    def test_composer_shows_placeholder_exit_and_menu_below_input_without_color(self):
+        self.w.expect("输入任务，或按 / 查看命令", timeout=2)
+        footer = self.w.expect("Ctrl+C 退出")
+        self.assertIn("上下文剩余", footer)
+        self.assertNotRegex(footer, r"\033\[[\d;]*m")
+        self.type("/mo")
+        self.w.expect("term › /mo")
+        menu = self.w.expect("› /model", timeout=2)
+        self.assertGreaterEqual(menu.count("\n"), 2)
+        self.assertNotRegex(menu, r"\033\[[\d;]*m")
+        self.type("\025")
+
+    def test_narrow_placeholder_still_explains_slash_commands(self):
+        self.w.expect("Ctrl+C 退出")
+        fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", 7, 24, 0, 0))
+        self.w.p.send_signal(signal.SIGWINCH)
+        self.w.expect("term › / 查看命令", timeout=2)
+        self.w.expect("Ctrl+C 退出")
+        self.assertFalse(self.tasks())
+
+    def test_soft_wrap_and_vertical_motion_share_chinese_display_columns(self):
+        fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", 10, 24, 0, 0))
+        self.type("甲乙丙丁戊己庚辛壬癸")
+        self.w.expect("term › 甲乙丙丁戊己庚辛", timeout=2)
+        self.w.expect("       壬癸", timeout=2)
+        self.type("\033[A中\033[B!\r")
+        self.w.expect("成功")
+        self.assertEqual(self.tasks(), ["甲乙中丙丁戊己庚辛壬癸!"])
+
+    def test_history_search_escape_keeps_cursor_enter_restores_for_editing(self):
+        self.w.send("earlier task")
+        self.w.expect("成功")
+        self.w.expect("term ›")
+        self.type("草稿\033[D\022")
+        self.w.expect("搜索历史", timeout=2)
+        self.type("\033")
+        self.w.expect("term › 草稿")
+        self.w.send("原")
+        self.w.expect("成功")
+        self.w.expect("term ›")
+        self.type("\022earl")
+        self.w.expect("筛选  earl")
+        self.w.expect("› earlier task")
+        self.type("\r")
+        self.w.expect("term › earlier task")
+        self.assertEqual(self.tasks(), ["earlier task", "草原稿"])
+        self.w.send(" edited")
+        self.w.expect("成功")
+        self.assertEqual(self.tasks(), ["earlier task", "草原稿", "earlier task edited"])
+
+    def test_invalid_login_argument_is_hidden_and_never_saved_to_history(self):
+        self.w.send("before")
+        self.w.expect("成功")
+        self.w.expect("term ›")
+        self.type("\033[200~/login invalid-local-fixture\033[201~")
+        output = self.w.expect("/login ***", timeout=2)
+        self.type("\r")
+        output += self.w.expect("/login ***")
+        output += self.w.expect("term ›")
+        self.type("\033[A")
+        output += self.w.expect("term › before")
+        self.assertNotIn("invalid-local-fixture", output)
+        self.assertEqual(self.tasks(), ["before"])
+        self.type("\025")
+
+    def test_yank_restores_cut_word_line_and_folded_paste(self):
+        lines = "\n".join("第%d行" % n for n in range(8))
+        self.type("hello there\027\031")  # Ctrl+W, Ctrl+Y
+        self.w.expect("term › hello there", timeout=2)
+        self.type("\033[200~" + lines + "\033[201~\025\031")  # Ctrl+U, Ctrl+Y
+        self.w.expect("hello there[粘贴 8 行]")
+        self.type("\033[D\013\031\r")  # Ctrl+K, Ctrl+Y
+        self.w.expect("成功")
+        self.assertEqual(self.tasks(), ["hello there" + lines])
+
+    def test_footer_describes_actual_interrupt_action(self):
+        self.w.expect("Ctrl+C 退出")
+        self.type("草稿")
+        self.w.expect("Ctrl+C 清空", timeout=2)
+        self.type("\007")
+        self.w.expect("Ctrl+C 收起", timeout=2)
+        self.type("\003")
+        self.w.expect("term › 草稿")
+        self.type("\003")
+        self.w.expect("Ctrl+C 退出")
+        self.assertFalse(self.tasks())
+
+    def test_history_search_keeps_draft_when_incoming_mail_is_delivered(self):
+        self.w.send("previous")
+        self.w.expect("成功")
+        self.w.expect("term ›")
+        self.type("草稿\033[D\022")
+        self.w.expect("搜索历史")
+        self.rpc("term", "send_msg", **{"from": "operator", "kind": "note", "content": "hello"})
+        self.w.expect("✉ @operator", timeout=2)
+        self.w.expect("term › 草稿")
+        self.w.send("原")
+        self.w.expect("成功")
+        self.assertEqual(self.tasks(), ["previous", "草原稿"])
 
     def test_footer_follows_route_and_preserves_the_draft(self):
         self.w.expect("上下文剩余", timeout=2)
@@ -79,8 +201,8 @@ class Terminal(CLI):
             with self.subTest(cols=cols):
                 fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", 7, cols, 0, 0))
                 self.type("\025/mo\033[B")
+                self.w.expect("term › /mo", timeout=2)
                 self.w.expect("› /models", timeout=2)
-                self.w.expect("term › /mo")
                 self.type("\t")
                 self.w.expect("term › /models ")
         self.type("\025")

@@ -520,7 +520,7 @@ class Collaboration(CLI):
         win.send("start blocking tool")
         self.wait(lambda: (self.root / "begun").exists())
         self.rpc("worker", "control", action="abort_tool")
-        win.expect("interrupted")
+        win.expect("已中止")
         win.expect("worker ›")
         self.assertTrue(any(e["payload"].get("synthetic") for e in self.events("worker")))
         win.p.kill()
