@@ -499,8 +499,17 @@ class Kernel(CLI):
             self.wait(lambda: fcntl.fcntl(barrier, fcntl.F_GETLEASE) == fcntl.F_UNLCK)
             clean = launch("clean", "keep")
             fds = Path(f"/proc/{clean.pid}/fd")
-            self.wait(lambda: clean.poll() is not None or
-                      any(f.resolve() == names for f in fds.glob("*")))
+
+            def waiting_or_finished():
+                if clean.poll() is not None:
+                    return True
+                try:
+                    return any(fd.readlink() == names for fd in fds.iterdir())
+                except FileNotFoundError:
+                    # Transient descriptors can close between readdir and readlink.
+                    return False
+
+            self.wait(waiting_or_finished)
         self.assertEqual(clean.wait(timeout=5), 1)
         self.assertTrue(self.rpc("keep")["online"])
         self.rpc("keep", "control", action="shutdown")
