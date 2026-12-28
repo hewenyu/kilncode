@@ -42,6 +42,7 @@ class Corps {
     bool paused_ = false, busy_ = false, watching_ = false, swarmed_ = false, stop_ = false;
     bool interactive_ = false, incomplete_wave_ = false;
     Clock::time_point next_check_{};
+    std::string last_mail_error_;
     CorpsState state_ = CorpsState::Idle;
 
     void refresh(bool notify = true);

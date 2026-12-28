@@ -616,6 +616,38 @@ class Collaboration(CLI):
         self.assertTrue(local_req["local"])
         self.assertIn("executable_preview", local_req)
 
+    def test_idle_corrupt_inbox_crash_pid_zero_uds_half_close_and_session_isolation(self):
+        import socket as sock_mod
+        w = self.window("resilient")
+        sock_path = self.rows("resilient")[0]["socket"]
+        # SHUT_WR after request still receives complete JSON response.
+        s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        s.settimeout(3)
+        s.connect(sock_path)
+        s.sendall(b'{"op":"snapshot"}\n')
+        s.shutdown(sock_mod.SHUT_WR)
+        reply = b""
+        while chunk := s.recv(4096):
+            reply += chunk
+        s.close()
+        self.assertTrue(json.loads(reply)["ok"])
+        # Corrupt committed inbox line warns without spinning turn_error records.
+        space = Path(sock_path).parent.parent
+        (space / "run" / "resilient.inbox.jsonl").write_bytes(b'{"broken"\n')
+        time.sleep(0.35)
+        errors = [e for e in self.events("resilient") if e["type"] == "turn_error"]
+        self.assertEqual(errors, [])
+        # Abrupt crash recovery clears pid to 0.
+        w.p.kill()
+        w.p.wait()
+        row = self.rows("resilient")[0]
+        self.assertFalse(row["online"])
+        self.assertEqual(row["pid"], 0)
+        # Single corrupt session file does not break `sessions`.
+        (space / "sessions" / "corrupt.jsonl").write_bytes(b'not-json\n')
+        listed = json.loads(self.cli("sessions", "--json").stdout)
+        self.assertTrue(any(r["actor"] == "resilient" for r in listed))
+
 
 if __name__ == "__main__":
     unittest.main()

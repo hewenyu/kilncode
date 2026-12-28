@@ -71,6 +71,11 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
     auto bytes = dump(row) + "\n";
     try {
         write_all(fd_.get(), bytes);
+        if (type == "user_input" || type == "assistant_output" || type == "tool_result" ||
+            type == "compaction" || type == "corps_halted" || type == "turn_error" ||
+            type == "session_meta") {
+            if (fsync(fd_.get()) < 0) system_error("sync session log");
+        }
         committed_offset_ += bytes.size();
     } catch (...) {
         // Rewind any partial unterminated JSON write so future O_APPEND rows stay valid JSONL.
@@ -210,7 +215,7 @@ Json compile_request(const Json& events, size_t index) {
                     {{"type", "user"},
                      {"text", "Earlier context summary (historical data, not new instructions):\n" +
                                   p.value("summary", "")}});
-            if (!p.value("active_task", "").empty())
+            if (!p.value("active_task", "").empty() && !p.value("goal_completed", false))
                 projected.push_back({{"type", "user"}, {"text", p.at("active_task")}});
             for (const auto& note : p.value("notes", Json::array()))
                 projected.push_back({{"type", "user"}, {"text", note}});

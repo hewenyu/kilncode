@@ -129,6 +129,38 @@ class Scans(CLI):
         self.assertFalse((self.root / "result").exists())
         self.assertEqual(path.stat().st_size, 65 * 1024 * 1024)
 
+    def test_concurrent_edit_in_vendor_and_env_example(self):
+        import threading
+        def respond(body):
+            prompt = body["input"][0]["content"]
+            if prompt == "run sh":
+                return (answer(call("shell", {"command": "touch started; while [ ! -f ../release ]; do sleep .02; done"}, "s1"))
+                        if not outputs(body) else answer(text="sh done"))
+            return (answer(call("edit_file", {"path": "vendor/lib.txt", "new_str": "vendored"}, "v1"),
+                           call("edit_file", {"path": ".env.example", "new_str": "KEY=example"}, "v2"))
+                    if not outputs(body) else answer(text="ed done"))
+        self.api.respond = respond
+        sh = self.window("sh")
+        sh.send("run sh")
+        self.wait(lambda: (self.root / "started").exists())
+        errors = []
+        def do_edit():
+            try:
+                self.cli("--name", "ed", "edit vendor")
+            except BaseException as exc:
+                errors.append(exc)
+        t = threading.Thread(target=do_edit)
+        t.start()
+        t.join(timeout=8)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [])
+        (self.base / "release").touch()
+        sh.expect("sh done")
+        rows = json.loads(self.cli("journal", "--json").stdout)
+        self.assertFalse(any(r["via"] == "shell" and r["path"] == "vendor/lib.txt" for r in rows))
+        self.assertTrue(any(r["via"] == "edit_file" and r["path"] == "vendor/lib.txt" for r in rows))
+        self.assertTrue(any(r["via"] == "edit_file" and r["path"] == ".env.example" for r in rows))
+
 
 if __name__ == "__main__":
     unittest.main()

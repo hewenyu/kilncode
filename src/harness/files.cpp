@@ -8,13 +8,14 @@
 #include <sys/stat.h>
 
 namespace kilncode {
+bool is_private_name(std::string_view name) {
+    return name == ".git" || name == ".kilncode" || name == ".ssh" || name == ".gnupg" ||
+           name == ".env" || (name.starts_with(".env.") && name != ".env.example") ||
+           name.starts_with(".kiln-write-");
+}
+
 namespace {
 constexpr size_t file_limit = 1024 * 1024;
-
-bool private_name(const std::string& name) {
-    return name == ".git" || name == ".kilncode" || name == ".ssh" || name == ".gnupg" ||
-           name == ".env" || (name.starts_with(".env.") && name != ".env.example");
-}
 
 Fd directory(const fs::path& root, const fs::path& parent, bool create = false) {
     constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
@@ -39,7 +40,7 @@ fs::path Files::checked(std::string_view name) const {
     fs::path relative;
     for (const auto& part : path) {
         if (part == "." || part.empty()) continue;
-        if (part == ".." || private_name(part.string()))
+        if (part == ".." || is_private_name(part.string()))
             throw Error("path is outside the allowed workspace");
         relative /= part;
         auto full = root_ / relative;
@@ -49,7 +50,7 @@ fs::path Files::checked(std::string_view name) const {
     return relative.empty() ? fs::path(".") : relative;
 }
 
-std::string Files::load(const fs::path& path) const {
+std::string Files::load_raw(const fs::path& path, size_t cap) const {
     auto dir = directory(root_, path.parent_path());
     Fd file(
         openat(dir.get(), path.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
@@ -57,7 +58,7 @@ std::string Files::load(const fs::path& path) const {
     struct stat info{};
     if (fstat(file.get(), &info) < 0) system_error("stat");
     if (!S_ISREG(info.st_mode)) throw Error("expected a regular file");
-    if (info.st_size > static_cast<off_t>(file_limit)) throw Error("file exceeds 1 MiB");
+    if (info.st_size > static_cast<off_t>(cap)) throw Error("file exceeds limit");
     std::array<char, 8192> buf;
     std::string text;
     for (;;) {
@@ -66,8 +67,13 @@ std::string Files::load(const fs::path& path) const {
         if (n < 0) system_error("read");
         if (!n) break;
         text.append(buf.data(), static_cast<size_t>(n));
-        if (text.size() > file_limit) throw Error("file exceeds 1 MiB");
+        if (text.size() > cap) throw Error("file exceeds limit");
     }
+    return text;
+}
+
+std::string Files::load(const fs::path& path) const {
+    auto text = load_raw(path, file_limit);
     if (text.find('\0') != text.npos) throw Error("binary file");
     return text;
 }
@@ -80,6 +86,7 @@ std::string Files::instructions() const {
 std::string Files::numbered(const std::string& text, const Json& args) {
     auto offset = args.value("offset", 1);
     auto count = args.value("limit", 200);
+    if (offset < 1 || count < 1) throw Error("offset and limit must be positive");
     std::istringstream stream(text);
     std::string line, out;
     int number = 0;
@@ -101,18 +108,21 @@ void Files::remove_checked(const fs::path& path, const std::string& before) {
     auto dir = directory(root_, relative.parent_path());
     if (load(relative) != before) throw Error("file changed before deletion");
     if (unlinkat(dir.get(), relative.filename().c_str(), 0) < 0) system_error("delete file");
+    fsync(dir.get());
 }
 
 std::error_code Files::write_checked(const fs::path& path, const std::string* expected,
-                                     const std::string& after) {
+                                     const std::string& after,
+                                     std::optional<mode_t> explicit_mode) {
     auto name = path.filename();
     bool exists = expected != nullptr;
     if (after.size() > file_limit || after.find('\0') != after.npos)
         throw Error("expected text up to 1 MiB");
-    if (exists && *expected == after) return {};
+    if (exists && *expected == after && !explicit_mode) return {};
     auto dir = directory(root_, path.parent_path(), !exists);
     const auto tmp = ".kiln-write-" + std::to_string(std::random_device{}());
-    Fd file(openat(dir.get(), tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644));
+    Fd file(openat(dir.get(), tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
+                   explicit_mode.value_or(0644)));
     if (!file) system_error("create temporary file");
     try {
         write_all(file.get(), after);
@@ -122,13 +132,21 @@ std::error_code Files::write_checked(const fs::path& path, const std::string* ex
                 system_error("stat");
             if (!S_ISREG(info.st_mode) || load(path) != *expected)
                 throw Error("file changed before write");
-            if (fchmod(file.get(), info.st_mode & 0777) < 0) system_error("preserve file mode");
+            mode_t target_mode = explicit_mode.value_or(info.st_mode & 0777);
+            if (fchmod(file.get(), target_mode) < 0) system_error("preserve file mode");
+            if (fsync(file.get()) < 0) system_error("sync temporary file");
             if (renameat(dir.get(), tmp.c_str(), dir.get(), name.c_str()) < 0)
                 system_error("replace file");
+            fsync(dir.get());
         } else {
+            if (explicit_mode && fchmod(file.get(), *explicit_mode) < 0)
+                system_error("set file mode");
+            if (fsync(file.get()) < 0) system_error("sync temporary file");
             if (linkat(dir.get(), tmp.c_str(), dir.get(), name.c_str(), 0) < 0)
                 system_error("create file");
+            fsync(dir.get());
             if (unlinkat(dir.get(), tmp.c_str(), 0) < 0) return {errno, std::generic_category()};
+            fsync(dir.get());
         }
     } catch (...) {
         unlinkat(dir.get(), tmp.c_str(), 0);

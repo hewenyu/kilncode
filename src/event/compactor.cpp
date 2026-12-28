@@ -15,10 +15,34 @@ size_t estimate(std::string_view s) {
     return (ascii + 3) / 4 + wide;
 }
 
+size_t utf8_codepoints(std::string_view s) {
+    size_t n = 0;
+    for (unsigned char c : s)
+        if ((c & 0xc0) != 0x80) ++n;
+    return n;
+}
+
+std::string clip_codepoints(std::string_view s, size_t max_points) {
+    if (utf8_codepoints(s) <= max_points) return std::string(s);
+    size_t count = 0, pos = 0;
+    while (pos < s.size() && count < max_points) {
+        if ((static_cast<unsigned char>(s[pos]) & 0xc0) != 0x80) ++count;
+        if (count > max_points) break;
+        ++pos;
+    }
+    while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xc0) == 0x80)
+        ++pos;
+    return std::string(s.substr(0, pos)) + "\n[truncated]";
+}
+
 std::string head_and_tail(std::string_view s, size_t head_bytes, size_t tail_bytes) {
     if (s.size() <= head_bytes + tail_bytes + 8) return one_line(s, head_bytes + tail_bytes + 8);
-    auto head = one_line(s.substr(0, head_bytes), head_bytes);
-    size_t tail_start = s.size() - tail_bytes;
+    size_t head_end = std::min(head_bytes, s.size());
+    while (head_end > 0 && head_end < s.size() &&
+           (static_cast<unsigned char>(s[head_end]) & 0xc0) == 0x80)
+        --head_end;
+    auto head = one_line(s.substr(0, head_end), head_end);
+    size_t tail_start = s.size() > tail_bytes ? s.size() - tail_bytes : 0;
     while (tail_start < s.size() && (static_cast<unsigned char>(s[tail_start]) & 0xc0) == 0x80)
         ++tail_start;
     auto tail = one_line(s.substr(tail_start), tail_bytes);
@@ -117,15 +141,18 @@ bool Log::compact(bool manual, bool preparing_request) {
     // confirms the previous request reached the model, including after a retry.
     std::string task;
     Json notes = Json::array();
-    size_t setup = preparing_request ? setup_tokens_ + 16 : 0;
+    size_t setup = setup_tokens_ + 16;
     size_t protected_from = events_.size(), goal_index = events_.size();
-    bool unsent = true;
+    bool unsent = true, saw_final = false;
     for (size_t i = events_.size(); i-- > 0;) {
         const auto& event = events_[i];
         const auto& type = event.at("type");
         const auto& p = event.at("payload");
         if (type == "compaction") {
-            if (goal_index == events_.size()) task = p.value("active_task", "");
+            if (goal_index == events_.size()) {
+                task = p.value("active_task", "");
+                if (p.value("goal_completed", false)) saw_final = true;
+            }
             if (unsent && p.contains("notes")) {
                 const auto& pending = p.at("notes");
                 for (auto n = pending.rbegin(); n != pending.rend(); ++n) notes.push_back(*n);
@@ -136,15 +163,20 @@ bool Log::compact(bool manual, bool preparing_request) {
             task = p.value("text", "");
             goal_index = i;
         }
-        if (type == "assistant_output") unsent = false;
+        if (type == "assistant_output") {
+            unsent = false;
+            if (goal_index == events_.size() && p.value("final", false)) saw_final = true;
+        }
         if (!unsent && goal_index != events_.size()) break;
         if (unsent && type == "context_note") {
             notes.push_back(p.at("text"));
             protected_from = i;
         }
     }
+    const bool goal_completed = !preparing_request && !task.empty() && saw_final;
     std::reverse(notes.begin(), notes.end());
-    const auto reserved = setup + estimate(task) + estimate(dump(notes)) + 16;
+    const auto reserved =
+        setup + (goal_completed ? 0 : estimate(task)) + estimate(dump(notes)) + 16;
     if (preparing_request && reserved >= profile.context_limit)
         throw Error("current task, pending notes and tools exceed context_limit; split the input "
                     "or select a larger profile");
@@ -166,20 +198,23 @@ bool Log::compact(bool manual, bool preparing_request) {
     for (size_t i = events_.size(); i-- > 0;) {
         const auto& entry = events_[i];
         auto type = entry.at("type");
-        if (i == goal_index || (type == "context_note" && i >= protected_from)) continue;
+        if ((!goal_completed && i == goal_index) ||
+            (type == "context_note" && i >= protected_from))
+            continue;
         auto line = abstract(entry);
         if (line.empty()) continue;
         if (type == "compaction") {
             if (!fresh && goal_index == events_.size()) return false;
             auto prior_task = entry.at("payload").value("active_task", "");
-            if (!prior_task.empty() && prior_task != task)
+            if (!prior_task.empty() && prior_task != task &&
+                !entry.at("payload").value("goal_completed", false))
                 line += "\nGoal: " + one_line(prior_task, 700);
         }
         fresh = true;
         first = entry.at("seq").get<size_t>();
         if (used < budget) {
-            facts.push_back(clip(line, budget - used));
-            used += facts.back().size() + 1;
+            facts.push_back(clip_codepoints(line, budget - used));
+            used += utf8_codepoints(facts.back()) + 1;
         }
         if (type == "compaction" || used >= budget) break;
     }
@@ -189,6 +224,7 @@ bool Log::compact(bool manual, bool preparing_request) {
         summary += "\n" + *it;
     append("compaction", {{"summary", trim(summary)},
                           {"active_task", task},
+                          {"goal_completed", goal_completed},
                           {"notes", notes},
                           {"from_seq", first},
                           {"through_seq", seq()},
@@ -210,7 +246,8 @@ Json tail_turns(const Json& events, int count) {
                     {"summary", ""},
                     {"full_text", ""},
                     {"files", Json::array()}};
-        for (size_t i = e.at("seq").get<size_t>(); i < events.size(); ++i) {
+        const size_t start_idx = static_cast<size_t>(std::distance(events.begin(), it.base()));
+        for (size_t i = start_idx; i < events.size(); ++i) {
             auto& x = events[i];
             auto& p = x.at("payload");
             if (x.at("type") == "user_input") break;

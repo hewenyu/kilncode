@@ -607,6 +607,30 @@ class Kernel(CLI):
         last_ev = json.loads("[" + ",".join(self.cli("show", "last", "--json").stdout.splitlines()) + "]")
         self.assertEqual(last_ev[0]["corps_id"], "last")
 
+    def test_trailing_slash_home_utf8_compaction_and_completed_goal_order(self):
+        # Trailing slash on non-existent KILNCODE_HOME must create 0700 dir instead of 0755 self-lock.
+        slash_home = str(self.base / "new-slash-home") + "/"
+        self.cli("--name", "slash", "hi", env={**self.env, "KILNCODE_HOME": slash_home})
+        self.assertEqual((self.base / "new-slash-home").stat().st_mode & 0o777, 0o700)
+        # CJK error tail compaction stays valid UTF-8 and completed goal stays chronological.
+        self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
+        cjk_err = "中" * 300 + "结尾错误"
+        self.sequence(
+            answer(call("shell", {"command": f"python3 -c 'import sys; sys.stdout.write(\"{cjk_err}\"); sys.exit(1)'"})),
+            dict(answer(text="已处理第一轮任务"), usage={"input_tokens": 7000, "output_tokens": 100}),
+            answer(text="第二轮完成"))
+        self.cli("--name", "cjk", "第一轮删除临时文件", code=1)
+        events = self.events("cjk")
+        comp = next(e for e in events if e["type"] == "compaction")
+        self.assertTrue(comp["payload"].get("goal_completed"))
+        self.assertNotIn("\ufffd", comp["payload"]["summary"])
+        self.cli("resume", "cjk", "第二轮任务")
+        inputs = [i["content"] for i in self.api.requests[-1][2]["input"] if i.get("role") == "user"]
+        self.assertEqual(inputs[-1], "第二轮任务")
+        self.assertFalse(any(c == "第一轮删除临时文件" for c in inputs))
+        self.assertIn("第一轮删除临时文件", inputs[0])
+        self.assertLess(inputs[0].index("Goal: 第一轮删除临时文件"), inputs[0].index("Answer: 已处理第一轮任务"))
+
 
 if __name__ == "__main__":
     unittest.main()
