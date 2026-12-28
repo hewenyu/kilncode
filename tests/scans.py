@@ -236,6 +236,36 @@ class Scans(CLI):
         self.cli("rollback", "bigrepo")
         self.assertFalse((self.root / "z_small.txt").exists())
 
+    def test_cancelled_shell_attributes_writes_under_journal_lock_contention(self):
+        import signal, subprocess, time
+        from support import BIN
+        self.sequence(
+            answer(call("shell", {"command": "printf wrote > side.txt; sleep 5", "timeout_sec": 10})),
+            answer(text="unreachable"))
+        proc = subprocess.Popen(
+            [BIN, "--name", "cancel_attr", "run side effect"],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.wait(lambda: (self.root / "side.txt").exists(), timeout=8)
+            jlock = next(self.home.glob("workspaces/*/run/leases/journal.lock"))
+            with jlock.open("a+") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                try:
+                    proc.send_signal(signal.SIGINT)
+                    time.sleep(0.25)
+                finally:
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+            _, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 130, stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        rows = json.loads(self.cli("journal", "cancel_attr", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], ["side.txt"])
+        self.cli("rollback", "cancel_attr")
+        self.assertFalse((self.root / "side.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

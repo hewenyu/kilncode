@@ -58,6 +58,32 @@ bool owner_overlaps(const std::string& a, const std::string& b) {
     if (a.empty() || b.empty()) return false;
     return a == b || a.starts_with(b + "/") || b.starts_with(a + "/");
 }
+Fd lock_file_uninterruptible(const fs::path& path) {
+    Fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (!fd) system_error("open lock " + path.string());
+    while (flock(fd.get(), LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        system_error("lock " + path.string());
+    }
+    return fd;
+}
+struct PreserveSignals {
+    bool active;
+    sig_atomic_t saved_int = 0;
+    sig_atomic_t saved_term = 0;
+    explicit PreserveSignals(bool enable) : active(enable) {
+        if (!active) return;
+        saved_int = interrupted;
+        saved_term = terminating;
+        interrupted = 0;
+        terminating = 0;
+    }
+    ~PreserveSignals() {
+        if (!active) return;
+        if (saved_int) interrupted = saved_int;
+        if (saved_term) terminating = saved_term;
+    }
+};
 mode_t probe_create_mode(const fs::path& run_dir) {
     auto probe = run_dir / (".kiln-mode-" + new_id());
     Fd fd(open(probe.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644));
@@ -663,10 +689,13 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
             failure = std::current_exception();
         }
         {
-            // When cancelled/failed, use non-interruptible lock wait so disk side effects are
-            // always attributed in the journal.
-            auto jlock = lock_file(cfg_.paths.run / "leases" / "journal.lock", LOCK_EX,
-                                   failure ? Pump{} : pump);
+            // When cancelled/failed, acquire journal.lock uninterruptibly and temporarily
+            // mask signal flags during short attribution so disk side effects are never dropped
+            // under lock contention, then restore flags before rethrowing failure.
+            PreserveSignals preserve(failure != nullptr);
+            auto jlock = failure
+                             ? lock_file_uninterruptible(cfg_.paths.run / "leases" / "journal.lock")
+                             : lock_file(cfg_.paths.run / "leases" / "journal.lock", LOCK_EX, pump);
             recover_pending(cfg_.paths);
             auto concurrent_rows = lines(journal_path, journal_offset);
             std::map<std::string, std::pair<std::string, unsigned>> concurrent;
