@@ -112,6 +112,13 @@ class Scans(CLI):
         self.check_irreversible("dd if=/dev/zero of=job.log bs=1024 count=1 seek=65536")
         self.assertGreater(path.stat().st_size, 64 * 1024 * 1024)
 
+    def test_oversized_file_changed_without_becoming_readable(self):
+        path = self.root / "job.log"
+        with path.open("wb") as f:
+            f.truncate(65 * 1024 * 1024)
+        self.check_irreversible("printf x >> job.log")
+        self.assertEqual(path.stat().st_size, 65 * 1024 * 1024 + 1)
+
     def test_unchanged_oversized_file_does_not_prevent_undoing_new_file(self):
         path = self.root / "job.log"
         with path.open("wb") as f:

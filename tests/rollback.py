@@ -126,6 +126,31 @@ class Rollback(CLI):
         self.assertFalse((self.root / "late").exists())
         self.assertEqual((self.root / "base").read_text(), "base")
 
+    def test_recovery_never_repeats_a_write_or_guesses_at_a_conflict(self):
+        self.sequence(create("a"), answer(text="done"))
+        self.cli("--name", "dev", "write")
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        pending = journal.with_name("file_journal.pending")
+        path = self.root / "a"
+        row, = self.journal()
+        intent = json.dumps({"offset": 0, "change": row})
+        # Exit after the append, before the intent was removed.
+        pending.write_text(intent)
+        self.assertEqual(self.journal(), [row])
+        self.assertFalse(pending.exists())
+        # No committed row, and the user has since changed the file.
+        journal.write_bytes(b"")
+        pending.write_text(intent)
+        path.write_text("external")
+        self.assertIn("conflict", self.cli("rollback", "dev", code=1).stderr)
+        self.assertTrue(pending.exists())
+        self.assertEqual(path.read_text(), "external")
+        # Back at the pre-write state. No edit should be replayed.
+        path.unlink()
+        self.assertEqual(self.journal(), [])
+        self.assertFalse(path.exists())
+        self.assertFalse(pending.exists())
+
     def test_tui_undo_older_then_latest_default(self):
         self.check_tui_undo(explicit=False)
 
