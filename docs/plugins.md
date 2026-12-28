@@ -29,7 +29,7 @@ cp -R examples/plugins/reader .kilncode/plugins/
 kilncode plugins
 ```
 
-[CTest 工具](../examples/plugins/ctest_summary/plugin.json)演示了可选的正则过滤、资源租约和输出截断。[入口脚本](../examples/plugins/ctest_summary/run.py)可以在构建完成后单独验证。
+[CTest 工具](../examples/plugins/ctest_summary/plugin.json)演示了可选的正则过滤、资源租约和输出截断。[入口脚本](../examples/plugins/ctest_summary/run.py)保留 JSON 诊断摘要。失败或无测试时脚本以非零状态退出，执行者会把未解决的检查计入风险。可在构建完成后单独验证。
 
 ```sh
 printf '%s\n' '{"regex":"^kernel$"}' | examples/plugins/ctest_summary/run.py
@@ -49,7 +49,7 @@ printf '%s\n' '{"regex":"^kernel$"}' | examples/plugins/ctest_summary/run.py
 | `hook`，`daemon` | 每行一个 JSON-RPC 2.0 请求，`params` 为含 `actor`、`hook_point` 与该事件数据的对象，方法默认为 `manifest.method`（未指定时为插件名） | 每行返回 `result` 为上述 `action` 对象的 JSON-RPC 2.0 响应，及时刷新 |
 | `preset` | 无进程。清单定义 `system_prompt` 和可选的 `allowed_tools`、`preferred_profile`、`preferred_reasoning` | 只作用于本次派工 |
 
-- 标准输出用来传递 JSON，解析上限为 1 MiB；进入模型上下文的 JSON 超过 24 KiB 时压缩为带 `truncated: true`、`bytes` 与 16384 字节 `preview` 的摘要对象。诊断信息写到标准错误，超过 16 KiB 时工具事件带 `stderr_truncated=true`，不会截断有效的协议响应。
+- 标准输出用来传递 JSON，解析上限为 1 MiB；进入模型上下文的 JSON 超过 24 KiB 时压缩为带 `truncated: true`、`bytes` 与 最多 16384 字节（转义后超限时缩短） `preview` 的摘要对象。诊断信息写到标准错误，超过 16 KiB 时工具事件带 `stderr_truncated=true`，不会截断有效的协议响应。
 - `harness.timeout_sec` 控制单次运行时间。常驻插件（`tool` 或 `hook`）首次调用时启动，`harness.idle_sec` 默认为 60 秒。插件指纹对整个插件目录内的所有常规文件按相对路径排序做确定性组合哈希（拒绝目录内符号链接）并包含 `plugin.json`：任意辅助脚本或清单改动都会使已保存白名单与审批钉扎失效、触发 TOCTOU 拒绝，并令 `daemon` 插件在下次调用前自动重启。超时、协议错误、重载和所属兵团退出都会清理相应进程。
 - `harness.lease` 可为 `git-write`、`pkg-install`、`build-test`。修改文件的插件要声明 `mutates_files: true`。工具与工作区本地钩子默认扫描改动，全局钩子默认不扫描。全局安装的工具可声明 `default_whitelisted: true`。项目覆盖不会自动继承全局放行。
 - `hook_point` 可为 `pre_turn`、`pre_tool`、`post_file_edit` 或 `on_corps_msg`。前置钩子可以阻止后续操作。后置钩子作用于已经完成的改动，失败不会抹掉已写入的文件。工具结果保留 `changed=true`、原操作状态 `operation_status`、路径列表 `changes` 和后置错误 `hook_error`。先检查后处理，避免重复编辑。

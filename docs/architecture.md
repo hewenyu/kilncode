@@ -4,7 +4,7 @@
 
 ## 请求和事件
 
-`src/core` 解析工作区、模型配置、显式角色（`RoleKind`）和每个角色的选择。`src/protocol` 提供可扩展认证注册表（`auth.{hpp,cpp}`）与 libcurl multi HTTPS/JSON/SSE 传输，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障（断流、超时、HTTP 408/429 及不含 501/505 的 5xx）最多发出五次请求，默认指数退避基准为 1、2、4、8 秒并施加 ±20% 随机抖动（封顶于 `max_delay_ms`，默认 16 秒）；若上游返回 `Retry-After`（秒数或 HTTP 日期）或 `retry-after-ms`，优先按其等待并受 `max_delay_ms` 封顶。认证和参数错误直接返回。自动发现和模型调用共享重试次数。管道只输出已确认的最终答复；CLI 退出码中 `0` 为成功、`1` 为一般错误、`3` 为五次重试后停机、`130` 为中断。交互终端提示失败尝试的草稿作废，网页按重试事件清除草稿。指挥官微内核按职责委托给 `ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks`；交互斜杠命令分发（`Corps::command`）归入 `src/corps/control.cpp`，`src/tui/app_ui.cpp` 仅负责终端渲染与按键读取。
+`src/core` 解析工作区、模型配置、显式角色（`RoleKind`）和每个角色的选择。`src/protocol` 提供可扩展认证注册表（`auth.{hpp,cpp}`）与 libcurl multi HTTPS/JSON/SSE 传输，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障（断流、超时、HTTP 408/429 及不含 501/505 的 5xx）最多有五次尝试。自动发现成功后同一次尝试内即可提交模型请求，因此可能累计六个 HTTP 请求（例如[发现三次、生成三次](../tests/protocols.py)），默认指数退避基准为 1、2、4、8 秒并施加 ±20% 随机抖动（封顶于 `max_delay_ms`，默认 16 秒）；若上游返回 `Retry-After`（秒数或 HTTP 日期）或 `retry-after-ms`，优先按其等待并受 `max_delay_ms` 封顶。认证和参数错误直接返回。自动发现和模型调用共享重试次数。管道只输出已确认的最终答复；CLI 退出码中 `0` 为成功、`1` 为一般错误、`3` 为五次尝试耗尽后停机、`130` 为中断。交互终端提示失败尝试的草稿作废，网页按重试事件清除草稿。指挥官微内核按职责委托给 `ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks`；交互斜杠命令分发（`Corps::command`）归入 `src/corps/control.cpp`，`src/tui/app_ui.cpp` 仅负责终端渲染与按键读取。
 
 同一用户状态目录下，每个项目由真实根路径的 SHA-256 前 16 个十六进制字符标识。Git 子目录会回溯到最近的仓库根。其他目录以启动目录为根。不会创建额外的 Git 工作树。
 

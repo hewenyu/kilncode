@@ -294,57 +294,51 @@ class Decoder {
         return clip(raw, 500);
     }
 
-    std::optional<size_t> find_slot(const Json& e, const Json& item = Json::object()) const {
-        if (e.is_object() && e.contains("output_index") && e["output_index"].is_number_integer()) {
-            auto it = by_output_index_.find(e["output_index"].get<int64_t>());
-            if (it != by_output_index_.end()) return it->second;
+    // All supplied identifiers must describe one slot. Only item events create
+    // slots. An argument event without any identifier can target a sole slot.
+    size_t tool_slot(const Json& e, const Json& item = nullptr) {
+        std::optional<int64_t> index;
+        if (e.contains("output_index") && e.at("output_index").is_number_integer())
+            index = e.at("output_index").get<int64_t>();
+        auto item_id = str_or(item, "id", str_or(e, "item_id"));
+        auto call_id = str_or(item, "call_id", str_or(e, "call_id"));
+
+        std::optional<size_t> pos;
+        auto match = [&](const auto& slots, const auto& key) {
+            auto it = slots.find(key);
+            if (it == slots.end()) return;
+            if (pos && *pos != it->second) throw TransportError("conflicting tool call identity");
+            pos = it->second;
+        };
+        if (index) match(by_output_index_, *index);
+        if (!item_id.empty()) match(by_item_id_, item_id);
+        if (!call_id.empty()) match(by_call_id_, call_id);
+        if (!pos && item.is_null()) {
+            if (!index && item_id.empty() && call_id.empty() && tool_slots_.size() == 1) return 0;
+            throw TransportError("unknown tool arguments target");
         }
-        auto item_id = str_or(item, "id");
+        if (!pos) {
+            pos = tool_slots_.size();
+            tool_slots_.emplace_back();
+        }
+        auto& slot = tool_slots_[*pos];
+        if ((index && slot.output_index && index != slot.output_index) ||
+            (!item_id.empty() && !slot.item_id.empty() && item_id != slot.item_id) ||
+            (!call_id.empty() && !slot.call_id.empty() && call_id != slot.call_id))
+            throw TransportError("conflicting tool call identity");
+        if (index) {
+            slot.output_index = index;
+            by_output_index_[*index] = *pos;
+        }
         if (!item_id.empty()) {
-            auto it = by_item_id_.find(item_id);
-            if (it != by_item_id_.end()) return it->second;
+            slot.item_id = std::move(item_id);
+            by_item_id_[slot.item_id] = *pos;
         }
-        auto ev_item_id = str_or(e, "item_id");
-        if (!ev_item_id.empty()) {
-            auto it = by_item_id_.find(ev_item_id);
-            if (it != by_item_id_.end()) return it->second;
-        }
-        auto call_id = str_or(item, "call_id");
         if (!call_id.empty()) {
-            auto it = by_call_id_.find(call_id);
-            if (it != by_call_id_.end()) return it->second;
+            slot.call_id = std::move(call_id);
+            by_call_id_[slot.call_id] = *pos;
         }
-        auto ev_call_id = str_or(e, "call_id");
-        if (!ev_call_id.empty()) {
-            auto it = by_call_id_.find(ev_call_id);
-            if (it != by_call_id_.end()) return it->second;
-        }
-        if (tool_slots_.size() == 1 && !e.contains("output_index") && ev_item_id.empty() &&
-            ev_call_id.empty())
-            return size_t{0};
-        return std::nullopt;
-    }
-
-    void index_slot(size_t pos) {
-        const auto& slot = tool_slots_[pos];
-        if (slot.output_index) by_output_index_[*slot.output_index] = pos;
-        if (!slot.item_id.empty()) by_item_id_[slot.item_id] = pos;
-        if (!slot.call_id.empty()) by_call_id_[slot.call_id] = pos;
-    }
-
-    size_t upsert_slot(const Json& e, const Json& item) {
-        auto existing = find_slot(e, item);
-        size_t pos = existing ? *existing : tool_slots_.size();
-        if (!existing) tool_slots_.emplace_back();
-        auto& slot = tool_slots_[pos];
-        if (e.is_object() && e.contains("output_index") && e["output_index"].is_number_integer())
-            slot.output_index = e["output_index"].get<int64_t>();
-        auto iid = str_or(item, "id", str_or(e, "item_id"));
-        if (!iid.empty()) slot.item_id = std::move(iid);
-        auto cid = str_or(item, "call_id", str_or(e, "call_id"));
-        if (!cid.empty()) slot.call_id = std::move(cid);
-        index_slot(pos);
-        return pos;
+        return *pos;
     }
 
     void text(const std::string& chunk) {
@@ -397,28 +391,22 @@ class Decoder {
             if (!slot.done) throw TransportError("incomplete function arguments");
         }
         auto items = arr_or(response, "output");
+        const size_t streamed = tool_slots_.size();
+        std::vector<size_t> order;
         std::set<std::string> seen_call_ids;
         std::set<std::string> seen_reasoning_ids;
-        bool had_output_reasoning = false;
+        bool had_output_reasoning = false, had_output_text = false;
         std::string full;
         for (const auto& item : items) {
             if (!item.is_object()) continue;
             auto itype = str_or(item, "type");
             if (itype == "function_call") {
-                if (str_or(item, "status", "completed") != "completed")
-                    throw Error("incomplete tool call");
                 auto cid = str_or(item, "call_id");
-                if (!cid.empty()) seen_call_ids.insert(cid);
-                Json args = item.contains("arguments") ? item.at("arguments") : Json(nullptr);
-                bool args_empty =
-                    args.is_null() || (args.is_string() && trim(args.get<std::string>()).empty());
-                if (args_empty) {
-                    if (auto pos = find_slot(Json::object(), item)) {
-                        if (!tool_slots_[*pos].streamed_args.empty())
-                            args = tool_slots_[*pos].streamed_args;
-                    }
-                }
-                call(item, std::move(args));
+                if (cid.empty() || !seen_call_ids.insert(cid).second)
+                    throw Error("empty or duplicate tool call identifier");
+                auto pos = tool_slot(Json::object(), item);
+                tool_slots_[pos].item = item;
+                order.push_back(pos);
             } else if (itype == "reasoning") {
                 had_output_reasoning = true;
                 auto rid = str_or(item, "id");
@@ -427,7 +415,10 @@ class Decoder {
             } else if (itype == "message") {
                 for (const auto& part : arr_or(item, "content")) {
                     auto pt = str_or(part, "type");
-                    if (pt == "output_text") full += str_or(part, "text");
+                    if (pt == "output_text") {
+                        full += str_or(part, "text");
+                        had_output_text = true;
+                    }
                     if (pt == "refusal") stop_reason_ = "refusal";
                 }
             }
@@ -437,32 +428,37 @@ class Decoder {
             if (!rid.empty() ? !seen_reasoning_ids.contains(rid) : !had_output_reasoning)
                 opaque_.push_back(r);
         }
-        std::vector<size_t> order(tool_slots_.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            const auto& sa = tool_slots_[a];
-            const auto& sb = tool_slots_[b];
-            if (sa.output_index.has_value() != sb.output_index.has_value())
-                return sa.output_index.has_value();
-            if (sa.output_index && sb.output_index) return *sa.output_index < *sb.output_index;
-            return a < b;
-        });
+        // A complete terminal list defines its own order. A sparse one can update
+        // known slots, but must not move them ahead of omitted predecessors.
+        if (order.size() != tool_slots_.size()) {
+            if (streamed != tool_slots_.size())
+                throw TransportError("ambiguous partial tool call order");
+            order.resize(streamed);
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                const auto& x = tool_slots_[a].output_index;
+                const auto& y = tool_slots_[b].output_index;
+                if (x.has_value() != y.has_value()) return x.has_value();
+                return x < y;
+            });
+        }
         for (size_t pos : order) {
             const auto& slot = tool_slots_[pos];
             const auto& item = slot.item;
             if (str_or(item, "type") != "function_call") continue;
-            auto cid = str_or(item, "call_id");
-            if (!cid.empty() && seen_call_ids.contains(cid)) continue;
             if (str_or(item, "status", "completed") != "completed")
                 throw Error("incomplete tool call");
-            if (!cid.empty()) seen_call_ids.insert(cid);
             Json args = item.contains("arguments") ? item.at("arguments") : Json(nullptr);
             bool args_empty =
                 args.is_null() || (args.is_string() && trim(args.get<std::string>()).empty());
             if (args_empty && !slot.streamed_args.empty()) args = slot.streamed_args;
             call(item, std::move(args));
         }
-        if (!full.empty() && full.starts_with(text_)) text(full.substr(text_.size()));
+        if (had_output_text) {
+            if (!full.starts_with(text_))
+                throw TransportError("final text conflicts with streamed output");
+            text(full.substr(text_.size()));
+        }
         finished_ = true;
     }
 
@@ -567,7 +563,7 @@ class Decoder {
         } else if (type == "response.output_item.added" && e.contains("item") &&
                    str_or(e["item"], "type") == "function_call") {
             auto item = e.at("item");
-            size_t pos = upsert_slot(e, item);
+            size_t pos = tool_slot(e, item);
             auto& slot = tool_slots_[pos];
             auto initial_args = str_or(item, "arguments");
             if (slot.streamed_args.empty() && !initial_args.empty())
@@ -575,26 +571,22 @@ class Decoder {
             item["arguments"] = slot.streamed_args;
             slot.item = std::move(item);
         } else if (type == "response.function_call_arguments.delta") {
-            if (auto pos = find_slot(e)) {
-                auto& slot = tool_slots_[*pos];
-                slot.streamed_args += str_or(e, "delta");
-                slot.item["arguments"] = slot.streamed_args;
-            }
+            auto& slot = tool_slots_[tool_slot(e)];
+            slot.streamed_args += str_or(e, "delta");
+            slot.item["arguments"] = slot.streamed_args;
         } else if (type == "response.function_call_arguments.done") {
-            if (auto pos = find_slot(e)) {
-                auto& slot = tool_slots_[*pos];
-                auto done_args = str_or(e, "arguments");
-                if (!done_args.empty()) slot.streamed_args = std::move(done_args);
-                slot.item["arguments"] = slot.streamed_args;
-                slot.item["status"] = "completed";
-                slot.done = true;
-            }
+            auto& slot = tool_slots_[tool_slot(e)];
+            auto done_args = str_or(e, "arguments");
+            if (!done_args.empty()) slot.streamed_args = std::move(done_args);
+            slot.item["arguments"] = slot.streamed_args;
+            slot.item["status"] = "completed";
+            slot.done = true;
         } else if (type == "response.output_item.done" && e.contains("item") &&
                    e["item"].is_object()) {
             auto item = e.at("item");
             auto itype = str_or(item, "type");
             if (itype == "function_call") {
-                size_t pos = upsert_slot(e, item);
+                size_t pos = tool_slot(e, item);
                 auto& slot = tool_slots_[pos];
                 auto cur_args = str_or(item, "arguments");
                 if (cur_args.empty() && !slot.streamed_args.empty()) {

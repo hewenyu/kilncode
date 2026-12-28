@@ -3,8 +3,14 @@
 
 namespace kilncode {
 class Corps;
+class Registry;
+class Harness;
+class ApprovalBroker;
 class WaveScheduler {
     Corps& corps_;
+    const Harness& files_;
+    const Registry& plugins_;
+    ApprovalBroker& approvals_;
     struct Job;
     struct WaveContext;
 
@@ -18,7 +24,9 @@ class WaveScheduler {
     Result finalize_wave_report(WaveContext& ctx);
 
   public:
-    explicit WaveScheduler(Corps& corps) : corps_(corps) {}
+    WaveScheduler(Corps& corps, const Harness& files, const Registry& plugins,
+                  ApprovalBroker& approvals)
+        : corps_(corps), files_(files), plugins_(plugins), approvals_(approvals) {}
     Result spawn(const Json& args, const std::string& call_id);
 };
 } // namespace kilncode

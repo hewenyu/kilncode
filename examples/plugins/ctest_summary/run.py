@@ -13,3 +13,4 @@ proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
 result = {"passed": proc.returncode == 0, "exit": proc.returncode,
           "summary": proc.stdout[-(650 if proc.returncode == 0 else 5000):]}
 print(json.dumps(result, ensure_ascii=False))
+sys.exit(0 if result["passed"] else 1)

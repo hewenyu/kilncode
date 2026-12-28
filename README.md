@@ -174,7 +174,7 @@ kilncode forge "$HASH" check_project
 
 - Use `kilncode journal dev` to review diffs and `kilncode rollback dev` (or specify `dev/wave-01/unit-1` and a turn ID) to undo the latest unrolled turn. Rollback refuses to overwrite files whose version changed or whose pre-image cannot be verified; interrupted rollbacks can be safely retried to finish only remaining paths.
 - `kilncode clean dev` removes offline sessions without undoing files. Reusing a corps name never rolls back a prior generation.
-- If a managed edit reports `journal pending`, fix state-directory permissions and run `kilncode journal --json` to reconcile disk state against the pending record before retrying.
+- If a managed edit reports `journal pending`, fix state-directory permissions and run `kilncode journal --repair --json` to reconcile disk state against the pending record before retrying.
 - Built-in edits verify mtime and SHA-256 before writing. Assigning `files` to an executor restricts writes to those exact paths and removes the shell tool. Scan-tracked shell and writable plugins serialize per workspace while managed edits remain concurrent.
 - If `post_file_edit` fails with `changed=true`, inspect the already-saved file and handle only the failed hook step rather than repeating the write.
 - Retryable upstream failures (stream drop, timeout, 429, 5xx) attempt up to five times, then halt cleanly without silently switching models. Resume with `kilncode resume dev` (optionally overriding `--commander`).

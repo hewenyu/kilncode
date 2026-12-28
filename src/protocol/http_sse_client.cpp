@@ -202,7 +202,6 @@ struct Stream {
     }
 
     void process_line(std::string_view line) {
-        sse_started = true;
         if (line.empty()) {
             dispatch();
         } else if (line.starts_with("event:")) {
@@ -243,11 +242,17 @@ struct Stream {
         }
         if (!sse_started) {
             auto first = buffer.find_first_not_of("\r\n\t ");
-            if (first != buffer.npos && buffer[first] == '{') {
+            if (first == buffer.npos) {
+                // Both formats allow leading blank lines. Decide only after seeing data.
+                buffer.clear();
+                return;
+            }
+            if (buffer[first] == '{') {
                 plain = true;
                 last_data_at = SteadyClock::now();
                 return;
             }
+            sse_started = true;
         }
         size_t start = 0;
         size_t search_from = scan_offset;

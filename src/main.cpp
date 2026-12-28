@@ -21,7 +21,7 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode context [代号] [--step N]        还原模型输入
   kilncode stats | scripts [关键词]          汇总调用或查看实际脚本
   kilncode candidates | forge 哈希 插件名     聚类重复命令或生成插件
-  kilncode journal [代号]                  查看文件变更和补丁
+  kilncode journal [代号] [--repair]       查看变更，显式修复待确认记录
   kilncode rollback 代号 [轮次]             仅在版本仍匹配时回滚
   kilncode clean [代号]                    清理本工作区已离线的历史兵团
 
@@ -112,6 +112,8 @@ int cli(int argc, char** argv) {
             opt.headless = true;
         else if (arg == "--json")
             opt.json = true;
+        else if (arg == "--repair")
+            opt.repair = true;
         else if (arg == "--all")
             all = true;
         else if (arg == "--urgent")
@@ -137,6 +139,7 @@ int cli(int argc, char** argv) {
     auto& a = opt.args;
     auto cmd = opt.command;
     const bool run_cmd = cmd.empty() || cmd == "run" || cmd == "swarm" || cmd == "resume";
+    if (opt.repair && cmd != "journal") throw Error("--repair requires journal");
     if (opt.step && cmd != "context") throw Error("--step requires context");
     if (all && cmd != "status" && cmd != "ls") throw Error("--all requires status or ls");
     if (urgent && cmd != "send") throw Error("--urgent requires send");
@@ -166,6 +169,7 @@ int cli(int argc, char** argv) {
             result = notify_peer(paths, a[0],
                                  {{"op", "send_msg"},
                                   {"from", opt.id.empty() ? "operator" : opt.id},
+                                  {"sender_kind", opt.id.empty() ? "operator" : "corps"},
                                   {"priority", urgent ? "urgent" : "normal"},
                                   {"content", join(a, 1)}},
                                  {});

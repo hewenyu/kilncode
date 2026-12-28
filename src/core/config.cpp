@@ -268,7 +268,7 @@ Settings::Settings(Paths p, std::string cli_permission) : paths(std::move(p)), d
         m.base_url = d.contains("base_url") && d.at("base_url").is_string()
                          ? d.at("base_url").get<std::string>()
                          : std::string{};
-        m.auth = AuthSpec::parse(name, d, m.protocol);
+        m.auth = AuthSpec::parse(name, d);
         bool needs_base_url = (m.auth.kind != "sprite_connector");
         if (m.model.empty() || (needs_base_url && m.base_url.empty()))
             throw Error("invalid profile " + name + "; use model, base_url and api_key_env");

@@ -10,7 +10,13 @@ namespace kilncode {
 namespace {
 constexpr size_t kMaxEventLine = 8 * 1024 * 1024;
 
-Json read_lines_from_fd(int fd, const fs::path& path, uint64_t end, uint64_t& from) {
+void remember_turn(std::deque<uint64_t>& starts, uint64_t offset) {
+    starts.push_back(offset);
+    if (starts.size() > 50) starts.pop_front(); // tail_turns RPC limit
+}
+
+Json read_lines_from_fd(int fd, const fs::path& path, uint64_t end, uint64_t& from,
+                        std::deque<uint64_t>* starts = nullptr) {
     Json rows = Json::array();
     if (from >= end) return rows;
     std::string pending;
@@ -36,6 +42,7 @@ Json read_lines_from_fd(int fd, const fs::path& path, uint64_t end, uint64_t& fr
             if (!item.is_object())
                 throw Error("invalid record at byte " + std::to_string(from) + " in " +
                             path.string());
+            if (starts && item.at("type") == "user_input") remember_turn(*starts, from);
             from += (nl - start) + 1;
             rows.push_back(std::move(item));
             start = nl + 1;
@@ -66,7 +73,7 @@ Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& pa
     if (resume) {
         const auto size = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
         uint64_t offset = 0;
-        events_ = read_lines_from_fd(fd_.get(), path, size, offset);
+        events_ = read_lines_from_fd(fd_.get(), path, size, offset, &turn_offsets_);
         uint64_t n = 0;
         for (auto& row : events_) {
             if (row.at("seq") != ++n || row.at("corps_id") != corps_)
@@ -137,7 +144,8 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
         write_all(fd_.get(), bytes);
         if (type == "user_input" || type == "assistant_output" || type == "tool_call" ||
             type == "tool_result" || type == "compaction" || type == "corps_halted" ||
-            type == "turn_error" || type == "session_meta") {
+            type == "turn_error" || type == "session_meta" || type == "corps_msg_in" ||
+            type == "context_note") {
             if (fsync(fd_.get()) < 0) system_error("sync session log");
         }
         committed_offset_ += bytes.size();
@@ -150,9 +158,26 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
         if (rc < 0) poisoned_ = true;
         throw;
     }
+    if (type == "user_input") remember_turn(turn_offsets_, committed_offset_ - bytes.size());
     events_.push_back(std::move(row));
     account(events_.back());
+    if (type == "compaction") discard_compacted();
     if (publish) publish(events_.back());
+}
+
+void Log::discard_compacted() {
+    if (last_anchor_ <= first_event_) return;
+    events_.erase(events_.begin(), events_.begin() + (last_anchor_ - first_event_));
+    first_event_ = last_anchor_;
+}
+
+Json Log::recent_turns(int count) const {
+    if (!first_event_ || turn_offsets_.empty()) return tail_turns(events_, count);
+    // A compacted goal can span the anchor. Read complete turns from the already
+    // open session descriptor, bounded by the requested count and committed bytes.
+    auto from = turn_offsets_[turn_offsets_.size() - std::min<size_t>(count, turn_offsets_.size())];
+    return tail_turns(read_lines_from_fd(fd_.get(), cfg_.paths.sessions / (corps_ + ".jsonl"),
+                                         committed_offset_, from), count);
 }
 
 std::string encode_wave_report(Json& report) {
@@ -167,9 +192,12 @@ std::string encode_wave_report(Json& report) {
     report["compact"] = true;
     const size_t n = std::max<size_t>(1, report.at("reports").size());
     const size_t summary_cap = std::max<size_t>(120, std::min<size_t>(600, 8000 / n));
+    // Every pass must count from the full reports, never the preceding truncated arrays.
+    const auto original = std::move(report.at("reports"));
     auto trim_stage = [&](size_t s_cap, size_t max_changes, size_t max_risks, size_t r_cap,
                           bool drop_arrays) {
-        for (auto& entry : report["reports"]) {
+        report["reports"] = Json::array();
+        for (const auto& entry : original) {
             Json out = {{"ok", entry.value("ok", false)}, {"actor", entry.value("actor", "")}};
             if (entry.contains("name")) out["name"] = entry.at("name");
             if (entry.contains("process_ok")) out["process_ok"] = entry.at("process_ok");
@@ -206,7 +234,7 @@ std::string encode_wave_report(Json& report) {
                         out["risks_omitted"] = entry.at("risks").size() - max_risks;
                 }
             }
-            entry = std::move(out);
+            report["reports"].push_back(std::move(out));
         }
     };
     trim_stage(summary_cap, 16, 8, 200, false);
@@ -305,32 +333,30 @@ void Log::repair() {
 }
 
 void Log::setup(const std::string& instructions, const Json& tools) {
+    // On resume the commander first reconciles the snapshot and reconstructs
+    // work in progress, including pre-compaction calls. The live window can now advance.
+    discard_compacted();
     Json setup = {{"kind", "setup"}, {"instructions", cfg_.clean(instructions)}, {"tools", tools}};
-    for (auto it = events_.rbegin(); it != events_.rend(); ++it) {
-        if (it->at("type") != "session_meta" || it->at("payload").value("kind", "") != "setup")
-            continue;
-        if (it->at("payload") == setup) return;
-        break;
-    }
+    if (setup_ == setup) return;
     append("session_meta", std::move(setup));
 }
 
+static Json project_request(const Json& events, size_t index, size_t start, const Json& header);
+
 Json Log::request() {
     auto m = cfg_.active(role_);
+    // A zero summary budget or an unchanged anchor can leave an over-limit
+    // window intact. Never record or send that request.
+    if (tokens() > m.context_limit)
+        throw Error("active history exceeds context_limit; split the input or select a larger profile");
     auto payload = m.request_options();
     payload["context_limit"] = m.context_limit;
     payload["compact_ratio"] = m.compact_ratio;
     append("model_request", std::move(payload));
-    return compile_request(events_, seq() - 1);
+    return project_request(events_, events_.size() - 1, 0, setup_);
 }
 
 Json compile_request(const Json& events, size_t index) {
-    const auto& request = events.at(index);
-    const auto origin = request.at("protocol_origin").get<std::string>();
-    const auto req_profile = request.value("profile", std::string{});
-    const auto req_model = request.value("model", std::string{});
-    const auto anthropic = origin == "anthropic_messages";
-    const auto req_wire = request.at("payload").value("wire", Json::object());
     size_t start = 0, setup = 0;
     bool found_setup = false;
     for (size_t pos = index; pos-- > 0;) {
@@ -344,7 +370,16 @@ Json compile_request(const Json& events, size_t index) {
         if (found_setup && start) break;
     }
     if (!found_setup) throw Error("session log missing setup metadata before model request");
-    const auto& header = events.at(setup).at("payload");
+    return project_request(events, index, start, events.at(setup).at("payload"));
+}
+
+static Json project_request(const Json& events, size_t index, size_t start, const Json& header) {
+    const auto& request = events.at(index);
+    const auto origin = request.at("protocol_origin").get<std::string>();
+    const auto req_profile = request.value("profile", std::string{});
+    const auto req_model = request.value("model", std::string{});
+    const auto anthropic = origin == "anthropic_messages";
+    const auto req_wire = request.at("payload").value("wire", Json::object());
     Events projected{{{"type", "setup"},
                       {"instructions", header.at("instructions")},
                       {"tools", header.at("tools")}}};
@@ -409,7 +444,8 @@ Json compile_request(const Json& events, size_t index) {
             std::string id = raw;
             if (!identifier(raw) || event.at("protocol_origin") != origin || assigned.contains(raw))
                 id = (anthropic ? "toolu_" : "call_") +
-                     sha256(raw + ":" + std::to_string(j)).substr(0, 24);
+                     sha256(raw + ":" + std::to_string(event.at("seq").get<size_t>() - 1))
+                         .substr(0, 24);
             assigned.insert(id);
             ids[raw] = id;
             if (!last) throw Error("tool call missing assistant event");

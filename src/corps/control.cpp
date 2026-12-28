@@ -67,6 +67,7 @@ void Corps::refresh(bool notify) {
     meta_["status"] = status;
     auto active_profile = cfg_.active(role_);
     meta_["context"] = {{"used", log_->tokens()},
+                        {"resident_events", log_->events().size()},
                         {"limit", active_profile.context_limit},
                         {"compact_ratio", active_profile.compact_ratio}};
     meta_["routing"] = cfg_.routing();
@@ -154,9 +155,14 @@ Json Corps::control(const Json& req) {
     auto op = req.at("op").get<std::string>();
     if (op == "snapshot") return meta_;
     if (op == "tail_turns")
-        return {{"turns", tail_turns(log_->events(), std::clamp(req.value("limit", 5), 1, 50))}};
-    if (op == "changes")
-        return {{"changes", journal_view(cfg_.paths, opt_.id, 40)}};
+        return {{"turns", log_->recent_turns(std::clamp(req.value("limit", 5), 1, 50))}};
+    if (op == "changes") {
+        try {
+            return {{"changes", journal_view(cfg_.paths, opt_.id, 40)}};
+        } catch (const JournalBusy&) {
+            return {{"busy", true}, {"changes", Json::array()}};
+        }
+    }
     if (op == "switch_model" || op == "set_reasoning") return switch_route(req);
     if (op == "resolve_approval") {
         auto id = req.at("approval_id").get<std::string>();
@@ -165,6 +171,8 @@ Json Corps::control(const Json& req) {
         return {{"approval_id", id}, {"resolved", true}};
     }
     if (op == "send_msg") {
+        if (req.contains("target_session_id") && req.at("target_session_id") != opt_.session_id)
+            throw Error("session changed before delivery: " + opt_.id);
         auto message = req;
         cfg_.scrub(message);
         auto id = enqueue(cfg_.paths.run, opt_.id, message);
@@ -258,7 +266,7 @@ std::string next_word(std::istringstream& in) {
 }
 std::string rest_line(std::istringstream& in) {
     std::string line;
-    std::getline(in, line);
+    std::getline(in, line, '\0');
     return trim(line);
 }
 void show_levels(const Settings& settings, const std::string& role) {
@@ -383,12 +391,6 @@ bool Corps::command(const std::string& line) {
     } else if (cmd == "/rollback") {
         auto arg = rest_line(input);
         uint64_t turn = arg.empty() ? 0 : parse_positive_uint<uint64_t>(arg, "invalid turn ID");
-        struct Restore {
-            uint64_t& id;
-            uint64_t previous;
-            ~Restore() { id = previous; }
-        } restore{files_.turn_id, files_.turn_id};
-        files_.turn_id = log_->seq() + 1;
         std::cerr << "  " << printable(files_.rollback(opt_.id, turn).content) << "\n";
     } else if (cmd == "/journal" || cmd == "/forge" || cmd == "/clean") {
         Options query;

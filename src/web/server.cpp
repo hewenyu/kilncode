@@ -363,13 +363,18 @@ int web(Settings cfg, Options options, const fs::path& program) {
                 if (name == "tail_turns") {
                     auto path = sock.parent_path().parent_path() / "sessions" / (id + ".jsonl");
                     int limit = std::clamp(op.value("limit", 5), 1, 50);
-                    reply(res, {{"turns", tail_turns(lines(path), limit)}});
+                    reply(res, {{"turns", tail_turns(lines(path, LineLock::Session), limit)}});
                     return;
                 }
                 throw Error("corps offline");
             }
             if (name == "subscribe") throw Error("use /api/events");
-            if (name == "send_msg") op["from"] = "operator";
+            if (name == "send_msg") {
+                op["from"] = "operator";
+                op["sender_kind"] = "operator";
+                if (!op.contains("target_session_id"))
+                    op["target_session_id"] = row.value("session_id", "");
+            }
             reply(res, rpc(sock, op));
         } catch (const std::exception& e) {
             reply(res, {{"error", cfg.clean(e.what())}}, 409);

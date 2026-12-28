@@ -345,7 +345,6 @@ struct WaveScheduler::Job {
 };
 
 struct WaveScheduler::WaveContext {
-    std::string call_id;
     std::string wave;
     fs::path dir;
     std::set<std::string> mailboxes{"leader"};
@@ -471,24 +470,24 @@ int run_wave_worker(int fd) {
 }
 
 bool WaveScheduler::validate_wave_units(const Json& args, WaveContext& ctx, Result& early_result) {
-    auto& cfg = corps_.cfg_;
-    auto& meta = corps_.meta_;
-    auto& files = corps_.files_;
-    auto& plugins = corps_.plugins_;
-    auto& actor = corps_.actor_;
-    if (corps_.unit_.active()) throw Error("maximum depth is 2");
+    auto& cfg = corps_.settings();
+    auto& files = files_;
+    auto& plugins = plugins_;
+    auto& actor = corps_.actor();
+    if (corps_.unit().active()) throw Error("maximum depth is 2");
     auto tasks = args.contains("units") ? args.at("units") : Json::array({args});
     if (tasks.empty()) throw Error("spawn_unit requires at least one task");
     if (tasks.size() > static_cast<size_t>(cfg.slots)) {
         early_result = {dump({{"error", "max_concurrent_units exceeded"},
                               {"limit", cfg.slots},
-                              {"active_slots", meta.at("active_units")}}),
+                              {"active_slots", corps_.active_units()}}),
                         "error"};
         return false;
     }
-    ctx.wave = wave_name(corps_.wave_ + 1);
+    ctx.wave = wave_name(corps_.wave() + 1);
     ctx.dir = cfg.paths.run / (actor + "." + ctx.wave);
-    std::set<std::string> names{"leader"}, claims;
+    std::set<std::string> names{"leader"};
+    std::vector<std::pair<std::string, std::string>> claims;
     for (const auto& task : tasks) {
         Job job;
         auto& unit = job.unit;
@@ -528,7 +527,7 @@ bool WaveScheduler::validate_wave_units(const Json& args, WaveContext& ctx, Resu
         }
         unit.effort = with_effort(target, chosen).reasoning_level.value_or("");
         unit.dir = ctx.dir;
-        unit.turn_id = corps_.turn_id_;
+        unit.turn_id = corps_.turn_id();
         unit.timeout = task.value("timeout_sec", cfg.timeout);
         job.steps = task.value("max_turns", cfg.unit_turns);
         unit.restricted = task.contains("files");
@@ -537,10 +536,18 @@ bool WaveScheduler::validate_wave_units(const Json& args, WaveContext& ctx, Resu
             if (path.find_first_of("*?[]") != path.npos || fs::is_directory(cfg.paths.root / path))
                 throw Error("unit assignments must use exact file paths");
             auto key = folded(path);
-            for (auto& other : claims)
+            for (const auto& [other, claimed] : claims) {
+                if (other == key && path != claimed) {
+                    // Keep the conservative policy for ambiguous new names. Existing
+                    // case variants may refer to distinct files on this volume.
+                    std::error_code ec;
+                    if (!fs::equivalent(cfg.paths.root / path, cfg.paths.root / claimed, ec) && !ec)
+                        continue;
+                }
                 if (other == key || key.starts_with(other + "/") || other.starts_with(key + "/"))
                     throw Error("conflicting file ownership: " + path);
-            claims.insert(key);
+            }
+            claims.emplace_back(key, path);
             unit.files.push_back(path);
         }
         ctx.jobs.push_back(std::move(job));
@@ -551,7 +558,7 @@ bool WaveScheduler::validate_wave_units(const Json& args, WaveContext& ctx, Resu
 void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string>& seen_approvals,
                                        bool cleanup) {
     if (!job.link) return;
-    auto& approvals = corps_.approvals_;
+    auto& approvals = approvals_;
     bool dirty = false;
     // Once waitpid has reaped the unit this is the last chance to read its report.
     for (int j = 0; job.pid < 0 || j < 96; ++j) {
@@ -647,7 +654,7 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                     !p.contains("actor") || !p.at("actor").is_string() ||
                     p.at("actor").get<std::string>() != job.unit.actor ||
                     !p.contains("corps_id") || !p.at("corps_id").is_string() ||
-                    p.at("corps_id").get<std::string>() != corps_.opt_.id ||
+                    p.at("corps_id").get<std::string>() != corps_.options().id ||
                     !p.contains("tool_name") || !p.at("tool_name").is_string() ||
                     p.at("tool_name").get<std::string>().empty() ||
                     !p.contains("arguments") || !p.at("arguments").is_object() ||
@@ -664,7 +671,6 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                     !event.at("payload").at("path").is_string())
                     throw Error("invalid file_mutation payload");
                 auto file = event.at("payload").at("path").get<std::string>();
-                corps_.changes_.insert(file);
                 row["changes"].push_back(file);
             } else if (type == "subagent_result") {
                 if (job.has_result) throw Error("duplicate subagent_result");
@@ -684,7 +690,7 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                 job.result = p;
                 continue;
             }
-            if (type != "approval_resolved") corps_.emit(event);
+            if (type != "approval_resolved") corps_.worker_event(event);
             if (type == "approval_requested" || type == "unit_state" || type == "file_mutation")
                 dirty = true;
         } catch (const std::exception&) {
@@ -697,8 +703,8 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
 }
 
 void WaveScheduler::spawn_wave_jobs(WaveContext& ctx) {
-    auto& cfg = corps_.cfg_;
-    auto& opt = corps_.opt_;
+    auto& cfg = corps_.settings();
+    auto& opt = corps_.options();
     const auto exe = program_path().string();
     auto state_env = "KILNCODE_HOME=" + cfg.paths.home.string();
     std::vector<char*> envp;
@@ -788,11 +794,11 @@ void WaveScheduler::spawn_wave_jobs(WaveContext& ctx) {
         wipe_json_secrets(boot["secrets"]);
         bool ok_boot = write_bootstrap(
             job.link, frame, [&] { corps_.pulse(); },
-            [&] { return interrupted || terminating || corps_.paused_ || corps_.stop_; });
+            [&] { return corps_.cancelled(); });
         wipe_string(frame);
         if (!ok_boot) {
-            if (interrupted || terminating || corps_.paused_ || corps_.stop_) {
-                job.cancel(corps_.paused_ ? "paused" : "interrupted");
+            if (corps_.cancelled()) {
+                job.cancel(corps_.paused() ? "paused" : "interrupted");
             } else if (!job.stopping) {
                 job.cancel("failed to initialize executor");
             }
@@ -801,11 +807,9 @@ void WaveScheduler::spawn_wave_jobs(WaveContext& ctx) {
 }
 
 void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
-    auto& cfg = corps_.cfg_;
-    auto& opt = corps_.opt_;
-    auto& meta = corps_.meta_;
-    auto& log = corps_.log_;
-    auto& approvals = corps_.approvals_;
+    auto& cfg = corps_.settings();
+    auto& opt = corps_.options();
+    auto& approvals = approvals_;
     size_t remaining = ctx.jobs.size();
     while (remaining) {
         corps_.pulse();
@@ -814,11 +818,11 @@ void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
         for (size_t i = 0; i < ctx.jobs.size(); ++i) {
             auto& job = ctx.jobs[i];
             if (job.pid < 0) continue;
-            auto& row = meta["active_units"][i];
+            auto& row = corps_.active_units()[i];
             consume_job_frames(job, row, ctx.seen_approvals);
             job.flush_outbound();
-            if (interrupted || terminating || corps_.paused_ || corps_.stop_)
-                job.cancel(corps_.paused_ ? "paused" : "interrupted");
+            if (corps_.cancelled())
+                job.cancel(corps_.paused() ? "paused" : "interrupted");
             job.check_timeout();
             int status = 0;
             auto done = waitpid(job.pid, &status, WNOHANG);
@@ -861,15 +865,12 @@ void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
                 report["changes"] = row.at("changes");
             if (!report.contains("risks") || !report.at("risks").is_array())
                 report["risks"] = Json::array();
-            row["status"] = ok ? "done" : job.stopping ? "interrupted" : "error";
-            row["changes"] = report.at("changes");
-            row["summary"] = clip(report.value("summary", ""), 400);
+            if (job.stopping) report["interrupted"] = true;
             auto route = with_effort(cfg.profiles.at(job.unit.profile), job.unit.effort);
-            log->append("subagent_result", report, nullptr, &route);
+            corps_.complete_unit(row, report, route);
             if (!opt.headless)
                 std::cerr << "  " << (ok ? "✓ " : "× ") << job.unit.name << "  "
                           << one_line(report.value("summary", ""), 160) << "\n";
-            corps_.refresh();
         }
         if (remaining) {
             if (fds.empty())
@@ -881,19 +882,15 @@ void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
 }
 
 void WaveScheduler::cleanup_wave_dir(const WaveContext& ctx) {
-    auto& meta = corps_.meta_;
-    meta["last_units"] = meta.at("active_units");
-    meta["active_units"] = Json::array();
-    corps_.refresh();
+    corps_.finish_wave();
     std::error_code ec;
     fs::remove_all(ctx.dir, ec);
 }
 
 void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
-    auto& meta = corps_.meta_;
     for (size_t i = 0; i < ctx.jobs.size(); ++i) {
         try {
-            consume_job_frames(ctx.jobs[i], meta["active_units"][i], ctx.seen_approvals, true);
+            consume_job_frames(ctx.jobs[i], corps_.active_units()[i], ctx.seen_approvals, true);
         } catch (...) {
         }
         ctx.jobs[i].cancel("cancelled");
@@ -905,7 +902,7 @@ void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
                 auto done = waitpid(job.pid, nullptr, WNOHANG);
                 if (done == job.pid || (done < 0 && errno != EINTR)) break;
                 try {
-                    consume_job_frames(job, meta["active_units"][i], ctx.seen_approvals, true);
+                    consume_job_frames(job, corps_.active_units()[i], ctx.seen_approvals, true);
                 } catch (...) {
                 }
                 job.check_timeout();
@@ -913,7 +910,7 @@ void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
             }
             job.pid = -1;
             try {
-                consume_job_frames(job, meta["active_units"][i], ctx.seen_approvals, true);
+                consume_job_frames(job, corps_.active_units()[i], ctx.seen_approvals, true);
             } catch (...) {
             }
         }
@@ -957,29 +954,26 @@ Result WaveScheduler::finalize_wave_report(WaveContext& ctx) {
 }
 
 Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
-    WaveContext ctx{call_id, {}, {}, {"leader"}, {}, {}};
+    WaveContext ctx;
     Result early;
     if (!validate_wave_units(args, ctx, early)) return early;
 
-    auto& cfg = corps_.cfg_;
-    auto& meta = corps_.meta_;
-    auto& log = corps_.log_;
-    auto& actor = corps_.actor_;
-    ++corps_.wave_;
+    auto& cfg = corps_.settings();
+    auto& actor = corps_.actor();
     {
         std::error_code ec;
         fs::remove_all(ctx.dir, ec);
     }
     private_dir(ctx.dir);
     private_dir(cfg.paths.sessions / (actor + ".sub"));
-    meta["active_units"] = Json::array();
+    corps_.begin_wave();
     for (auto& job : ctx.jobs) {
         auto& u = job.unit;
         u.peers = ctx.mailboxes;
         auto route = with_effort(cfg.profiles.at(u.profile), u.effort);
         Json row = {{"actor", u.actor},
                     {"call_id", call_id},
-                    {"wave_index", corps_.wave_},
+                    {"wave_index", corps_.wave()},
                     {"name", u.name},
                     {"task", clip(u.task, 500)},
                     {"files", u.files},
@@ -990,11 +984,10 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
                     {"status", "assigned"},
                     {"max_turns", job.steps},
                     {"timeout_sec", u.timeout}};
-        log->append("subagent_spawn", row, nullptr, &route);
-        meta["active_units"].push_back(row);
+        corps_.assign_unit(row, route);
     }
     corps_.refresh();
-    if (corps_.interactive_) render_units(meta.at("active_units"));
+    if (corps_.interactive()) render_units(corps_.active_units());
     try {
         spawn_wave_jobs(ctx);
         drive_wave_loop(ctx);

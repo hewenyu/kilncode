@@ -61,8 +61,6 @@ class Harness {
                  int64_t prev_scan_wall_ns = 0) const;
     Json prepare(const std::string& path, const Version& before, const Version& after,
                  const std::string& via) const;
-    void journal(const std::string& path, const Version& before, const Version& after,
-                 const std::string& via, std::vector<Json>* emitted = nullptr);
     std::string conflict(const std::string& path, const Version& before,
                          const Version& after) const;
     Result replace(const std::string& path, const Version& before, const Version& after,
@@ -84,5 +82,6 @@ class Harness {
     Result rollback(const std::string& owner, uint64_t turn = 0);
     std::string territory(const std::string& path) const;
 };
+void repair_journal(const Paths& paths);
 Json journal_view(const Paths& paths, const std::string& owner = {}, size_t limit = 100);
 }

@@ -34,9 +34,6 @@ struct AuthSpec {
     std::vector<std::string> env_vars() const;
     std::string display_source(const std::string& resolved_env = {}) const;
     static AuthSpec parse(const std::string& profile_name, const Json& profile_def);
-    static AuthSpec parse(const std::string& profile_name, const Json& profile_def, ProtocolKind) {
-        return parse(profile_name, profile_def);
-    }
 };
 
 struct AuthContext {

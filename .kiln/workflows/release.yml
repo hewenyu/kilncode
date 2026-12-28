@@ -32,31 +32,7 @@ jobs:
             build-essential ca-certificates libcurl4-openssl-dev libssl-dev nlohmann-json3-dev python3
       - name: Build, test, and stage Linux ${{ matrix.arch }} release binary
         run: |
-          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
-          ver="1.0.0"
-          if [ "${RELEASE_FULL_REF#refs/tags/}" != "$RELEASE_FULL_REF" ]; then
-            case "$RELEASE_REF" in
-              v*)
-                candidate="${RELEASE_REF#v}"
-                if ! printf '%s\n' "$candidate" | grep -Eq "$SEMVER_RE"; then
-                  echo "error: invalid release tag '${RELEASE_REF}' (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
-                  exit 1
-                fi
-                ver="$candidate"
-                ;;
-              *)
-                echo "error: release tag '${RELEASE_REF}' must start with 'v'" >&2
-                exit 1
-                ;;
-            esac
-          elif [ -z "$RELEASE_FULL_REF" ] && [ "${RELEASE_REF#v}" != "$RELEASE_REF" ]; then
-            candidate="${RELEASE_REF#v}"
-            if ! printf '%s\n' "$candidate" | grep -Eq "$SEMVER_RE"; then
-              echo "error: invalid release tag '${RELEASE_REF}' (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
-              exit 1
-            fi
-            ver="$candidate"
-          fi
+          ver="$(node npm/release-version.mjs)" || exit 1
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DKILNCODE_VERSION="${ver}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
@@ -71,7 +47,7 @@ jobs:
 
   macos:
     runs-on: darwin/arm64
-    runtimes: [cmake, ninja, sccache]
+    runtimes: [node, cmake, ninja, sccache]
     inputs: ["**"]
     network: true
     resources: { cpu: 4, memory: 6Gi }
@@ -85,31 +61,7 @@ jobs:
     steps:
       - name: Build, verify, and stage macOS arm64 and amd64 release binaries
         run: |
-          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
-          ver="1.0.0"
-          if [ "${RELEASE_FULL_REF#refs/tags/}" != "$RELEASE_FULL_REF" ]; then
-            case "$RELEASE_REF" in
-              v*)
-                candidate="${RELEASE_REF#v}"
-                if ! printf '%s\n' "$candidate" | grep -Eq "$SEMVER_RE"; then
-                  echo "error: invalid release tag '${RELEASE_REF}' (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
-                  exit 1
-                fi
-                ver="$candidate"
-                ;;
-              *)
-                echo "error: release tag '${RELEASE_REF}' must start with 'v'" >&2
-                exit 1
-                ;;
-            esac
-          elif [ -z "$RELEASE_FULL_REF" ] && [ "${RELEASE_REF#v}" != "$RELEASE_REF" ]; then
-            candidate="${RELEASE_REF#v}"
-            if ! printf '%s\n' "$candidate" | grep -Eq "$SEMVER_RE"; then
-              echo "error: invalid release tag '${RELEASE_REF}' (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
-              exit 1
-            fi
-            ver="$candidate"
-          fi
+          ver="$(node npm/release-version.mjs)" || exit 1
           cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DKILNCODE_VERSION="${ver}" \

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <memory>
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
 #else
@@ -56,28 +57,37 @@ std::string env(const std::string& key, std::string fallback) {
 }
 
 std::string sha256(std::string_view text) {
+    return sha256_chunks([&](const TextSink& consume) { consume(text); });
+}
+
+std::string sha256_chunks(const std::function<void(const TextSink&)>& read) {
 #ifdef __APPLE__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
-    const char* ptr = text.data();
-    size_t remaining = text.size();
-    while (remaining > 0) {
-        auto chunk = static_cast<CC_LONG>(std::min<size_t>(remaining, 0x40000000ULL));
-        CC_SHA256_Update(&ctx, ptr, chunk);
-        ptr += chunk;
-        remaining -= chunk;
-    }
+    read([&](std::string_view text) {
+        while (!text.empty()) {
+            auto chunk = static_cast<CC_LONG>(std::min<size_t>(text.size(), 0x40000000ULL));
+            CC_SHA256_Update(&ctx, text.data(), chunk);
+            text.remove_prefix(chunk);
+        }
+    });
     unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(bytes, &ctx);
 #pragma clang diagnostic pop
     constexpr unsigned n = CC_SHA256_DIGEST_LENGTH;
 #else
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
+        throw Error("SHA-256 init failed");
+    read([&](std::string_view text) {
+        if (EVP_DigestUpdate(ctx.get(), text.data(), text.size()) != 1)
+            throw Error("SHA-256 update failed");
+    });
     unsigned char bytes[EVP_MAX_MD_SIZE];
     unsigned n = 0;
-    if (EVP_Digest(text.data(), text.size(), bytes, &n, EVP_sha256(), nullptr) != 1)
-        throw Error("SHA-256 failed");
+    if (EVP_DigestFinal_ex(ctx.get(), bytes, &n) != 1) throw Error("SHA-256 failed");
 #endif
     constexpr char digits[] = "0123456789abcdef";
     std::string hash;
@@ -422,7 +432,7 @@ void append_line(const fs::path& path, const Json& row, bool sync) {
 }
 
 std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,
-                                                          size_t limit) {
+                                                          size_t limit, LineLock lock) {
     constexpr size_t kMaxLine = 8 * 1024 * 1024;
     std::vector<std::pair<Json, uint64_t>> rows;
     Fd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
@@ -431,11 +441,14 @@ std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, 
         if (errno == ELOOP) throw Error("invalid journal path");
         system_error("open " + path.string());
     }
-    const auto fname = path.filename().string();
-    const bool shared_jsonl = fname.ends_with(".inbox.jsonl") || fname == "blackboard.jsonl" ||
-                              fname == "file_journal.jsonl";
-    if (shared_jsonl) {
+    if (lock == LineLock::Shared) {
         flock_interruptible(fd.get(), LOCK_SH, "lock journal for reading");
+    } else if (lock == LineLock::TryShared) {
+        while (flock(fd.get(), LOCK_SH | LOCK_NB) < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EWOULDBLOCK || errno == EAGAIN) throw JournalBusy("journal busy; retry");
+            system_error("lock journal for reading");
+        }
     }
     const auto end = static_cast<uint64_t>(journal_size(fd.get(), path));
     if (from > end) from = static_cast<uint64_t>(line_boundary(fd.get(), static_cast<off_t>(end)));
@@ -474,17 +487,17 @@ std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, 
     }
     return rows;
 }
-Json lines(const fs::path& path, uint64_t& from, size_t limit) {
+Json lines(const fs::path& path, uint64_t& from, size_t limit, LineLock lock) {
     Json rows = Json::array();
-    for (auto& [item, off] : lines_with_offsets(path, from, limit)) {
+    for (auto& [item, off] : lines_with_offsets(path, from, limit, lock)) {
         (void)off;
         rows.push_back(std::move(item));
     }
     return rows;
 }
-Json lines(const fs::path& path) {
+Json lines(const fs::path& path, LineLock lock) {
     uint64_t from = 0;
-    return lines(path, from);
+    return lines(path, from, SIZE_MAX, lock);
 }
 
 std::string next_id(const Paths& paths) {

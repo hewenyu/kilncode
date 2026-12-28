@@ -70,6 +70,7 @@ let frameId, feedKey, lastLogKey = "", activeDialog, activeToast, lastLog = null
 let pollTimer = null, refreshDebounceTimer = null, authFailed = false, reviewCursor = 0;
 const sseChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kiln-events:" + location.host) : null;
 const dismissed = new Set(), events = new Map(), deltas = new Map(), drafts = new Map(), busyActions = new Map();
+const sessionKey = c => JSON.stringify([c.corps_id, c.session_id]);
 const current = () => corps.find(r => r.corps_id === selected);
 const visible = () => corps.filter(c => scope === "all" || c.root === root);
 const byRecent = (a,b) => Number(b.online) - Number(a.online) || (b.updated_ms - a.updated_ms);
@@ -182,10 +183,10 @@ function overview() {
 }
 function frame(c) {
   $("#view")._content = undefined;
-  frameId = selected;
+  frameId = sessionKey(c);
   feedKey = lastFeed = lastLogKey = "";
   lastLog = null;
-  const draft = drafts.get(selected) || {};
+  const draft = drafts.get(frameId) || {};
   $("#view").innerHTML = `<div id="title"></div><div id="alerts"></div>
     <div class="layout">
       <div class="stack">
@@ -414,7 +415,7 @@ function render(force = false) {
   renderList();
   const c = current();
   if (c) {
-    if (frameId !== selected) frame(c);
+    if (frameId !== sessionKey(c)) frame(c);
     renderTitle(c);
     setHTML($("#topology"),graph(c));
     renderRoutes(c);
@@ -458,7 +459,8 @@ async function refresh(force = false) {
     const liveApprovals = new Set(corps.flatMap(c => c.pending_approvals.map(a => a.approval_id)));
     for (const k of events.keys()) if (!liveIds.has(k)) events.delete(k);
     for (const k of deltas.keys()) if (!liveIds.has(k)) deltas.delete(k);
-    for (const k of drafts.keys()) if (!liveIds.has(k)) drafts.delete(k);
+    const liveSessions = new Set(corps.map(sessionKey));
+    for (const k of drafts.keys()) if (!liveSessions.has(k)) drafts.delete(k);
     for (const a of dismissed) if (!liveApprovals.has(a)) dismissed.delete(a);
     if (selected === undefined || (selected !== null && !current())) {
       const first = corps.find(c => c.online && c.root === root) || corps[0];
@@ -659,7 +661,7 @@ $("#decision").addEventListener("cancel", ev => {ev.preventDefault();later();});
 $("#filter").addEventListener("input", renderList);
 document.addEventListener("input", ev => {
   if (ev.target.closest("#composer"))
-    drafts.set(selected, {text:$("#task").value, urgent:$("#urgent").checked});
+    drafts.set(frameId, {text:$("#task").value, urgent:$("#urgent").checked});
 });
 document.addEventListener("keydown", ev => {
   if (ev.key==="Escape") document.body.classList.remove("open");
@@ -688,16 +690,20 @@ document.addEventListener("change", async ev => {
 document.addEventListener("submit", async ev => {
   ev.preventDefault();
   if (ev.target.id !== "composer") return;
-  const id = selected, input = $("#task"), urgent = $("#urgent"), content = input.value.trim();
+  const c = current(), key = frameId;
+  if (!c || key !== sessionKey(c) || ev.target !== $("#composer")) return;
+  const id = c.corps_id, input = $("#task"), urgent = $("#urgent"), content = input.value.trim();
   if (!content || input.readOnly) return;
   input.readOnly = true;
   try {
-    await rpc(id,"send_msg",{content,priority:urgent.checked?"urgent":"normal",kind:"instruction"});
-    drafts.delete(id);
+    await rpc(id,"send_msg",{content,priority:urgent.checked?"urgent":"normal",kind:"instruction",
+                             target_session_id:c.session_id});
+    if (drafts.get(key)?.text?.trim() === content) drafts.delete(key);
+    if (frameId !== key || !input.isConnected) return;
     input.value = "";
     urgent.checked = false;
     notice("已发送给 "+id);
-  } catch (err) { notice(err.message); }
+  } catch (err) { if (frameId === key) notice(err.message); }
   finally { input.readOnly = false; }
 });
 refresh();

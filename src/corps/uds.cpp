@@ -179,7 +179,7 @@ Json find_corps(const Paths& paths, const std::string& id, bool for_resume) {
     if (for_resume) {
         // A failed initial snapshot can leave just the startup header(s). Rebuild
         // only on explicit resume in this workspace, never guess later progress.
-        auto history = lines(paths.sessions / (id + ".jsonl"));
+        auto history = lines(paths.sessions / (id + ".jsonl"), LineLock::Session);
         if (!history.empty()) {
             auto header = history.front().at("payload");
             bool startup = header.value("root", "") == paths.root.string() &&
@@ -333,11 +333,20 @@ Json rpc(const fs::path& path, const Json& request, int timeout, const Pump& pum
     }
 }
 
+bool operator_message(const Json& message) {
+    // Before sender_kind was introduced, "operator" denoted the local user.
+    return message.contains("sender_kind") ? message.at("sender_kind") == "operator"
+                                            : message.value("from", "") == "operator";
+}
+
 std::string enqueue(const fs::path& run, const std::string& to, const Json& msg) {
     check_id(to);
     auto from = msg.value("from", "");
     check_id(from);
-    if (from == to) throw Error("cannot send to yourself");
+    auto sender = msg.value("sender_kind", from == "operator" ? "operator" : "corps");
+    if (sender != "corps" && !(sender == "operator" && from == "operator"))
+        throw Error("invalid message sender kind");
+    if (from == to && sender == "corps") throw Error("cannot send to yourself");
     auto priority = msg.value("priority", "normal");
     if (priority != "urgent" && priority != "normal")
         throw Error("priority must be normal or urgent");
@@ -358,6 +367,9 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
     }
     Json row = {{"id", id},           {"ts_ms", now_ms()},    {"from", from}, {"to", to},
                 {"content", content}, {"priority", priority}, {"kind", kind}};
+    row["sender_kind"] = sender;
+    if (sender == "corps" && msg.contains("sender_session_id"))
+        row["sender_session_id"] = msg.at("sender_session_id").get<std::string>();
     if (msg.contains("in_reply_to")) {
         auto parent = msg.at("in_reply_to").get<std::string>();
         if (kind != "reply" || !identifier(parent)) throw Error("invalid reply ID");
@@ -375,6 +387,13 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
         struct stat st{};
         if (fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode))
             throw Error("not a regular file: " + inbox.string());
+        auto sync_inbox = [&](bool first) {
+            while (fsync(fd.get()) < 0) {
+                if (errno == EINTR) continue;
+                system_error("sync inbox");
+            }
+            if (first) sync_parent(inbox);
+        };
         std::string pending;
         char tmp[16384];
         off_t pos = 0;
@@ -409,7 +428,11 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
                 if (!item.is_object())
                     throw Error("invalid record at byte " + std::to_string(line_offset) + " in " +
                                 inbox.string());
-                if (item.value("id", "") == id) return id;
+                if (item.value("id", "") == id) {
+                    // A writer might have exited between write and sync.
+                    sync_inbox(true);
+                    return id;
+                }
                 line_offset += static_cast<off_t>(len + 1);
                 boundary = line_offset;
                 start = nl + 1;
@@ -424,20 +447,30 @@ std::string enqueue(const fs::path& run, const std::string& to, const Json& msg)
         auto bytes = dump(row) + "\n";
         try {
             write_all(fd.get(), bytes);
+            sync_inbox(boundary == 0);
         } catch (...) {
-            if (ftruncate(fd.get(), boundary) < 0)
-                system_error("rewind failed journal append");
+            while (ftruncate(fd.get(), boundary) < 0)
+                if (errno != EINTR) system_error("rewind failed journal append");
             throw;
         }
         return id;
     }
-    append_line(inbox, row);
+    append_line(inbox, row, true);
     return id;
 }
 Json notify_peer(const Paths& paths, const std::string& to, const Json& message, const Pump& pump) {
     auto row = find_corps(paths, to);
-    if (message.at("from") == to) throw Error("cannot send to yourself");
+    if (message.at("from") == to && !operator_message(message))
+        throw Error("cannot send to yourself");
     Json msg = message;
+    msg["target_session_id"] = row.value("session_id", "");
+    if (!operator_message(msg) && !msg.contains("sender_session_id")) {
+        // CLI --name can designate an existing corps or an unregistered sender.
+        try {
+            msg["sender_session_id"] = find_corps(paths, msg.at("from")).value("session_id", "");
+        } catch (const UnknownCorps&) {
+        }
+    }
     if (!msg.contains("id")) msg["id"] = new_id();
     auto id = msg.at("id").get<std::string>();
     auto sock = fs::path(row.at("socket").get<std::string>());
@@ -452,6 +485,13 @@ Json notify_peer(const Paths& paths, const std::string& to, const Json& message,
             // Fall through to idempotent direct inbox enqueue on transport error/timeout.
         }
     }
+    // Never wait for a peer while holding the naming lock. Pin the resolved
+    // generation only for direct delivery, across validation and append.
+    auto names = lock_file(paths.home / "workspaces" / ".names.lock", LOCK_SH, pump);
+    auto current = load_json(sock.parent_path() / (to + ".meta.json"));
+    if (current.value("corps_id", "") != to ||
+        msg.at("target_session_id") != current.value("session_id", ""))
+        throw Error("session changed before delivery: " + to);
     id = enqueue(sock.parent_path(), to, msg);
     return {{"ok", true}, {"id", id}, {"to", to}, {"queued", true}, {"online", false}};
 }
@@ -545,6 +585,12 @@ void Server::tick(const std::function<Json(const Json&)>& handle) {
                 }
             }
             flush(c);
+            if (c.subscribed && c.eof_in) {
+                // EOF alone is also a legal SHUT_WR from a read-only listener.
+                pollfd fd{c.fd.get(), 0, 0};
+                if (poll(&fd, 1, 0) > 0 && (fd.revents & (POLLHUP | POLLERR | POLLNVAL)))
+                    c.dead = true;
+            }
             if (!c.subscribed && c.eof_in && c.output.empty()) c.dead = true;
             if (!c.subscribed && now - c.active_at > std::chrono::seconds(15)) c.dead = true;
             if (c.subscribed && !c.output.empty() &&
