@@ -6,7 +6,65 @@ if(NOT UNIX)
     message(FATAL_ERROR "Kiln Code uses POSIX files and processes. On Windows, build inside WSL.")
 endif()
 
-find_package(CURL REQUIRED)
+if(APPLE)
+    set(_kiln_had_ignore_prefix FALSE)
+    if(DEFINED CMAKE_IGNORE_PREFIX_PATH)
+        set(_kiln_had_ignore_prefix TRUE)
+        set(_kiln_saved_ignore_prefix "${CMAKE_IGNORE_PREFIX_PATH}")
+    endif()
+    set(_kiln_had_prefix_path FALSE)
+    if(DEFINED CMAKE_PREFIX_PATH)
+        set(_kiln_had_prefix_path TRUE)
+        set(_kiln_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+        list(FILTER CMAKE_PREFIX_PATH EXCLUDE REGEX "^(/opt/homebrew|/usr/local)(/|$)")
+    endif()
+    set(_kiln_had_no_curl_cmake FALSE)
+    if(DEFINED CURL_NO_CURL_CMAKE)
+        set(_kiln_had_no_curl_cmake TRUE)
+        set(_kiln_saved_no_curl_cmake "${CURL_NO_CURL_CMAKE}")
+    endif()
+    set(_kiln_had_disable_pkgconfig FALSE)
+    if(DEFINED CMAKE_DISABLE_FIND_PACKAGE_PkgConfig)
+        set(_kiln_had_disable_pkgconfig TRUE)
+        set(_kiln_saved_disable_pkgconfig "${CMAKE_DISABLE_FIND_PACKAGE_PkgConfig}")
+    endif()
+
+    list(APPEND CMAKE_IGNORE_PREFIX_PATH
+        /opt/homebrew /usr/local /opt/homebrew/opt/curl /usr/local/opt/curl)
+    set(CURL_NO_CURL_CMAKE ON)
+    set(CMAKE_DISABLE_FIND_PACKAGE_PkgConfig ON)
+    find_package(CURL REQUIRED)
+
+    if(_kiln_had_ignore_prefix)
+        set(CMAKE_IGNORE_PREFIX_PATH "${_kiln_saved_ignore_prefix}")
+    else()
+        unset(CMAKE_IGNORE_PREFIX_PATH)
+    endif()
+    if(_kiln_had_prefix_path)
+        set(CMAKE_PREFIX_PATH "${_kiln_saved_prefix_path}")
+    else()
+        unset(CMAKE_PREFIX_PATH)
+    endif()
+    if(_kiln_had_no_curl_cmake)
+        set(CURL_NO_CURL_CMAKE "${_kiln_saved_no_curl_cmake}")
+    else()
+        unset(CURL_NO_CURL_CMAKE)
+    endif()
+    if(_kiln_had_disable_pkgconfig)
+        set(CMAKE_DISABLE_FIND_PACKAGE_PkgConfig "${_kiln_saved_disable_pkgconfig}")
+    else()
+        unset(CMAKE_DISABLE_FIND_PACKAGE_PkgConfig)
+    endif()
+
+    foreach(_kiln_curl_path IN LISTS CURL_LIBRARIES CURL_INCLUDE_DIRS)
+        if(_kiln_curl_path MATCHES "^(/opt/homebrew|/usr/local)(/|$)")
+            message(FATAL_ERROR
+                "macOS builds must use system libcurl, not non-system path: ${_kiln_curl_path}")
+        endif()
+    endforeach()
+else()
+    find_package(CURL REQUIRED)
+endif()
 if(NOT APPLE)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 endif()
@@ -39,21 +97,16 @@ FetchContent_Declare(httplib
     SOURCE_SUBDIR header-only)
 FetchContent_MakeAvailable(httplib)
 
-add_library(kiln_common STATIC
-    src/core/common.cpp src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/harness/files.cpp src/tui/terminal.cpp)
-target_compile_features(kiln_common PUBLIC cxx_std_20)
-target_compile_definitions(kiln_common PUBLIC KILNCODE_VERSION="${KILNCODE_VERSION}")
-target_include_directories(kiln_common SYSTEM PUBLIC "${JSON_INCLUDE_DIR}")
-target_include_directories(kiln_common PUBLIC src)
-target_link_libraries(kiln_common PUBLIC CURL::libcurl)
-
 add_executable(kilncode
-    src/main.cpp src/core/config.cpp src/core/effort.cpp src/core/workspace.cpp
+    src/main.cpp
+    src/core/common.cpp src/core/config.cpp src/core/effort.cpp src/core/workspace.cpp
     src/event/jsonl_store.cpp src/event/compactor.cpp src/event/history.cpp
-    src/protocol/retry_policy.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
+    src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/protocol/retry_policy.cpp
+    src/harness/files.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
     src/corps/commander.cpp src/corps/control.cpp src/corps/uds.cpp src/corps/blackboard.cpp
-    src/security/approval_broker.cpp src/security/permission_gate.cpp src/swarm/wave_scheduler.cpp
-    src/plugin/registry.cpp src/tools/bootstrap_tools.cpp src/tui/app_ui.cpp src/web/server.cpp)
+    src/security/approval_broker.cpp src/security/permission_gate.cpp
+    src/swarm/wave_scheduler.cpp src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
+    src/tui/terminal.cpp src/tui/app_ui.cpp src/web/server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     config/defaults.json ui/index.html ui/style.css ui/app.js)
 file(READ config/defaults.json KILN_DEFAULTS)
@@ -61,15 +114,15 @@ file(READ ui/index.html KILN_HTML)
 file(READ ui/style.css KILN_CSS)
 file(READ ui/app.js KILN_JS)
 configure_file(src/core/assets.hpp.in generated/assets.hpp @ONLY)
-target_include_directories(kilncode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(kilncode PRIVATE kiln_common ftxui::dom Threads::Threads)
+target_compile_features(kilncode PRIVATE cxx_std_20)
+target_compile_definitions(kilncode PRIVATE KILNCODE_VERSION="${KILNCODE_VERSION}")
+target_include_directories(kilncode PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(kilncode SYSTEM PRIVATE "${JSON_INCLUDE_DIR}" "${httplib_SOURCE_DIR}")
+target_link_libraries(kilncode PRIVATE CURL::libcurl ftxui::dom Threads::Threads)
 if(NOT APPLE)
     target_link_libraries(kilncode PRIVATE OpenSSL::Crypto)
 endif()
-target_include_directories(kilncode SYSTEM PRIVATE "${httplib_SOURCE_DIR}")
-foreach(target kiln_common kilncode)
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
-endforeach()
+target_compile_options(kilncode PRIVATE -Wall -Wextra -Wpedantic)
 
 install(TARGETS kilncode RUNTIME DESTINATION bin)
 

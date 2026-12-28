@@ -2,7 +2,7 @@
 
 ## 选择模型
 
-直接运行 `kilncode models`，可以同时看到两个角色当前的模型、思考档位、认证类型（`auth_kind` / `auth_source`）和各自的候选池。内置模型优先读取 `KILNCODE_API_KEY`，未设置时自动回退读取 `ANTHROPIC_AUTH_TOKEN`（若显式置空 `KILNCODE_API_KEY=""` 则直接报错，不会静默回退）。
+直接运行 `kilncode models`，可以同时看到两个角色当前的模型、思考档位、认证类型（`auth_kind` / `auth_source`）和各自的候选池。内置模型优先读取 `KILNCODE_API_KEY`（若显式置空 `KILNCODE_API_KEY=""` 则直接报错，不会静默回退）。仅当用户通过 `KILNCODE_BASE_URL` / `KILN_BASE_URL` 或全局 `~/.kilncode/config.json` 显式配置了端点或认证时，未设置 `KILNCODE_API_KEY` 才会回退读取 `ANTHROPIC_AUTH_TOKEN`；面向内置默认地址 `https://2api.i6dc.com` 且未显式配置端点时，不会将环境中的 `ANTHROPIC_AUTH_TOKEN` 自动发往默认代理。
 
 | 配置名 | 协议 | 用途 | 内置档位 |
 | --- | --- | --- | --- |
@@ -12,7 +12,7 @@
 
 三者默认指向 `https://2api.i6dc.com` 的 `deepseek-v4.1-flash`。审核配置独立，默认使用同一个上游模型。需要不同的审核模型时，增加一个 Profile 并修改 `roles.auditor.profile`。
 
-配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并。对象按字段覆盖，数组整体替换，`null` 删除继承的字段（项目配置仅可在全局 `trusted_workspaces` 白名单目录中增删 Profile、覆盖 `base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs` 或修改 `roles.auditor`）。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
+配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并（若项目配置与全局配置解析为同一文件，例如在 `$HOME` 下运行，则跳过重复的项目层合并）。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。全局配置可通过 `trusted_workspaces`（绝对路径数组，加载时规范化比对）声明可信项目根目录；**未列入全局 `trusted_workspaces` 的项目配置**禁止：修改 `trusted_workspaces`、增删 Profile、修改当前全局审核 Profile、覆盖 `base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs`/`append_v1`，以及改写 `roles.auditor` 或将 `roles.commander`/`roles.executor` 导向全局候选池之外或全局审核 Profile。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
 
 可以用 `KILNCODE_HOME` 指定独立的状态目录。`KILNCODE_BASE_URL`（或别名 `KILN_BASE_URL`）、`KILNCODE_MODEL`（或 `KILN_MODEL`）和 `KILNCODE_PROTOCOL`（或 `KILN_PROTOCOL`）调整内置默认值。当 `KILNCODE_PROTOCOL=anthropic_messages` 时，`audit` Profile 会同步切为 `anthropic_messages`。自定义模型建议用独立 Profile，避免同时改动审核模型。支持 HTTPS，上游根地址可带 `/v1`，也可用 `endpoint_path` 覆盖请求路径或用 `append_v1: false` 关闭自动补 `/v1`。仅本机服务（或 `sprite_connector` 的 `*.internal` 内网网关）可以使用 HTTP。无鉴权的本机模型可省略 `api_key_env`。
 
@@ -104,7 +104,7 @@
 
 网关的模型目录可能只返回模型名。kilncode 按用户确认的 Profile 发送请求，既不枚举全局档位，也不靠逐档试错来猜上游能力。内置表依据 [DeepSeek 思考模式文档](https://api-docs.deepseek.com/guides/thinking_mode)编写。网关接受参数只说明请求成功，服务端实际分配多少推理预算仍由上游决定。
 
-下面的配置将 Responses 限制为 `high/max`，Messages 锁定 `high`，另有一个完全不附加思考参数的配置。示例使用相同的上游模型，便于只修改允许的选项。把它放入项目配置即可试用。
+下面的配置将 Responses 限制为 `high/max`，Messages 锁定 `high`，另新增一个完全不附加思考参数的 `plain` Profile 并显式指定 `roles.auditor`。由于示例新增了 Profile 并配置了审核角色，请将其放入全局 `~/.kilncode/config.json` 试用；若需放入项目 `.kilncode/config.json`，请先在全局 `~/.kilncode/config.json` 的 `trusted_workspaces` 数组中加入该项目的绝对根路径。
 
 ```json
 {
@@ -144,16 +144,16 @@
 ```
 
 - `id` 是 CLI、TUI 和控制面使用的值，可以是上游自定义档位。`label` 只用于显示。`wire` 是合并到请求体里的 JSON 片段。比如上游只接收 `xhigh` 时，本地的 `max` 可以映射为 `{"reasoning":{"effort":"xhigh"}}`。
-- 单档可省略 `default`，多档必须指定合法默认值。没有能力表时沿用上游默认行为。历史推理块只在同一协议、同一 Profile 内回填。合并后的 `reasoning.effort: "none"` 或 `thinking.type: "disabled"` 会关闭对应协议的推理块回填。
+- 单档可省略 `default`，多档必须指定合法默认值。没有能力表时沿用上游默认行为。历史推理块只在同一协议、同一 Profile、同一模型内回填。合并后的 `reasoning.effort: "none"` 或 `thinking.type: "disabled"` 会关闭对应协议的推理块回填。
 - 指挥官、执行者和独立审核都使用所选 Profile 的输出上限。开启推理时默认 `16384`，其余情况默认 `8192`。Profile 的 `max_output_tokens` 可改写这个默认值，再依次合并 `extra` 和选定档位的 `wire`。两者若指定协议原生字段，Responses 取 `max_output_tokens`，Messages 取 `max_tokens`。不要用这些配置替换会话、模型和工具定义。
 - Responses 始终发送 `store: false`。如需指定 `include`，请使用字符串数组。程序按原顺序去重，并在开启推理时补齐 `reasoning.encrypted_content`。
-- Messages 的 `thinking` 为 `enabled` 或 `adaptive` 时会剥离 `temperature`、`top_p`、`top_k`。`enabled` 且设置了 `budget_tokens` 时，最终 `max_tokens` 至少为思考预算加 `4096`。可通过 `extra.min_output_tokens` 调整这部分预留。
+- Messages 的 `thinking` 为 `enabled` 或 `adaptive` 时会剥离 `temperature`、`top_p`、`top_k`。`enabled` 且设置了 `budget_tokens` 时，最终 `max_tokens` 至少为思考预算加 `4096`（可通过 `extra.min_output_tokens` 调整这部分预留）。若当前用户轮次内已存在缺少 `thinking` / `redacted_thinking` 块的助手 `tool_use` 记录（例如中途跨协议或切换思考开关继续同一轮），本轮请求会自动降级关闭本次请求的 `thinking` 与 `output_config`，避免上游因格式不匹配报错；同轮次内伴随 `tool_result` 注入的 `context_note` 文本不会误判为新用户轮次。
 - 角色候选池是硬边界。优先级从高到低依次为单次派工、派工模板、运行中手动选择、启动参数、配置默认项。指挥官调整下一次推理，执行者调整下一波派工。已发出的请求继续按原配置解码。
 - `/effort commander` 列出档位，`/effort commander low` 只改档位。`/use commander flash max` 同时改两项。切模型不填档位时保留相同 ID，否则使用目标模型默认值。配置不合法会在本机报错。
 
 ## 兵团权限
 
-`--mode full` 自动运行工具。`--mode auto` 先查白名单，未命中时用 `roles.auditor` 单独审核。审核通过就继续，拒绝、无效返回或审核不可用会请求用户裁决。审核会向配置的端点提交操作参数和任务描述。启用前先确认上游可以处理这些数据。
+`--mode full` 自动运行工具。`--mode auto` 先查白名单，未命中时用 `roles.auditor` 单独审核。审核通过就继续，拒绝、无效返回或审核不可用会请求用户裁决。只要全局配置为 `permission_mode: "auto"`，或命令行显式传入 `--mode auto`（且 `kilncode resume` 未显式指定 `--mode` 时不会将全局 `auto` 降级为 `full`），程序都会锁定权限模式为 `auto` 并强制沿用全局白名单，忽略项目 `.kilncode/config.json` 对 `permission_mode` 与 `whitelist` 的覆盖（即使该项目位于 `trusted_workspaces` 中亦然）。审核会向配置的端点提交操作参数和任务描述。启用前先确认上游可以处理这些数据。
 
 `kilncode stats --json` 按 Profile 和档位汇总用量。`responses` 包含普通模型响应和提供用量的独立审核响应，其中审核次数另列为 `audit_responses`。白名单放行和未返回用量的审核不会增加计数。
 
@@ -176,6 +176,6 @@
 }
 ```
 
-路径规则只约束带 `path` 参数的工具。Shell 前缀匹配适合可信的简单命令，不分析命令语义。默认前缀表为空。TUI 用 `1` 放行本次、`2` 放行并保存规则、`3 原因` 拒绝。保存范围为本兵团和该操作的精确参数，插件还绑定可执行文件及清单指纹。规则在 `run/<代号>.whitelist.json`，停用兵团后可删除该文件撤销持久放行。
+路径规则只约束带 `path` 参数的工具（`allowed_paths` 中单星号 `*` 仅匹配单层路径段，`**` 跨层匹配）。`shell_prefixes` 仅放行匹配前缀的简单命令，会对前缀后的参数做结构化安全校验：拒绝 Shell 元字符、管道、重定向、换行与引号，拦截已知高危选项（如 `-c`、`--exec`、`--upload-pack`/`--receive-pack` 含 `=` 形式、独立或紧贴的 `-o*`/`--output`、`find` 的 `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`/`-fprint*`、`git` 的 `-C`/`--git-dir`/`--work-tree`/`--no-index` 等），并校验类路径参数留在工作区内且不指向私有凭据文件（如 `.env*`、`..`、绝对路径或 `~`）。默认前缀表为空。TUI 用 `1` 放行本次、`2` 放行并保存规则、`3 原因` 拒绝（空行回车默认拒绝）。保存范围为本兵团和该操作的精确参数，插件还绑定整个插件目录的文件与清单指纹。规则在 `run/<代号>.whitelist.json`（含 `fsync` 落盘），停用兵团后可删除该文件撤销持久放行。
 
 `auto` 不是操作系统沙箱。项目配置、钩子、可执行插件和 Shell 均能用当前用户权限工作。只在可信目录启动，避免将密钥或私密数据放在命令、插件输出和战情板中。

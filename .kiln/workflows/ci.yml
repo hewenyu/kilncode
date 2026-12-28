@@ -19,12 +19,16 @@ jobs:
           git -C /tmp/dsh-osc checkout --quiet f00104f1bf19e85db56e4f15b3e174a8cca8ddb5
       - name: Reconstruct git history for pull request baseline checks
         if: github.event_name == 'pull_request'
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          HEAD_REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           git config --global --add safe.directory "$PWD"
           git init -q
-          git fetch -q "https://github.com/${{ github.repository }}" \
-            "+${{ github.ref }}:refs/kiln/head" \
-            "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+          git fetch -q "https://github.com/${REPO_SLUG}" \
+            "+${HEAD_REF}:refs/kiln/head" \
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           git update-ref refs/heads/kiln-head refs/kiln/head
           git symbolic-ref HEAD refs/heads/kiln-head
           git read-tree HEAD
@@ -38,9 +42,11 @@ jobs:
           node npm/test-launcher.mjs
       - name: Verify notes, links, governance tree, and npm launcher (pull request)
         if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           checks=/tmp/dsh-osc/skills/sustainable-engineering/scripts
-          BASE="origin/${{ github.base_ref }}"
+          BASE="origin/${BASE_REF}"
           node "$checks/verify-agent-notes.mjs" --base "$BASE"
           node "$checks/verify-md-links.mjs"
           node "$checks/verify-governance-tree.mjs" --bilingual README.md:README.zh-CN.md --base "$BASE"
@@ -72,10 +78,12 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error -j 3
           node npm/test-launcher.mjs build/kilncode
       - name: Build and test Linux binary under ASan and UBSan
+        env:
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
         run: |
           cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
           cmake --build build-asan --parallel 2
           ctest --test-dir build-asan --output-on-failure --no-tests=error -j 3
           rm -rf build-asan
@@ -86,23 +94,30 @@ jobs:
           git -C ../dsh-osc checkout --quiet f00104f1bf19e85db56e4f15b3e174a8cca8ddb5
       - name: Replay v1 acceptance gate (pull request)
         if: github.event_name == 'pull_request'
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          HEAD_REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           git config --global --add safe.directory "$PWD"
           git init -q
-          git fetch -q "https://github.com/${{ github.repository }}" \
-            "+${{ github.ref }}:refs/kiln/head" \
-            "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+          git fetch -q "https://github.com/${REPO_SLUG}" \
+            "+${HEAD_REF}:refs/kiln/head" \
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           git update-ref refs/heads/kiln-head refs/kiln/head
           git symbolic-ref HEAD refs/heads/kiln-head
           git read-tree HEAD
-          node tools/verify-v1.mjs "origin/${{ github.base_ref }}"
+          node tools/verify-v1.mjs "origin/${BASE_REF}"
       - name: Replay v1 acceptance gate (push)
         if: github.event_name != 'pull_request'
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           git config --global --add safe.directory "$PWD"
           git init -q
-          git fetch -q "https://github.com/${{ github.repository }}" \
-            "+${{ github.sha }}:refs/kiln/head"
+          git fetch -q "https://github.com/${REPO_SLUG}" \
+            "+${HEAD_SHA}:refs/kiln/head"
           git update-ref refs/heads/kiln-head refs/kiln/head
           git symbolic-ref HEAD refs/heads/kiln-head
           git read-tree HEAD

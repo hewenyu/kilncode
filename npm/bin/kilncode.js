@@ -66,13 +66,15 @@ function resolveBinary() {
 }
 
 const binPath = resolveBinary();
-const child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
-
-const ignoreSigint = () => {};
-process.on("SIGINT", ignoreSigint);
+let child = null;
+const earlySignals = [];
 
 const forward = (sig) => () => {
-  if (!child.killed) {
+  if (!child) {
+    earlySignals.push(sig);
+    return;
+  }
+  if (child.exitCode === null && child.signalCode === null) {
     try {
       child.kill(sig);
     } catch {
@@ -80,10 +82,14 @@ const forward = (sig) => () => {
     }
   }
 };
+const onInt = process.stdin.isTTY ? () => {} : forward("SIGINT");
 const onTerm = forward("SIGTERM");
 const onHup = forward("SIGHUP");
+process.on("SIGINT", onInt);
 process.on("SIGTERM", onTerm);
 process.on("SIGHUP", onHup);
+
+child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
 
 child.on("error", (err) => {
   console.error(`kilncode: failed to launch ${binPath}: ${err.message}`);
@@ -91,17 +97,24 @@ child.on("error", (err) => {
 });
 
 child.on("exit", (code, signal) => {
-  process.off("SIGINT", ignoreSigint);
+  process.off("SIGINT", onInt);
   process.off("SIGTERM", onTerm);
   process.off("SIGHUP", onHup);
   if (signal) {
+    const signo = os.constants.signals[signal];
+    const fallbackCode = typeof signo === "number" ? 128 + signo : 1;
     try {
       process.kill(process.pid, signal);
     } catch {
-      const signo = os.constants.signals[signal];
-      process.exit(typeof signo === "number" ? 128 + signo : 1);
+      process.exit(fallbackCode);
     }
+    setImmediate(() => process.exit(fallbackCode));
     return;
   }
   process.exit(code ?? 1);
 });
+
+for (const sig of earlySignals) {
+  forward(sig)();
+}
+earlySignals.length = 0;

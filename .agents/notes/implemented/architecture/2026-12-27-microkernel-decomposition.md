@@ -9,7 +9,7 @@ Touches: src/core/**, src/corps/**, src/security/**, src/tools/**, src/swarm/**,
 
 ## Decision
 
-在不删除或重命名既有文件的前提下引入 `RoleKind`（`Commander` / `Executor` / `Auditor`）、`ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks` 边界；区分 `Settings::assign`（初始化/CLI/指定 Profile 重置默认推理档位）与 `Settings::choose`（热切换沿用兼容档位）；将终端 alt-screen 与键盘裁决移回 `src/tui/app_ui.cpp` 并在非 TTY 模式下直接跳过渲染。同时将 `Harness::track` 改为基于 `(mtime, size, mode)` 的增量扫描。使用 `scan.lock` 互斥无法事先确定写集的操作，在前后两次扫描期间取得 `journal.lock` 核对受管变更。已读版本缓存 `seen_` 使用容量为 256 的 LRU。`lines_with_offsets` 与 `MailItem` 用于消除 `_through` 污染和回复重复注入。
+在不删除或重命名既有文件的前提下引入 `RoleKind`（`Commander` / `Executor` / `Auditor`）、`ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks` 边界；区分 `Settings::assign`（初始化/CLI/指定 Profile 重置默认推理档位）与 `Settings::choose`（热切换沿用兼容档位）；将终端 alt-screen 与键盘裁决移回 `src/tui/app_ui.cpp` 并在非 TTY 模式下直接跳过渲染。同时将 `Harness::track` 改为基于 `(mtime, ctime, ino, size, mode)` 五元组的增量扫描（附 1 秒 racy-git 时间窗安全余量）。使用 `scan.lock` 互斥无法事先确定写集的操作，在前后两次扫描期间取得 `journal.lock` 核对受管变更。已读版本缓存 `seen_` 使用容量为 256 的 LRU。`lines_with_offsets` 与 `MailItem` 用于消除 `_through` 污染和回复重复注入。
 
 ## Alternatives considered
 
@@ -18,4 +18,4 @@ Touches: src/core/**, src/corps/**, src/security/**, src/tools/**, src/swarm/**,
 
 ## Consequences
 
-`src/security/` 不再依赖 `<termios.h>` 或终端转义；未加入全局 `trusted_workspaces` 的 `.kilncode/config.json` 不能新增/删除 Profile、覆写 `base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs` 或修改 `roles.auditor`；全局 `auto` 与 CLI `--mode auto` 均会锁定项目白名单；工作区插件不会因全局同名 `allowed_tools` 跳过审核，且审核请求附带 `local` 标记与截断脱敏后的脚本预览；工作区本地钩子默认 `mutates_files: true`；`shell` 执行期间允许并发 `edit_file`。`Corps::command` 已迁回 `src/corps/control.cpp`，使 `src/tui/app_ui.cpp` 专注终端绘制与裁决按键读取。前后两次扫描与受管写入仍竞争账本锁。不同租约的两个扫描型操作需要排队，否则仅凭目录差量无法确定各自的写入者。
+`src/security/` 不再依赖 `<termios.h>` 或终端转义；未加入全局 `trusted_workspaces` 的 `.kilncode/config.json` 不能修改 `trusted_workspaces`、新增/删除 Profile、覆写 `base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs`/`append_v1`、修改全局审核 Profile、改写 `roles.auditor` 或将指挥官/执行者导向全局候选池外或审核 Profile；全局 `auto` 与 CLI `--mode auto` 均会锁定项目白名单；工作区插件不会因全局同名 `allowed_tools` 跳过审核，且审核请求附带 `local` 标记、目录级指纹与截断脱敏后的脚本预览；工作区本地钩子默认 `mutates_files: true` 且在受限执行者下完全跳过；`shell` 执行期间允许并发 `edit_file`。`Corps::command` 已迁回 `src/corps/control.cpp`，使 `src/tui/app_ui.cpp` 专注终端绘制与裁决按键读取。前后两次扫描与受管写入仍竞争账本锁。不同租约的两个扫描型操作需要排队，否则仅凭目录差量无法确定各自的写入者。

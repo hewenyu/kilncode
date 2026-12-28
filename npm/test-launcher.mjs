@@ -21,14 +21,47 @@ const work = mkdtempSync(join(tmpdir(), "kilncode-npm-test-"));
 try {
   const pkgRoot = join(work, "node_modules", "@yuebanlaosiji", "kilncode");
   execFileSync(process.execPath, [join(repoRoot, "npm", "stage-package.mjs"), pkgRoot], {
-    env: { ...process.env, RELEASE_REF: "v1.2.3", NPM_SCOPE: "@yuebanlaosiji" },
+    env: {
+      ...process.env,
+      RELEASE_REF: "v1.2.3-rc.1",
+      RELEASE_FULL_REF: "refs/tags/v1.2.3-rc.1",
+      NPM_SCOPE: "@yuebanlaosiji",
+    },
     stdio: "inherit",
   });
   const manifest = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
   assert.equal(manifest.name, "@yuebanlaosiji/kilncode");
-  assert.equal(manifest.version, "1.2.3");
+  assert.equal(manifest.version, "1.2.3-rc.1");
   assert.equal(manifest.bin.kilncode, "bin/kilncode.js");
-  assert.equal(manifest.optionalDependencies[`@yuebanlaosiji/${hostPkg}`], "1.2.3");
+  assert.equal(manifest.optionalDependencies[`@yuebanlaosiji/${hostPkg}`], "1.2.3-rc.1");
+
+  // Strict SemVer validation must reject malformed v* tags and bad scopes instead of falling back.
+  for (const badEnv of [
+    { RELEASE_REF: "v1.2", RELEASE_FULL_REF: "refs/tags/v1.2" },
+    { RELEASE_REF: "v1foo", RELEASE_FULL_REF: "refs/tags/v1foo" },
+    { RELEASE_REF: "v01.2.3", RELEASE_FULL_REF: "refs/tags/v01.2.3" },
+    { RELEASE_REF: "v1.2.3-", RELEASE_FULL_REF: "" },
+    { RELEASE_REF: "v1.2.3+meta", RELEASE_FULL_REF: "refs/tags/v1.2.3+meta" },
+    { RELEASE_REF: "1.2.3", RELEASE_FULL_REF: "refs/tags/1.2.3" },
+    { RELEASE_REF: "v1.2.3", RELEASE_FULL_REF: "refs/tags/v1.2.3", NPM_SCOPE: "bad-scope" },
+  ]) {
+    const badDir = join(work, "bad-stage");
+    const res = spawnSync(
+      process.execPath,
+      [join(repoRoot, "npm", "stage-package.mjs"), badDir],
+      { env: { ...process.env, ...badEnv }, encoding: "utf8" },
+    );
+    assert.equal(res.status, 1, `expected failure for ${JSON.stringify(badEnv)}`);
+    assert.match(res.stderr, /error:/);
+  }
+
+  // Non-tag PR/branch refs fall back cleanly to 1.0.0 for dry-run staging.
+  const dryDir = join(work, "dry-stage");
+  execFileSync(process.execPath, [join(repoRoot, "npm", "stage-package.mjs"), dryDir], {
+    env: { ...process.env, RELEASE_REF: "v2-wip", RELEASE_FULL_REF: "refs/heads/v2-wip" },
+    stdio: "inherit",
+  });
+  assert.equal(JSON.parse(readFileSync(join(dryDir, "package.json"), "utf8")).version, "1.0.0");
 
   const launcher = join(pkgRoot, "bin", "kilncode.js");
   // Missing platform package must fail cleanly with actionable message.
@@ -36,12 +69,12 @@ try {
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /is not installed/);
 
-  // Install a mock platform package and test args, exit code, and SIGINT survival.
+  // Install a mock platform package and test args, exit code, and signal forwarding.
   const platDir = join(work, "node_modules", "@yuebanlaosiji", hostPkg);
   mkdirSync(platDir, { recursive: true });
   writeFileSync(
     join(platDir, "package.json"),
-    JSON.stringify({ name: `@yuebanlaosiji/${hostPkg}`, version: "1.2.3" }),
+    JSON.stringify({ name: `@yuebanlaosiji/${hostPkg}`, version: "1.2.3-rc.1" }),
   );
   const mockBin = join(platDir, "kilncode");
   writeFileSync(
@@ -55,6 +88,20 @@ if [ "$1" = "--trap-int" ]; then
   echo ready
   while :; do sleep 0.05; done
 fi
+if [ "$1" = "--twice-term" ]; then
+  count=0
+  trap 'count=$((count + 1)); echo term-$count; if [ "$count" -ge 2 ]; then exit 0; fi' TERM
+  echo ready
+  while :; do sleep 0.05; done
+fi
+if [ "$1" = "--die-pipe" ]; then
+  kill -PIPE $$
+  sleep 1
+fi
+if [ "$1" = "--die-term" ]; then
+  kill -TERM $$
+  sleep 1
+fi
 printf 'args:%s\\n' "$*"
 `,
   );
@@ -67,7 +114,7 @@ printf 'args:%s\\n' "$*"
   const exitRes = spawnSync(process.execPath, [launcher, "--exit", "42"], { encoding: "utf8" });
   assert.equal(exitRes.status, 42);
 
-  // Verify Node launcher ignores SIGINT so child process can handle Ctrl+C cleanly.
+  // Verify non-TTY direct SIGINT to the launcher PID is forwarded to the child.
   await new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [launcher, "--trap-int"], {
       detached: true,
@@ -79,13 +126,13 @@ printf 'args:%s\\n' "$*"
       try {
         process.kill(-child.pid, "SIGKILL");
       } catch {}
-      rejectPromise(new Error("timed out waiting for SIGINT handling"));
+      rejectPromise(new Error("timed out waiting for direct SIGINT forwarding"));
     }, 5000);
     child.stdout.on("data", (chunk) => {
       out += chunk.toString();
       if (!sent && out.includes("ready")) {
         sent = true;
-        process.kill(-child.pid, "SIGINT");
+        process.kill(child.pid, "SIGINT");
       }
     });
     child.on("exit", (code, signal) => {
@@ -100,6 +147,53 @@ printf 'args:%s\\n' "$*"
       }
     });
   });
+
+  // Verify repeated SIGTERM signals keep forwarding while child is still alive (not blocked by child.killed).
+  await new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [launcher, "--twice-term"], {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let stage = 0;
+    const timer = setTimeout(() => {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {}
+      rejectPromise(new Error(`timed out waiting for second SIGTERM (out=${JSON.stringify(out)})`));
+    }, 5000);
+    child.stdout.on("data", (chunk) => {
+      out += chunk.toString();
+      if (stage === 0 && out.includes("ready")) {
+        stage = 1;
+        process.kill(child.pid, "SIGTERM");
+      } else if (stage === 1 && out.includes("term-1")) {
+        stage = 2;
+        process.kill(child.pid, "SIGTERM");
+      }
+    });
+    child.on("exit", (code, signal) => {
+      clearTimeout(timer);
+      try {
+        assert.equal(signal, null);
+        assert.equal(code, 0);
+        assert.match(out, /term-1/);
+        assert.match(out, /term-2/);
+        resolvePromise();
+      } catch (err) {
+        rejectPromise(err);
+      }
+    });
+  });
+
+  // Verify normal signal re-raise propagates SIGTERM to the launcher exit signal.
+  const sigTerm = spawnSync(process.execPath, [launcher, "--die-term"], { encoding: "utf8" });
+  assert.equal(sigTerm.signal, "SIGTERM", `expected SIGTERM, got status=${sigTerm.status} signal=${sigTerm.signal}`);
+
+  // Verify signal re-raise fallback exits 128+SIGPIPE when the launcher ignores SIGPIPE (Node default).
+  const sigFallback = spawnSync(process.execPath, [launcher, "--die-pipe"], { encoding: "utf8" });
+  assert.equal(sigFallback.signal, null);
+  assert.equal(sigFallback.status, 141, `expected 128+13=141, got status=${sigFallback.status} err=${sigFallback.stderr}`);
 
   if (realBinary) {
     copyFileSync(realBinary, mockBin);

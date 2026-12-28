@@ -75,7 +75,7 @@ git clone https://github.com/hewenyu/kilncode.git
 cd kilncode
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure --no-tests=error
 cmake --install build --prefix "$HOME/.local" --strip
 export PATH="$HOME/.local/bin:$PATH"
 ```
@@ -84,7 +84,7 @@ On macOS, Xcode Command Line Tools and CMake (`brew install cmake ninja`) are en
 
 ## Quick Start
 
-By default KilnCode uses `https://2api.i6dc.com` and `deepseek-v4.1-flash`. It reads `KILNCODE_API_KEY` first and falls back to `ANTHROPIC_AUTH_TOKEN` when unset (`KILN_BASE_URL` is also recognized). Custom endpoints, auth headers/query parameters, and Fly.io Sprite Connectors are documented in [Configuration & Auth](docs/configuration.md) and [defaults.json](config/defaults.json).
+By default KilnCode uses `https://2api.i6dc.com` and `deepseek-v4.1-flash`. It reads `KILNCODE_API_KEY` first; fallback to `ANTHROPIC_AUTH_TOKEN` applies only when an endpoint or auth config is explicitly set via `KILNCODE_BASE_URL` / `KILN_BASE_URL` or `~/.kilncode/config.json`. Custom endpoints, auth headers/query parameters, and Fly.io Sprite Connectors are documented in [Configuration & Auth](docs/configuration.md) and [defaults.json](config/defaults.json).
 
 Run the following inside a trusted project directory (using hidden input so your key stays out of shell history):
 
@@ -116,7 +116,7 @@ kilncode -C ~/src/cd --name cd --mode auto
 kilncode -C ~/src/ci --name hub --mode auto
 ```
 
-In `hub`, inspect state locally without calling a model, dispatch instructions, or leave queued notes:
+In `hub`, the first three commands inspect local state without calling a model, `@ci` asks the peer to handle the instruction under its own permission policy and reply, and `/msg` leaves a note (queued if offline):
 
 ```text
 /corps --all
@@ -181,6 +181,8 @@ kilncode forge "$HASH" check_project
 - Session logs, patches, and file snapshots live under `~/.kilncode/workspaces/` and may contain source code and tool output—review before sharing.
 
 ## Documentation
+
+Detailed guides under `docs/` are currently maintained in Chinese:
 
 | Topic | Document |
 | --- | --- |
