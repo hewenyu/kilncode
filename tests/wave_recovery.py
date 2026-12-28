@@ -68,6 +68,22 @@ class Waves(CLI):
                 replies = [r["payload"] for r in self.events(name) if r["type"] == "assistant_output"]
                 self.assertFalse(replies[-1]["final"])
 
+    def test_wave_review_needs_a_file_or_check_output_not_a_directory_or_silent_command(self):
+        (self.root / "listing").mkdir()
+        cases = [("read_file", {"path": "."}, 1), ("read_file", {"path": "listing"}, 1),
+                 ("shell", {"command": "true"}, 1),
+                 ("shell", {"command": "test -d listing && echo verified"}, 0)]
+        for index, (tool, arguments, expected) in enumerate(cases):
+            with self.subTest(tool=tool, arguments=arguments):
+                arguments["verify_wave"] = "wave-01"
+                self.sequence(answer(call("spawn_unit", {"task": "work", "max_turns": 1}, "wave")),
+                              answer(call("read_file", {"path": "."}, "work")),
+                              answer(call(tool, arguments, "inspect")), answer(text="reviewed"))
+                name = "review" + str(index)
+                self.cli("--name", name, "swarm", "inspect", code=expected)
+                outputs = [e["payload"] for e in self.events(name) if e["type"] == "assistant_output"]
+                self.assertEqual(outputs[-1]["final"], expected == 0)
+
     def test_all_failed_wave_needs_a_successful_check_for_the_right_wave_on_resume(self):
         (self.root / "evidence").write_text("verified")
         for index, target in enumerate((None, "wave-02", "wave-01")):

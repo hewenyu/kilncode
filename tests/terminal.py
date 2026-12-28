@@ -98,6 +98,23 @@ class Terminal(CLI):
         self.assertEqual(self.rpc("term")["routing"]["commander"]["profile"], "pair")
         self.assertEqual(self.api.requests, [])
 
+    def test_unfinished_picker_paste_keeps_serving_control_requests(self):
+        self.w.send("/model")
+        self.w.expect("Enter 确认")
+        # Wait for the redraw after the start marker, then deliberately leave
+        # the paste unfinished while a separate client asks for the snapshot.
+        self.type("\033[200~")
+        self.w.expect("筛选")
+        self.type("pair")
+        try:
+            self.assertEqual(self.rpc("term")["routing"]["commander"]["profile"], "pair")
+        finally:
+            self.type("\033[201~")
+            self.w.expect("筛选  pair")
+            self.type("\003")
+            self.w.expect("term ›")
+        self.assertEqual(self.api.requests, [])
+
     def test_unconfirmed_profile_default_is_not_the_current_effort(self):
         self.rpc("term", "switch_model", role="commander", profile="fast")
         self.w.send("/model")

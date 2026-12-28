@@ -39,6 +39,65 @@ class Collaboration(CLI):
                 inbox = meta.with_name(f"{name}.inbox.jsonl")
                 self.assertEqual(self.rows(name)[0]["mail_cursor"], inbox.stat().st_size)
 
+    def test_inline_reply_survives_interruption_on_either_side_of_tool_result(self):
+        self.window("ci")
+
+        def respond(body):
+            if len(self.api.requests) == 1:
+                return answer(call("corps_send", {"to": "ci", "content": "build", "wait_seconds": 4}))
+            if len(self.api.requests) == 2:
+                # A reply can be consumed inline ahead of another unread inbox entry.
+                self.rpc("ops", "send_msg", **{"from": "operator", "kind": "note", "content": "NOTE-42"})
+                return answer(text="REPLY-73")
+            return answer(text="done")
+
+        self.api.respond = respond
+        self.cli("--name", "ops", "ask")
+        log = next(self.home.glob("workspaces/*/sessions/ops.jsonl"))
+        meta = log.parent.parent / "run/ops.meta.json"
+        snapshot = json.loads(meta.read_text())
+        rows = log.read_bytes().splitlines(keepends=True)
+        result = next(i for i, r in enumerate(rows) if json.loads(r)["type"] == "tool_result")
+        self.assertEqual(json.loads(json.loads(rows[result])["payload"]["content"])["reply"], "REPLY-73")
+        for committed, indexed in ((False, False), (True, False), (True, True)):
+            with self.subTest(committed=committed, indexed=indexed):
+                log.write_bytes(b"".join(rows[:result + int(committed)]))
+                meta.write_text(json.dumps(dict(snapshot, seq=result + int(indexed), mail_cursor=0,
+                                                unfinished=True, status="tool_running", summary="")))
+                self.cli("resume", "ops")
+                for marker in ("NOTE-42", "REPLY-73"):
+                    self.assertEqual(json.dumps(self.api.requests[-1][2]["input"]).count(marker), 1)
+                inbox = meta.with_name("ops.inbox.jsonl")
+                self.assertEqual(self.rows("ops")[0]["mail_cursor"], inbox.stat().st_size)
+
+    def test_interrupted_midturn_instruction_is_projected_before_answering(self):
+        self.cli("--name", "tx", "init")
+        inbox = next(self.home.rglob("tx.meta.json")).with_name("tx.inbox.jsonl")
+
+        def respond(body):
+            if not outputs(body):
+                self.cli("send", "--name", "tx", "rx", "QUESTION-85")
+                return answer(call("read_file", {"path": "."}))
+            self.assertFalse(inbox.exists())
+            return answer(text="received")
+
+        self.api.respond = respond
+        self.cli("--name", "rx", "inspect")
+        initial = json.loads(inbox.read_text())
+        log = next(self.home.glob("workspaces/*/sessions/rx.jsonl"))
+        meta = log.parent.parent / "run/rx.meta.json"
+        rows = log.read_bytes().splitlines(keepends=True)
+        cut = next(i + 1 for i, row in enumerate(rows) if json.loads(row)["type"] == "corps_msg_in")
+        log.write_bytes(b"".join(rows[:cut]))
+        meta.write_text(json.dumps(dict(json.loads(meta.read_text()), seq=cut - 1, mail_cursor=0,
+                                        unfinished=True, status="tool_running", summary="")))
+        inbox.unlink()
+        self.cli("resume", "rx")
+        self.assertEqual(json.dumps(self.api.requests[-1][2]["input"]).count("QUESTION-85"), 1)
+        self.cli("resume", "rx")
+        reply = json.loads(inbox.read_text())
+        self.assertEqual((reply["in_reply_to"], reply["content"]), (initial["in_reply_to"], "received"))
+
     def test_idle_subscribers_release_connection_slots_without_an_event(self):
         self.window("idle")
         path = self.rows("idle")[0]["socket"]
@@ -635,7 +694,8 @@ class Collaboration(CLI):
                     call("edit_file", {"path": "missing.txt", "old_str": "created", "new_str": "bad"}, "em"))
             return answer(text="lru ok")
         self.api.respond = respond
-        proc = self.cli("--name", "lru", "check lru", code=1)
+        # 260 real files and 264 tool calls in one CLI process, also under ASan/UBSan.
+        proc = self.cli("--name", "lru", "check lru", code=1, timeout=45)
         self.assertIn("lru ok", proc.stdout)
         self.assertEqual((self.root / "f000.txt").read_text(), "val-0\n")
         self.assertEqual((self.root / "f259.txt").read_text(), "updated\n")

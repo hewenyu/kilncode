@@ -355,6 +355,49 @@ class Scans(CLI):
         self.assertFalse((self.root / "a").exists())
         self.assertFalse((self.root / "b").exists())
 
+    def test_invalid_plugin_reply_cannot_hide_pending_archive(self):
+        self.check_plugin_and_archive_failure(can_stage=True)
+
+    def test_invalid_plugin_reply_cannot_hide_unrecoverable_archive(self):
+        self.check_plugin_and_archive_failure(can_stage=False)
+
+    def check_plugin_and_archive_failure(self, can_stage):
+        plugin = self.home / "plugins" / "writer"
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.json").write_text(json.dumps({
+            "name": "writer", "kind": "tool", "exec": "./writer.py",
+            "harness": {"mutates_files": True}}))
+        script = plugin / "writer.py"
+        script.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+Path("x").write_text("changed")
+print("not-json")
+""")
+        script.chmod(0o700)
+        self.cli("--name", "init", "initialize")
+        objects = next(self.home.glob("workspaces/*/objects"))
+        blocked = objects / hashlib.sha256(b"changed").hexdigest()
+        blocked.mkdir()
+        if not can_stage:
+            (objects.parent / "file_journal.pending.jsonl").mkdir()
+        self.sequence(answer(call("writer", {})), answer(text="inspect"))
+        self.cli("--name", "double", "write", code=1)
+        result, = [e["payload"] for e in self.events("double") if e["type"] == "tool_result"]
+        self.assertEqual((self.root / "x").read_text(), "changed")
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["changed"], result)
+        self.assertIn("did not return JSON", result["content"])
+        if not can_stage:
+            self.assertEqual(result["attribution"], "unknown")
+            self.assertIn("manual review", result["content"])
+            return
+        self.assertIn("journal --repair", result["content"])
+        blocked.rmdir()
+        rows = json.loads(self.cli("journal", "--repair", "--json").stdout)
+        self.assertEqual([r["path"] for r in rows], ["x"])
+        self.cli("rollback", "double")
+        self.assertFalse((self.root / "x").exists())
+
     def test_plugin_archive_failure_can_repair_large_batch_without_replaying_command(self):
         plugin = self.home / "plugins" / "batch"
         plugin.mkdir(parents=True)

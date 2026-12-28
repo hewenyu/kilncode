@@ -23,6 +23,12 @@ class Contracts(unittest.TestCase):
         self.assertNotIn("call_id", fields)
         self.assertNotRegex(read("src/protocol/auth.hpp"), r"AuthSpec parse\([^)]*ProtocolKind\)")
 
+    def test_dispatch_checks_the_schema_already_built_for_the_model_step(self):
+        # A response can contain many calls. Rebuilding every tool definition for each
+        # invocation adds avoidable work to the 260-file LRU regression.
+        method = read("src/tools/bootstrap_tools.cpp").split("Result ToolDispatcher::dispatch(", 1)[1]
+        self.assertNotIn("schemas()", method.split("\n}", 1)[0])
+
     def test_scheduler_and_dispatcher_have_no_private_commander_access(self):
         self.assertNotRegex(read("src/corps/commander.hpp"),
                             r"friend\s+(?:class|struct)\s+(?:ToolDispatcher|WaveScheduler)\b")

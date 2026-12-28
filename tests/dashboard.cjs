@@ -64,14 +64,23 @@ async function streamOrdering(browser) {
     document.querySelector("#urgent").checked = true;
     task.dispatchEvent(new Event("input", {bubbles:true}));
     let posted, finish;
+    const addressedControls = {};
     const captured = window.fetch;
     window.fetch = (url, init) => {
-      if (init?.body && JSON.parse(init.body).op === "send_msg") {
-        posted = JSON.parse(init.body);
+      const body = init?.body && JSON.parse(init.body);
+      if (body?.op === "send_msg") {
+        posted = body;
         return new Promise(resolve => {finish = () => resolve(new Response("{}"));});
+      }
+      if (["control","switch_model","set_reasoning"].includes(body?.op)) {
+        addressedControls[body.op] = body.target_session_id === first.session_id;
+        return new Promise(() => {}); // delayed past the replacement
       }
       return captured(url, init);
     };
+    document.querySelector('[data-action="pause"]').click();
+    for (const field of ["profile", "effort"])
+      document.querySelector("#commander-" + field).dispatchEvent(new Event("change", {bubbles:true}));
     document.querySelector("#composer").requestSubmit();
     const later = refresh();
     release({...first,session_id:"replacement",revision:1});
@@ -83,12 +92,14 @@ async function streamOrdering(browser) {
     fresh.dispatchEvent(new Event("input", {bubbles:true}));
     finish();
     await new Promise(r => setTimeout(r,0));
-    return {afterList,afterEvent,cleared,delta,replacement:current().session_id,clean,
+    const canPause = !document.querySelector('[data-action="pause"]').disabled;
+    return {afterList,afterEvent,cleared,delta,replacement:current().session_id,clean,canPause,addressedControls,
             addressed:posted?.target_session_id === first.session_id,kept:fresh.value};
   });
   await page.close();
   assert.deepEqual(observed, {afterList:["已暂停","已暂停"],afterEvent:"thinking",
-                              cleared:true,delta:"valid",replacement:"replacement",clean:true,
+                              cleared:true,delta:"valid",replacement:"replacement",clean:true,canPause:true,
+                              addressedControls:{control:true,switch_model:true,set_reasoning:true},
                               addressed:true,kept:"new session"});
 }
 

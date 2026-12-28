@@ -177,10 +177,10 @@ class CLI(unittest.TestCase):
         replies = iter(replies)
         self.api.respond = lambda body: next(replies)
 
-    def cli(self, *args, code=0, input="", env=None, cwd=None):
+    def cli(self, *args, code=0, input="", env=None, cwd=None, timeout=15):
         merged = {k: v for k, v in {**self.env, **(env or {})}.items() if v is not None}
         p = subprocess.run([BIN, *args], cwd=cwd or self.root, input=input, text=True,
-                           capture_output=True, env=merged, timeout=15)
+                           capture_output=True, env=merged, timeout=timeout)
         self.assertEqual(code, p.returncode, (args, p.stdout, p.stderr))
         self.assertNotIn(KEY, p.stdout + p.stderr)
         return p
