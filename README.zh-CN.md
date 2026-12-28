@@ -75,7 +75,7 @@ git clone https://github.com/hewenyu/kilncode.git
 cd kilncode
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure --no-tests=error
 cmake --install build --prefix "$HOME/.local" --strip
 export PATH="$HOME/.local/bin:$PATH"
 ```
@@ -84,7 +84,7 @@ macOS 只需安装 Xcode 命令行工具和 CMake（`brew install cmake ninja`�
 
 ## 快速开始
 
-默认使用 `https://2api.i6dc.com` 和 `deepseek-v4.1-flash`。优先读取 `KILNCODE_API_KEY`，未设置时自动回退至 `ANTHROPIC_AUTH_TOKEN`（地址也兼容 `KILN_BASE_URL`）。同时支持手动填写任意 URL、自定义请求头/查询参数以及 Fly.io Sprite Connectors 免密网关，见[认证与模型配置](docs/configuration.md)和[内置配置](config/defaults.json)。
+默认使用 `https://2api.i6dc.com` 和 `deepseek-v4.1-flash`。优先读取 `KILNCODE_API_KEY`；仅当通过 `KILNCODE_BASE_URL` / `KILN_BASE_URL` 或 `~/.kilncode/config.json` 显式配置了端点或认证时，未设置 `KILNCODE_API_KEY` 才会回退至 `ANTHROPIC_AUTH_TOKEN`。同时支持手动填写任意 URL、自定义请求头/查询参数以及 Fly.io Sprite Connectors 免密网关，见[认证与模型配置](docs/configuration.md)和[内置配置](config/defaults.json)。
 
 在可信项目目录中运行下列命令（隐藏输入读取密钥，避免进入终端历史）：
 

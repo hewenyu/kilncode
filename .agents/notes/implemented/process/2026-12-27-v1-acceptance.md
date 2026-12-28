@@ -1,7 +1,7 @@
 # Agent Note: 为未发布的全新 v1 接口独立登记验收条件
 
 Status: implemented
-Touches: .github/acceptance-v1.json, .github/workflows/verify.yml, tools/verify-v1.mjs, tests/**
+Touches: .github/acceptance-v1.json, tools/verify-v1.mjs, tests/**
 
 ## Problem
 
