@@ -12,6 +12,50 @@ std::string unit_file(const std::string& actor) {
     std::replace(id.begin(), id.end(), '/', '-');
     return id + ".jsonl";
 }
+
+// A snapshot is an index. A turn can start or finish durably before the next refresh.
+void reconcile_turn(Json& meta, const Json& events) {
+    for (size_t i = meta.value("seq", size_t{}); i < events.size(); ++i) {
+        const auto& event = events[i];
+        const auto& type = event.at("type");
+        const auto& p = event.at("payload");
+        if (type == "user_input") {
+            meta.update({{"turn_id", p.at("turn_id")},
+                         {"task", clip(p.at("text").get<std::string>(), 800)},
+                         {"label", p.value("label", "")}, {"swarm", p.value("swarm", false)},
+                         {"summary", ""}, {"last_error", ""}, {"unfinished", true},
+                         {"changes", Json::array()}, {"last_units", Json::array()}});
+        } else if (type == "subagent_spawn" && p.contains("wave_index")) {
+            meta["wave"] = p.at("wave_index");
+        } else if (type == "corps_msg_in" && p.contains("turn_id") && p.contains("through") &&
+                   i + 1 < events.size() && events[i + 1].at("type") == "user_input" &&
+                   events[i + 1].at("payload").at("turn_id") == p.at("turn_id")) {
+            // Consuming an instruction commits with its user_input, not its snapshot.
+            meta["mail_cursor"] = p.at("through");
+            if (p.at("from") != "operator")
+                meta["reply_pending"].push_back({{"id", p.at("id")}, {"to", p.at("from")},
+                                                  {"turn_id", p.at("turn_id")}});
+        } else if (type == "corps_msg_out" && p.contains("in_reply_to") &&
+                   meta.contains("reply_pending")) {
+            auto& pending = meta.at("reply_pending");
+            for (auto it = pending.begin(); it != pending.end(); ++it)
+                if (it->at("id") == p.at("in_reply_to")) {
+                    pending.erase(it);
+                    break;
+                }
+            if (pending.empty()) meta.erase("reply_pending");
+        } else if (type == "assistant_output") {
+            // Older logs stored tool calls directly after their assistant event.
+            bool followed_by_call = i + 1 < events.size() && events[i + 1].at("type") == "tool_call";
+            if (!p.value("final", !followed_by_call && !p.value("text", "").empty())) continue;
+            meta.update({{"summary", clip(p.value("text", ""), 2400)}, {"last_error", ""},
+                         {"tool", ""}, {"unfinished", false}});
+        } else if (type == "turn_error") {
+            meta.update({{"last_error", clip(p.value("reason", ""), 600)},
+                         {"tool", ""}, {"unfinished", false}});
+        }
+    }
+}
 }
 
 Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
@@ -27,6 +71,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
                                : p.sessions / (opt_.id + ".jsonl");
     if (opt_.resume) {
         meta_ = load_json(p.meta(opt_.id));
+        if (meta_.empty()) meta_ = find_corps(p, opt_.id, true);
         if (meta_.empty() || meta_.value("session_id", "") != opt_.session_id)
             throw Error("session changed before resume: " + opt_.id);
         // Legacy sessions have no trusted key for old journal rows.
@@ -39,6 +84,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
     files_.mutation = [this](const Json& change) { record_change(change); };
     if (!unit_.active()) {
         server_ = std::make_unique<Server>(p.socket(opt_.id));
+        if (opt_.resume) reconcile_turn(meta_, log_->events());
         wave_ = meta_.value("wave", uint64_t{});
         board_cursor_ = meta_.value("board_cursor", uint64_t{});
         mail_read_ = mail_cursor_ = meta_.value("mail_cursor", uint64_t{});
@@ -294,7 +340,9 @@ int Corps::run() {
                     swarm = meta_.value("swarm", false);
                 }
                 if (opt_.resume) {
-                    if (!continuing) reply_pending("原协作任务已中断。");
+                    if (!continuing)
+                        reply_pending(retry || !meta_.value("last_error", "").empty()
+                                          ? "原协作任务已中断。" : meta_.value("summary", ""));
                     sync_board();
                     gather_mail();
                 }

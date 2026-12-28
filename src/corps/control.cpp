@@ -65,6 +65,13 @@ void Corps::record_change(const Json& change) {
 }
 Json Corps::authorize(const std::string& name, const Json& args) {
     const auto saved = state_;
+    // Cancelled inbox reviews can return directly to the prompt. Restore the
+    // state before the caller drains pending approvals and publishes a snapshot.
+    struct Restore {
+        CorpsState& state;
+        CorpsState previous;
+        ~Restore() { state = previous; }
+    } restore{state_, saved};
     return gate_.authorize(
         name, args, meta_.value("task", ""), *log_, [this] { check(); },
         [this] { transition(CorpsState::Auditing); },

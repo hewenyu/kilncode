@@ -54,28 +54,58 @@ Json Corps::send(const std::string& to, const std::string& text, const std::stri
                      {"priority", priority},
                      {"content", cfg_.clean(text)},
                      {"kind", kind}};
-    if (!parent.empty()) outgoing["in_reply_to"] = parent;
-    auto receipt = notify_peer(cfg_.paths, to, outgoing, [this] { check(); });
+    Json receipt;
+    if (parent.empty()) {
+        receipt = notify_peer(cfg_.paths, to, outgoing, [this] { check(); });
+    } else {
+        // Finishing a cancelled task must not pump its cancelled RPC. The peer
+        // polls this same inbox while online, including while waiting for us.
+        outgoing["in_reply_to"] = parent;
+        auto peer = find_corps(cfg_.paths, to);
+        auto run = fs::path(peer.at("socket").get<std::string>()).parent_path();
+        if (opt_.resume) {
+            // The previous sender might have exited after enqueue but before refresh.
+            for (const auto& row : lines(run / (to + ".inbox.jsonl")))
+                if (row.value("in_reply_to", "") == parent && row.at("from") == opt_.id)
+                    return {{"queued", true}, {"id", row.at("id")}, {"to", to},
+                            {"online", peer.at("online")}};
+        }
+        auto id = enqueue(run, to, outgoing);
+        receipt = {{"ok", true}, {"queued", true}, {"id", id}, {"to", to},
+                   {"online", peer.at("online")}};
+    }
     outgoing["to"] = to;
     outgoing["receipt"] = receipt;
-    log_->append("corps_msg_out", outgoing);
+    try {
+        log_->append("corps_msg_out", outgoing);
+    } catch (const std::exception& e) {
+        if (parent.empty()) throw;
+        // The inbox is committed. Retrying a local logging failure would send twice.
+        std::cerr << "  回复已投递，发送日志写入失败  " << printable(cfg_.clean(e.what())) << "\n";
+    }
     return receipt;
 }
 
 void Corps::reply_pending(const std::string& answer) {
     if (unit_.active() || !meta_.contains("reply_pending")) return;
-    auto replies = std::move(meta_["reply_pending"]);
-    meta_.erase("reply_pending");
-    for (const auto& reply : replies) {
-        try {
-            auto content = reply.at("turn_id") == turn_id_
+    auto& replies = meta_.at("reply_pending");
+    for (auto it = replies.begin(); it != replies.end();) {
+        auto& reply = *it;
+        if (!reply.contains("content")) {
+            auto content = reply.at("turn_id") == meta_.value("turn_id", uint64_t{})
                                ? (answer.empty() ? std::string("已处理") : answer)
                                : std::string("原协作任务已中断。");
-            send(reply.at("to"), clip(content, 8000), "normal", "reply", reply.at("id"));
+            reply["content"] = clip(content, 8000);
+        }
+        try {
+            send(reply.at("to"), reply.at("content"), "normal", "reply", reply.at("id"));
+            it = replies.erase(it);
         } catch (const std::exception& e) {
             std::cerr << "  回复未投递  " << printable(cfg_.clean(e.what())) << "\n";
+            ++it;
         }
     }
+    if (replies.empty()) meta_.erase("reply_pending");
 }
 
 void Corps::receive(bool idle) {
@@ -92,7 +122,16 @@ void Corps::receive(bool idle) {
                            ? content
                            : "From @" + from + " (" + kind + "): " + content;
     std::string answer;
+    // A writable inbox hook precedes user_input and may never start a turn.
+    // Use its first event sequence as an independent rollback target.
+    const auto operation = log_->seq() + 1;
     try {
+        struct Restore {
+            uint64_t& turn;
+            uint64_t previous;
+            ~Restore() { turn = previous; }
+        } restore{files_.turn_id, files_.turn_id};
+        files_.turn_id = operation;
         auto injected = tools_.hooks("on_corps_msg", row);
         if (!injected.empty()) text += "\n" + injected;
         if (kind == "instruction") {
@@ -115,8 +154,13 @@ void Corps::receive(bool idle) {
         answer = "指令拦截。" + cfg_.clean(e.what());
         row["decision"] = "reject";
     }
-    log_->append("corps_msg_in", row);
     const bool start_turn = answer.empty() && idle && kind == "instruction";
+    row["operation_id"] = operation;
+    if (start_turn) {
+        row["turn_id"] = log_->seq() + 2;
+        row["through"] = through;
+    }
+    log_->append("corps_msg_in", row);
     if (answer.empty() && kind == "instruction" && from != "operator") {
         auto target = start_turn ? log_->seq() + 1 : turn_id_;
         meta_["reply_pending"].push_back({{"id", row.at("id")}, {"to", from}, {"turn_id", target}});

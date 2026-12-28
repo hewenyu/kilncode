@@ -16,6 +16,7 @@ Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& pa
         system_error(resume ? "open corps history"
                             : "create corps history (use kilncode resume for an existing ID)");
     if (flock(fd_.get(), LOCK_EX | LOCK_NB) != 0) throw Error("corps session is already in use");
+    if (!resume) created_path_ = path;
     if (resume) {
         uint64_t offset = 0;
         events_ = lines(path, offset);
@@ -29,6 +30,15 @@ Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& pa
         committed_offset_ = offset;
     }
 }
+Log::~Log() {
+    // Only undo our O_EXCL creation if startup failed before the first event.
+    if (created_path_.empty() || committed_offset_) return;
+    struct stat held{}, named{};
+    if (fstat(fd_.get(), &held) == 0 && lstat(created_path_.c_str(), &named) == 0 &&
+        named.st_size == 0 && held.st_dev == named.st_dev && held.st_ino == named.st_ino)
+        unlink(created_path_.c_str());
+}
+
 void Log::append(std::string type, Json payload, Json opaque, const ModelProfile* used) {
     auto model = used ? *used : cfg_.active(role_);
     cfg_.scrub(payload);

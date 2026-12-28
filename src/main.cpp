@@ -170,7 +170,7 @@ int cli(int argc, char** argv) {
         if (a.empty() || !opt.id.empty()) throw Error("use kilncode resume <corps_id>");
         opt.id = a.front();
         a.erase(a.begin());
-        saved = find_corps(paths, opt.id);
+        saved = find_corps(paths, opt.id, true);
         if (saved.at("online")) throw Error("corps is already online: " + opt.id);
         paths = Paths(saved.at("root").get<std::string>());
         opt.session_id = saved.value("session_id", "");
