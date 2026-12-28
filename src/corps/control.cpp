@@ -823,11 +823,13 @@ void Corps::pick_route(const std::string& command, const std::string& target_rol
                 const auto effort = !m.reasoning.supported() ? "无推理档位" :
                                     m.reasoning.is_fixed() ? "固定 " + m.reasoning.default_level :
                                     std::to_string(m.reasoning.levels.size()) + " 档推理";
-                const auto label = m.model == id ? m.model : m.model + " · " + id;
+                const bool custom = cfg_.custom_providers.contains(m.provider);
+                const auto label = m.model == id || custom ? m.model : m.model + " · " + id;
+                const auto alias = custom && m.model != id ? " · " + id : "";
                 const auto source = m.provider == id ? "" : m.provider + " · ";
                 const auto startup = cfg_.data.at("roles").at(role).at("default") == id;
                 rows.push_back({id, label, (startup ? "启动默认 · " : "") + source + effort +
-                                           " · 上下文 " + format_context(m.context_limit) + " · " + protocol(m)});
+                                           " · 上下文 " + format_context(m.context_limit) + " · " + protocol(m) + alias});
             }
             // Keep /model local and immediate. Network access is an explicit
             // action under an existing custom provider, never a side effect of browsing.

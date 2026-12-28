@@ -1,6 +1,7 @@
 #include "core/types.hpp"
 #include "protocol/protocol.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <sys/file.h>
 
@@ -22,6 +23,21 @@ Json response_levels() {
     for (auto id : {"low", "medium", "high"})
         levels.push_back({{"id", id}, {"wire", {{"reasoning", {{"effort", id}}}}}});
     return {{"default", "auto"}, {"levels", std::move(levels)}};
+}
+
+// Keep a readable local name for IDs such as vendor/code.v2. The exact
+// upstream ID stays in the model field and is never normalized on the wire.
+std::string profile_stem(const std::string& model, const std::string& provider) {
+    std::string id;
+    for (unsigned char c : model) {
+        if (c < 128 && std::isalnum(c)) id += static_cast<char>(c);
+        else if (!id.empty() && id.back() != '-') id += '-';
+    }
+    if (id.ends_with('-')) id.pop_back();
+    if (id.empty()) id = provider.substr(0, 44) + "-model";
+    // Long IDs often differ only in the deployment suffix.
+    if (id.size() > 52) id = id.substr(0, 23) + "-" + id.substr(id.size() - 28);
+    return id;
 }
 
 std::string key_slot(const std::string& name, const std::string& url) {
@@ -200,6 +216,10 @@ std::string Settings::save_provider(const ProviderSetup& setup, const ModelProfi
         if (!setup.key.empty()) provider["api_key"] = setup.key;
     }
     Json patch = {{"providers", {{name, provider}}}};
+    std::set<std::string> reserved(setup.models.begin(), setup.models.end());
+    reserved.insert(setup.model);
+    reserved.insert(setup.executor_model);
+    for (const auto& [id, profile] : global.profiles) reserved.insert(profile.model);
     std::map<std::string, std::string> ids;
     auto add = [&](const std::string& model) {
         if (!valid_provider_model(model) || (!setup.key.empty() && model.find(setup.key) != model.npos))
@@ -208,11 +228,10 @@ std::string Settings::save_provider(const ProviderSetup& setup, const ModelProfi
         // A generated alias must never hide another actual ID in the catalog.
         auto id = setup.name.empty() ? model : setup.name;
         if (!identifier(id) || taken.contains(id)) {
-            auto prefix = name.substr(0, 44) + "-" + sha256(model).substr(0, 10);
-            id = prefix;
-            for (int n = 2; taken.contains(id) ||
-                            std::find(setup.models.begin(), setup.models.end(), id) != setup.models.end(); ++n)
-                id = prefix + "-" + std::to_string(n);
+            auto stem = profile_stem(model, name);
+            id = stem;
+            for (int n = 2; taken.contains(id) || reserved.contains(id); ++n)
+                id = stem + "-" + std::to_string(n);
         }
         ids[model] = id;
         taken.insert(id);
