@@ -402,7 +402,18 @@ Result ToolDispatcher::dispatch(const Json& call) {
             data["changes"] = changed;
             data["status"] = result.status;
             result.changed = true;
-            note += hooks("post_file_edit", data);
+            try {
+                note += hooks("post_file_edit", data);
+            } catch (const std::exception& e) {
+                // The primary action has committed. Do not suggest repeating it.
+                auto error = clip(corps_.cfg_.clean(e.what()), 1000);
+                result.details.update({{"operation_status", result.status},
+                                       {"changes", changed}, {"hook_error", error}});
+                result.content = "Files changed: " + clip(dump(changed), 1500) +
+                                 ". Check post_file_edit only; do not repeat the write. " +
+                                 error + "\n" + result.content;
+                result.status = "error";
+            }
         }
         // Keep JSON tool results machine-readable when a hook also supplied context.
         if (!note.empty() && Json::accept(result.content)) {

@@ -7,6 +7,7 @@ struct Result {
     std::string content;
     std::string status = "ok";
     bool changed = false;
+    Json details = Json::object();
 };
 
 class Files {

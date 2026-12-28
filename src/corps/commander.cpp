@@ -190,30 +190,39 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
         // A live model switch is for the next inference. Keep this response on its actual route.
         auto used = cfg_.active(role_);
         auto body = log_->request();
+        const bool live = interactive_ && !opt_.swarm && isatty(STDOUT_FILENO);
+        int attempt = 1;
         bool output = false;
         auto delta = [&](std::string_view part) {
-            if (!unit_.active() && !opt_.swarm && !opt_.headless) {
+            if (live) {
                 std::cout << printable(part) << std::flush;
                 output = true;
             }
             if (!unit_.active())
-                emit({{"type", "text_delta"}, {"actor", actor_}, {"text", std::string(part)}});
+                emit({{"type", "text_delta"}, {"actor", actor_},
+                      {"attempt", attempt}, {"text", std::string(part)}});
         };
         auto retry = [&](const Json& data) {
             log_->append("upstream_retry", data, nullptr, &used);
+            ++attempt;
+            if (output) std::cerr << "\n  本次输出未完成，以上草稿已作废。";
+            output = false;
             if (!unit_.active())
                 std::cerr << "\n  " << used.name << " · " << data.at("attempt") << "/5  "
                           << one_line(data.value("reason", "")) << "\n";
         };
         auto reply = exchange_model(cfg_, used, body, [this] { check(); }, delta, retry);
-        if (output) std::cout << "\n" << std::flush;
         auto msg = reply.value("text", "");
-        log_->append("assistant_output", {{"text", msg}, {"usage", reply.at("usage")}},
-                     reply.value("provider_opaque", Json(nullptr)), &used);
+        if (output) std::cout << "\n" << std::flush;
         auto& calls = reply.at("calls");
+        log_->append("assistant_output",
+                     {{"text", msg}, {"usage", reply.at("usage")}, {"final", calls.empty()}},
+                     reply.value("provider_opaque", Json(nullptr)), &used);
         if (calls.empty()) {
             if (opt_.swarm && !swarmed_) throw Error("swarm did not complete a successful wave");
-            if (opt_.swarm && !opt_.headless) std::cout << printable(msg) << "\n" << std::flush;
+            // A pipe cannot retract failed attempts or intermediate tool progress.
+            if (!live && !unit_.active() && !opt_.headless)
+                std::cout << printable(msg) << "\n" << std::flush;
             meta_["summary"] = clip(msg, 2400);
             meta_["last_error"] = "";
             meta_["tool"] = "";
@@ -249,14 +258,15 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
             result.content = clip(cfg_.clean(result.content));
             auto elapsed =
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-            log_->append("tool_result",
-                         {{"call_id", call.at("id")},
-                          {"name", name},
-                          {"status", result.status},
-                          {"content", result.content},
-                          {"duration_ms", elapsed},
-                          {"changed", result.changed}},
-                         nullptr, &used);
+            result.details.update({{"call_id", call.at("id")},
+                                   {"name", name},
+                                   {"status", result.status},
+                                   {"content", result.content},
+                                   {"duration_ms", elapsed},
+                                   {"changed", result.changed}});
+            log_->append("tool_result", result.details, nullptr, &used);
+            // Deliver cancellation only after a committed write is in the tool result.
+            if (result.details.contains("hook_error")) check();
             track(name, args, result.status);
             if (result.status != "ok" && !unit_.active())
                 std::cerr << "    " << result.status << "  " << printable(clip(result.content, 600))
