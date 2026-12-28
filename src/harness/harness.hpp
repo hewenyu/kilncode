@@ -16,19 +16,21 @@ class Child {
     bool reap();
 
   public:
-    Child(const std::vector<std::string>& args, bool shell, int unit_channel);
+    Child(const std::vector<std::string>& args, bool shell, int unit_channel,
+          const std::vector<std::string>& extra_env = {});
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
     ~Child();
     bool alive();
-    void detach_in_fork() noexcept;
     void stop();
     Result communicate(const std::string& input, bool daemon, int timeout, const Pump& pump,
-                       const std::function<std::string(std::string)>& clean = {});
+                       const std::function<std::string(std::string)>& clean = {},
+                       size_t redact_margin = 0);
     int pid() const { return pid_; }
 };
 Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
-                     const std::function<std::string(std::string)>& clean = {});
+                     const std::function<std::string(std::string)>& clean = {},
+                     size_t redact_margin = 0);
 std::string lease_for(const std::string& command);
 Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
 
@@ -55,16 +57,17 @@ class Harness {
     void remember_seen(const std::string& path, Version v);
     void forget_seen(const std::string& path);
     Version snapshot(const std::string& path, bool text_only) const;
-    Changes scan(std::map<fs::path, bool>& nonfiles, const Changes* prev = nullptr) const;
+    Changes scan(std::map<fs::path, bool>& nonfiles, const Changes* prev = nullptr,
+                 int64_t prev_scan_wall_ns = 0) const;
     Json prepare(const std::string& path, const Version& before, const Version& after,
                  const std::string& via) const;
     void journal(const std::string& path, const Version& before, const Version& after,
-                 const std::string& via);
+                 const std::string& via, std::vector<Json>* emitted = nullptr);
     std::string conflict(const std::string& path, const Version& before,
                          const Version& after) const;
     Result replace(const std::string& path, const Version& before, const Version& after,
-                   const std::string& via, uint64_t rolled_back_turn = 0,
-                   const std::string& rolled_back_owner = {});
+                   const std::string& via, Json* committed_row = nullptr,
+                   uint64_t rolled_back_turn = 0, const std::string& rolled_back_owner = {});
 
   public:
     std::string session_id;

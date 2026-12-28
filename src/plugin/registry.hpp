@@ -4,9 +4,11 @@
 namespace kilncode {
 struct Plugin {
     Json manifest;
+    fs::path dir;
     fs::path executable;
     bool local = false;
     std::unique_ptr<Child> daemon;
+    std::string daemon_fingerprint;
     Clock::time_point last{};
     bool busy = false;
 };
@@ -20,7 +22,6 @@ class Registry {
     explicit Registry(const Settings& cfg, int channel = -1) : cfg_(cfg), unit_channel_(channel) {}
     void reload();
     void reap();
-    void detach_in_child() noexcept;
     Json list() const;
     bool global(const std::string& name) const;
     std::string fingerprint(const std::string& name) const;

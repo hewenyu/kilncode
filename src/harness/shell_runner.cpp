@@ -3,6 +3,7 @@
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
+#include <optional>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/file.h>
@@ -49,15 +50,25 @@ struct Spawn {
         posix_spawnattr_destroy(&attrs);
     }
 };
+std::string tail_slice(std::string_view s, size_t limit) {
+    if (s.size() <= limit) return std::string(s);
+    size_t start = s.size() - limit;
+    while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xc0) == 0x80)
+        ++start;
+    return "[truncated]\n" + std::string(s.substr(start));
 }
+} // namespace
 
-Child::Child(const std::vector<std::string>& args, bool shell, int unit_channel)
+Child::Child(const std::vector<std::string>& args, bool shell, int unit_channel,
+             const std::vector<std::string>& extra_env)
     : unit_channel_(unit_channel) {
     if (args.empty() || args[0].empty()) throw Error("empty program name");
-    Pipe in, out, err;
+    Pipe in, out;
+    std::optional<Pipe> err;
+    if (!shell) err.emplace();
     Spawn spawn;
     for (auto pair : {std::pair{in.r.get(), 0}, std::pair{out.w.get(), 1},
-                      std::pair{shell ? out.w.get() : err.w.get(), 2}})
+                      std::pair{shell ? out.w.get() : err->w.get(), 2}})
         Spawn::check(posix_spawn_file_actions_adddup2(&spawn.actions, pair.first, pair.second));
     sigset_t signals;
     sigemptyset(&signals);
@@ -73,13 +84,38 @@ Child::Child(const std::vector<std::string>& args, bool shell, int unit_channel)
         argv.push_back(const_cast<char*>(arg.c_str()));
     }
     argv.push_back(nullptr);
+    std::vector<std::string> env_storage;
+    std::vector<char*> envp;
+    char** spawn_env = environ;
+    if (!extra_env.empty()) {
+        std::set<std::string> override_keys;
+        for (const auto& entry : extra_env) {
+            if (entry.find('\0') != entry.npos) throw Error("NUL byte in environment");
+            auto eq = entry.find('=');
+            if (eq != entry.npos) override_keys.insert(entry.substr(0, eq));
+            env_storage.push_back(entry);
+        }
+        for (char** entry = environ; entry && *entry; ++entry) {
+            std::string_view sv(*entry);
+            auto eq = sv.find('=');
+            if (eq != sv.npos && override_keys.contains(std::string(sv.substr(0, eq)))) continue;
+            envp.push_back(*entry);
+        }
+        for (auto& s : env_storage)
+            envp.push_back(s.data());
+        envp.push_back(nullptr);
+        spawn_env = envp.data();
+    }
     writer_ = std::move(in.w);
     reader_ = std::move(out.r);
-    errors_ = std::move(err.r);
     nonblock(writer_.get());
     nonblock(reader_.get());
-    nonblock(errors_.get());
-    Spawn::check(posix_spawnp(&pid_, argv[0], &spawn.actions, &spawn.attrs, argv.data(), environ));
+    if (err) {
+        errors_ = std::move(err->r);
+        nonblock(errors_.get());
+    }
+    Spawn::check(
+        posix_spawnp(&pid_, argv[0], &spawn.actions, &spawn.attrs, argv.data(), spawn_env));
     if (unit_channel_ >= 0) {
         try {
             write_all(unit_channel_, dump({{"type", "group_open"}, {"pid", pid_}}) + "\n");
@@ -101,13 +137,6 @@ bool Child::reap() {
 }
 bool Child::alive() {
     return pid_ > 0 && !reap();
-}
-void Child::detach_in_fork() noexcept {
-    writer_ = Fd();
-    reader_ = Fd();
-    errors_ = Fd();
-    pid_ = -1;
-    finished_ = true;
 }
 void Child::stop() {
     if (pid_ <= 0) return;
@@ -137,18 +166,19 @@ void Child::stop() {
         pollfd fds[] = {{reader_.get(), POLLIN, 0}, {errors_.get(), POLLIN, 0}};
         poll(fds, 2, 15);
     }
-    if (!finished_ || reader_ || errors_) kill(-pid_, SIGKILL);
-    // Only reap pid_ after all signals to -pid_ have been sent.
-    while (waitpid(pid_, &status_, 0) < 0 && errno == EINTR) {
-    }
+    if (!finished_ || reader_ || errors_ || kill(-pid_, 0) == 0) kill(-pid_, SIGKILL);
     reader_ = Fd();
     errors_ = Fd();
+    // Emit group_closed after SIGKILL and BEFORE waitpid() releases pid_ back to the OS
+    // so the commander can never signal a reused PGID.
     if (unit_channel_ >= 0) {
         try {
             write_all(unit_channel_, dump({{"type", "group_closed"}, {"pid", pid_}}) + "\n");
         } catch (...) {
             // The commander may have disconnected while this executor was exiting.
         }
+    }
+    while (waitpid(pid_, &status_, 0) < 0 && errno == EINTR) {
     }
     pid_ = -1;
     finished_ = true;
@@ -158,12 +188,14 @@ Child::~Child() {
 }
 
 Result Child::communicate(const std::string& input, bool daemon, int timeout, const Pump& pump,
-                           const std::function<std::string(std::string)>& clean) {
+                           const std::function<std::string(std::string)>& clean,
+                           size_t redact_margin) {
     if (timeout < 1 || timeout > 86400) throw Error("timeout must be 1..86400 seconds");
     const auto deadline = Clock::now() + std::chrono::seconds(timeout);
     constexpr size_t kOutCap = 1024 * 1024;
     constexpr size_t kErrCap = 16384;
-    const size_t margin = clean ? 256 : 0;
+    const size_t margin =
+        clean ? std::clamp<size_t>(std::max<size_t>(redact_margin, 256), 256, 256 * 1024) : 0;
     std::string err;
     size_t sent = 0;
     bool stdout_clipped = false, stderr_clipped = false;
@@ -181,9 +213,14 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
         if (stdout_clipped) result.details["stdout_truncated"] = true;
         return result;
     };
-    auto drain = [&](Fd& fd, std::string& output, size_t cap, bool& clipped, bool to_eof = false) {
+    auto drain = [&](Fd& fd, std::string& output, size_t cap, bool& clipped,
+                     const Clock::time_point* drain_deadline = nullptr) {
+        const bool to_eof = drain_deadline != nullptr;
         std::array<char, 8192> buf;
         for (int i = 0; fd && (to_eof || i < 32); ++i) {
+            if (interrupted) break;
+            if (to_eof && Clock::now() >= *drain_deadline) break;
+            if (to_eof && pump && (i & 31) == 0) pump();
             auto n = ::read(fd.get(), buf.data(), buf.size());
             if (n == 0) {
                 fd = Fd();
@@ -192,9 +229,13 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    if (!to_eof || Clock::now() >= deadline) break;
+                    if (!to_eof) break;
+                    auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      *drain_deadline - Clock::now())
+                                      .count();
+                    if (rem_ms <= 0) break;
                     pollfd pfd{fd.get(), POLLIN, 0};
-                    if (poll(&pfd, 1, 10) <= 0) break;
+                    if (poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 10))) <= 0) break;
                     continue;
                 }
                 system_error("read child output");
@@ -203,6 +244,7 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
             size_t keep = std::min(size, cap - output.size());
             output.append(buf.data(), keep);
             if (keep < size) clipped = true;
+            if (interrupted || (to_eof && Clock::now() >= *drain_deadline)) break;
         }
     };
     for (;;) {
@@ -212,14 +254,14 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
             stop();
             std::string tail = clean ? clean(pending_) : pending_;
             return {"process timed out after " + std::to_string(timeout) + " seconds\n" +
-                        clip(tail, 1000),
+                        tail_slice(tail, 1000),
                     "error"};
         }
         if (writer_ && sent < input.size()) {
             auto n = ::write(writer_.get(), input.data() + sent, input.size() - sent);
             if (n > 0)
                 sent += static_cast<size_t>(n);
-            else if (n < 0 && errno != EAGAIN && errno != EINTR)
+            else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
                 writer_ = Fd();
         }
         if (sent == input.size() && !daemon) writer_ = Fd();
@@ -239,9 +281,11 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
             }
         }
         if (reap()) {
-            drain(reader_, pending_, kOutCap + margin, stdout_clipped, true);
-            drain(errors_, err, kErrCap + margin, stderr_clipped, true);
+            const auto grace = std::min(deadline, Clock::now() + std::chrono::milliseconds(150));
+            drain(reader_, pending_, kOutCap + margin, stdout_clipped, &grace);
+            drain(errors_, err, kErrCap + margin, stderr_clipped, &grace);
             stop();
+            if (interrupted) throw Cancelled("interrupted");
             if (daemon) {
                 std::string cleaned_err = clean ? clean(std::move(err)) : std::move(err);
                 return complete("daemon exited before replying: " + clip(cleaned_err, 600),
@@ -266,11 +310,13 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
 }
 
 Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
-                     const std::function<std::string(std::string)>& clean) {
+                     const std::function<std::string(std::string)>& clean,
+                     size_t redact_margin) {
     auto command = args.at("command").get<std::string>();
     if (trim(command).empty()) throw Error("empty shell command");
     Child proc({"/bin/sh", "-c", command}, true, unit_channel);
-    auto result = proc.communicate("", false, args.value("timeout_sec", 90), pump, clean);
+    auto result =
+        proc.communicate("", false, args.value("timeout_sec", 90), pump, clean, redact_margin);
     if (result.status == "ok") result.content = "exit 0\n" + result.content;
     return result;
 }
