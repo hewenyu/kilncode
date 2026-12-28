@@ -123,10 +123,14 @@ void leave_approval_screen() {
 } // namespace
 
 void render_welcome(const Json& meta) {
-    const auto& model = meta.at("routing").at("commander");
-    auto effort = model.at("reasoning_level");
-    auto name = one_line(model.at("model").get<std::string>());
-    if (effort.is_string()) name += " · " + one_line(effort.get<std::string>());
+    const auto& routes = meta.at("routing");
+    auto describe = [&](const char* role) {
+        const auto& model = routes.at(role);
+        auto effort = model.at("reasoning_level");
+        auto name = one_line(model.at("model").get<std::string>());
+        if (effort.is_string()) name += " · " + one_line(effort.get<std::string>());
+        return name;
+    };
     auto dir = one_line(meta.value("root", ""), 4096);
     if (auto home = std::getenv("HOME"); home && *home && dir.starts_with(std::string(home) + "/"))
         dir.replace(0, std::string_view(home).size(), "~");
@@ -150,7 +154,12 @@ void render_welcome(const Json& meta) {
     std::cerr << "\n" << accent << title << reset << muted << version << reset
               << (ftxui::string_width(title + version + id) + 3 <= cols ? "   " : "\n ")
               << id << "\n\n";
-    field("模型", name, "/model 切换");
+    if (routes.empty()) {
+        field("模型", "尚未配置", "按 Enter 开始");
+    } else {
+        field(cols < 48 ? "主力" : "主力模型", describe("commander"), "/model 切换");
+        field(cols < 48 ? "执行" : "执行模型", describe("executor"));
+    }
     if (ftxui::string_width(dir) + (cols >= 48 ? 11 : 7) > cols && dir.rfind('/') != dir.npos)
         dir = "…" + dir.substr(dir.rfind('/'));
     field("目录", dir);
@@ -170,9 +179,13 @@ void render_status(const Json& meta) {
     std::string mode = meta.at("permission_mode") == "full" ? "FULL" : "AUTO";
     auto title = printable(meta.value("corps_id", ""));
     if (!meta.value("label", "").empty()) title += " [" + printable(meta.value("label", "")) + "]";
+    if (routes.empty()) {
+        std::cerr << title << "  │  /provider 配置服务  │  " << mode << "\n";
+        return;
+    }
     std::string model = "CMD: " + printable(route(routes.at("commander")));
     std::string executor = "EXEC: " + printable(route(routes.at("executor")));
-    std::string usage = "CTX: " + dump(context.at("used")) + "/" + dump(context.at("limit"));
+    std::string usage = "CTX: " + dump(context.at("used")) + "/" + format_context(context.at("limit").get<uint64_t>());
     const bool color = !std::getenv("NO_COLOR");
     if (color) std::cerr << "\033[2m";
     int used = 0;
@@ -295,10 +308,13 @@ void show_status(const Json& rows, bool json) {
                   << "  [" << printable(one_line(row.value("label", ""))) << "]  "
                   << printable(display_status) << "  " << printable(one_line(row.value("root", "")))
                   << "\n";
-        if (row.contains("routing")) {
+        if (row.contains("routing") && row.at("routing").empty()) {
+            std::cout << "  尚未配置模型 · /provider 配置服务\n";
+        } else if (row.contains("routing")) {
             std::cout << "  CMD " << printable(route(row["routing"]["commander"])) << "  EXEC "
                       << printable(route(row["routing"]["executor"])) << "  CTX "
-                      << row.at("context").at("used") << "/" << row.at("context").at("limit")
+                      << row.at("context").at("used") << "/"
+                      << format_context(row.at("context").at("limit").get<uint64_t>())
                       << "  " << printable(row.value("permission_mode", "")) << "\n";
         }
         for (auto field : {"task", "summary", "last_error"})
