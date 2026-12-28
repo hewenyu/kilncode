@@ -648,7 +648,9 @@ class Collaboration(CLI):
             if not out:
                 if who == "sh_actor":
                     return answer(call("shell", {
-                        "command": "echo ready > started; sleep 0.6; echo from_shell > shell_a"}))
+                        "command": "echo ready > started; "
+                                   "while [ ! -f ../release-shell ]; do sleep 0.05; done; "
+                                   "echo from_shell > shell_a"}))
                 return answer(call("edit_file", {"path": "edit_b", "new_str": "from_edit"}))
             if who == "ed_actor":
                 done_edit.set()
@@ -662,12 +664,17 @@ class Collaboration(CLI):
         journal = Path(self.rows("sh_actor")[0]["socket"]).parent.parent / "file_journal.jsonl"
         journal.write_bytes(b'{"partial"')
         sh.send("sh_actor")
-        self.wait(lambda: (self.root / "started").exists())
-        t0 = time.monotonic()
-        ed.send("ed_actor")
-        self.assertTrue(done_edit.wait(4))
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.5)
+        # Require the edit to finish while the shell is still active. A short
+        # sleep lets serialized work pass and measures host load instead.
+        try:
+            self.wait(lambda: (self.root / "started").exists())
+            ed.send("ed_actor")
+            self.assertTrue(done_edit.wait(4), "edit blocked behind the running shell")
+            self.assertEqual((self.root / "edit_b").read_text(), "from_edit")
+            self.assertFalse((self.root / "shell_a").exists())
+        finally:
+            # Keep the synchronization file out of the scanned project.
+            (self.base / "release-shell").touch()
         sh.expect("sh_actor done", 6)
         rows = json.loads(self.cli("journal", "--json").stdout)
         by_path = {r["path"]: (r["actor"], r["via"]) for r in rows}
