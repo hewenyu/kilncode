@@ -6,7 +6,6 @@
 #include <httplib.h>
 #include <iostream>
 #include <mutex>
-#include <openssl/crypto.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -23,7 +22,11 @@ void reply(httplib::Response& res, Json data, int status = 200) {
 }
 
 bool constant_time_eq(std::string_view a, std::string_view b) {
-    return a.size() == b.size() && !a.empty() && CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+    if (a.size() != b.size() || a.empty()) return false;
+    volatile unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    return diff == 0;
 }
 
 struct Spawned {

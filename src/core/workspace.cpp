@@ -6,7 +6,11 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#else
 #include <openssl/evp.h>
+#endif
 #include <poll.h>
 #include <random>
 #include <sys/file.h>
@@ -52,10 +56,29 @@ std::string env(const std::string& key, std::string fallback) {
 }
 
 std::string sha256(std::string_view text) {
+#ifdef __APPLE__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const char* ptr = text.data();
+    size_t remaining = text.size();
+    while (remaining > 0) {
+        auto chunk = static_cast<CC_LONG>(std::min<size_t>(remaining, 0x40000000ULL));
+        CC_SHA256_Update(&ctx, ptr, chunk);
+        ptr += chunk;
+        remaining -= chunk;
+    }
+    unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(bytes, &ctx);
+#pragma clang diagnostic pop
+    constexpr unsigned n = CC_SHA256_DIGEST_LENGTH;
+#else
     unsigned char bytes[EVP_MAX_MD_SIZE];
     unsigned n = 0;
     if (EVP_Digest(text.data(), text.size(), bytes, &n, EVP_sha256(), nullptr) != 1)
         throw Error("SHA-256 failed");
+#endif
     constexpr char digits[] = "0123456789abcdef";
     std::string hash;
     for (unsigned i = 0; i < n; ++i) {
@@ -82,8 +105,20 @@ Paths::Paths(const fs::path& dir) {
     }
     home = fs::weakly_canonical(fs::absolute(base)).lexically_normal();
     if (home.filename().empty() && home != home.root_path()) home = home.parent_path();
-    if (home == root || root.string().starts_with(home.string() + "/"))
-        throw Error("choose a workspace outside KILNCODE_HOME");
+    bool inside_home = home == root || root.string().starts_with(home.string() + "/");
+#ifdef __APPLE__
+    auto fold = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+        });
+        return s;
+    };
+    auto folded_home = fold(home.string());
+    auto folded_root = fold(root.string());
+    inside_home =
+        inside_home || folded_home == folded_root || folded_root.starts_with(folded_home + "/");
+#endif
+    if (inside_home) throw Error("choose a workspace outside KILNCODE_HOME");
     space = home / "workspaces" / sha256(root.string()).substr(0, 16);
     run = space / "run";
     sessions = space / "sessions";

@@ -269,7 +269,7 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
         w = self.window("rx")
         self.rpc("rx", "send_msg", **{"from": "operator", "kind": "note", "content": "note-one"})
         self.wait(lambda: any(e["type"] == "corps_msg_in" for e in self.events("rx")))
-        space = next(self.home.glob("workspaces/*"))
+        space = next(p for p in self.home.glob("workspaces/*") if p.is_dir())
         (space / "blackboard.jsonl").write_text(
             json.dumps({"actor": "peer", "ts_ms": 1, "kind": "notice", "content": "board-one"}) + "\n"
         )

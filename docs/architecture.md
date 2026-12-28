@@ -49,7 +49,7 @@
 
 执行顺序为前置钩子、权限判定与审批（`auto` 模式下工作区钩子同样需经授权）、资源租约、实际工具、文件变更记录、后置钩子。等待审批前不会占有工具所需的重操作租约。Shell 和插件用独立进程组。执行者通过现有通信通道登记和注销子进程组。取消时指挥官同时向执行者及其已登记的组发 SIGTERM，共用 1.5 秒宽限期，再对残留组发 SIGKILL。执行者失败的详细原因通过结构化结果回到指挥官。即使只有部分成员成功，派工报告仍能按 JSON 读取。Responses 在失败的对象中加入 `tool_status`，Messages 使用原生的 `is_error`。
 
-内置 `read_file` 对目录路径返回已排序的项目清单（跳过 `.git`/`.env`/`.kiln-write-*` 等私有或临时条目），对普通文件按 256 容量 LRU 记录已读版本。内置编辑用路径锁、纳秒级修改时间和 SHA-256 检查版本，支持 CRLF 文件无缝匹配（含单行匹配时的多行替换）与同目录原子替换（发布前先 `fchmod` 和 `fsync` 临时文件，发布后同步父目录）。已有文件需先读，单文件限 1 MiB 文本。防区校验在线共享实例锁并提示目录前缀归属。
+内置 `read_file` 对目录路径返回已排序的项目清单（按大小写无关规则跳过 `.git`/`.env`/`.kiln-write-*` 等私有或临时条目），对普通文件按 256 容量 LRU 记录已读版本。内置编辑用路径锁、纳秒级修改时间和 SHA-256 检查版本，支持 CRLF 文件无缝匹配（含单行匹配时的多行替换）与同目录原子替换（发布前先 `fchmod` 和 `fsync` 临时文件，发布后同步父目录）；已有路径按磁盘实际大小写规范化，避免在大小写不敏感文件系统（如 macOS APFS）上分裂路径锁、已读版本或账本记录。已有文件需先读，单文件限 1 MiB 文本。防区校验在线共享实例锁并提示目录前缀归属。
 
 ### 文件归属与回滚
 
@@ -60,13 +60,13 @@
 - **受管修改**。内置编辑先取路径锁，再取 `journal.lock`。回滚从账本锁开始，核对所有目标的版本和快照后逐一恢复。两者都先归档可恢复的前后内容，核对已有对象，检查新对象的同步结果，按进程真实 `umask` 或回滚目标权限把变更与追加偏移原子写入工作区唯一的 `file_journal.pending`。临时文件在 `renameat`/`linkat` 前完成 `fchmod` 与 `fsync`，发布后同步父目录，再追加账本并移除待确认记录。
 - **中断恢复**。读账本或下一次修改时，持账本锁核对待确认记录。已有相同记录时去重。没有提交记录时，若当前内容和权限匹配后像则补记，匹配前像则清除未执行的意图。其他情况（包括目标变成符号链接或目录）保留现场并报冲突。恢复过程不会重放文件操作。若工具报告 `changed=true` 和 `journal pending`，先检查磁盘与状态目录，再用 `kilncode journal --json` 核对。
 - **扫描型修改**。Shell 和声明可写的插件在取得各自的资源租约后，共用每个工作区的一把 `scan.lock`，串行执行前扫、调用和后扫。仅在扫描与归因阶段持有 `journal.lock`。外部程序运行时仍可并发做受管编辑，后扫从前扫记录的最后一条完整账本偏移读取并发变更，并忽略被扫描器排除的构建/依赖目录路径以避免误判删除。扫描根据修改时间、状态变更时间、inode、大小和权限复用文件快照，并通过 `openat(O_NOFOLLOW)` 读取常规文件。
-- **扫描限制**。默认排除 Git 元数据、密钥文件（保留 `.env.example`）、临时写入文件（`.kiln-write-*`）、状态目录和常见构建及依赖目录。超过 64 MiB 或无法读取的文件保留存在信息，无法确认的一侧用 `unknown` 标记，只有确认不存在才用空摘要。链接和无法进入的目录也会阻止相关路径被误判为新建。每次扫描最多保存 64 MiB 文本。二进制、超限、含已知密钥或任一版本不明的变更不能自动回滚。
+- **扫描限制**。默认按大小写无关规则排除 Git 元数据、密钥文件（保留 `.env.example`）、临时写入文件（`.kiln-write-*`）、状态目录、`.DS_Store` 和常见构建及依赖目录。超过 64 MiB 或无法读取的文件保留存在信息，无法确认的一侧用 `unknown` 标记，只有确认不存在才用空摘要。链接和无法进入的目录也会阻止相关路径被误判为新建。每次扫描最多保存 64 MiB 文本。二进制、超限、含已知密钥或任一版本不明的变更不能自动回滚。
 
 多文件恢复没有文件系统级事务保证。工作区外部程序不遵守应用内的锁，事后扫描也无法隔离任意第三方写入。遇到冲突先保留现场，与修改者核对后再合并和验证。
 
 ## 构建与测试
 
-依赖以 CMake 为准。使用 POSIX 轮询与小型参数解析器，FTXUI 负责终端布局，cpp-httplib 提供本机控制台。静态网页资源与默认配置编译进可执行文件。与运行时无关的测试使用 Python 标准库启动真实程序、伪终端、回环模型服务和 UDS。浏览器测试单独用 Playwright。
+依赖以 CMake 为准。使用 POSIX 轮询与小型参数解析器，FTXUI 负责终端布局，cpp-httplib 提供本机控制台；SHA-256 在 macOS 上使用系统 CommonCrypto，在 Linux 上链接 OpenSSL `libcrypto`。静态网页资源与默认配置编译进可执行文件。与运行时无关的测试使用 Python 标准库启动真实程序、伪终端、回环模型服务和 UDS。浏览器测试单独用 Playwright。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -75,7 +75,7 @@ ctest --test-dir build --output-on-failure --no-tests=error
 python3 tests/dashboard.py build/kilncode
 ```
 
-最后一项需要 Node.js、Playwright 和 Chromium。可用 `CHROMIUM_BIN` 指向系统 Chromium。测试不使用个人密钥。离线构建可通过 `FETCHCONTENT_SOURCE_DIR_FTXUI` 和 `FETCHCONTENT_SOURCE_DIR_HTTPLIB` 提供与 [CMakeLists.txt](../CMakeLists.txt) 一致的源码目录。
+最后一项需要 Node.js、Playwright 和 Chromium。可用 `CHROMIUM_BIN` 指向系统 Chromium；macOS 未设置时会自动探测系统 Chrome / Chromium / Edge。测试不使用个人密钥。离线构建可通过 `FETCHCONTENT_SOURCE_DIR_FTXUI`、`FETCHCONTENT_SOURCE_DIR_HTTPLIB` 和 `FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON`（或 `-DJSON_INCLUDE_DIR=...`）提供与 [CMakeLists.txt](../CMakeLists.txt) 一致的源码目录。
 
 | 套件 | 主要验证内容 |
 | --- | --- |

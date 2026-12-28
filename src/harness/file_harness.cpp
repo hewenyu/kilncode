@@ -146,11 +146,21 @@ void recover_pending(const Paths& paths) {
     fs::remove(pending);
 }
 
+std::string lower_ascii(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    });
+    return out;
+}
+
 bool skip_dir_or_file(std::string_view name) {
-    return is_private_name(name) || name == "node_modules" || name == "__pycache__" ||
-           name == ".venv" || name == "build" || name.starts_with("build-") || name == "target" ||
-           name == "vendor" || name == "dist" || name == "out" || name == ".next" ||
-           name == ".gradle" || name == ".cache";
+    if (is_private_name(name)) return true;
+    auto lower = lower_ascii(name);
+    return lower == ".ds_store" || lower == "node_modules" || lower == "__pycache__" ||
+           lower == ".venv" || lower == "build" || lower.starts_with("build-") ||
+           lower == "target" || lower == "vendor" || lower == "dist" || lower == "out" ||
+           lower == ".next" || lower == ".gradle" || lower == ".cache";
 }
 bool has_skipped_component(const fs::path& rel) {
     for (const auto& part : rel)

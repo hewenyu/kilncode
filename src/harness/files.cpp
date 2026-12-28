@@ -8,10 +8,21 @@
 #include <sys/stat.h>
 
 namespace kilncode {
+namespace {
+std::string lower_ascii(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    });
+    return out;
+}
+} // namespace
+
 bool is_private_name(std::string_view name) {
-    return name == ".git" || name == ".kilncode" || name == ".ssh" || name == ".gnupg" ||
-           name == ".env" || (name.starts_with(".env.") && name != ".env.example") ||
-           name.starts_with(".kiln-write-");
+    auto lower = lower_ascii(name);
+    return lower == ".git" || lower == ".kilncode" || lower == ".ssh" || lower == ".gnupg" ||
+           lower == ".env" || (lower.starts_with(".env.") && lower != ".env.example") ||
+           lower.starts_with(".kiln-write-");
 }
 
 namespace {
@@ -42,10 +53,24 @@ fs::path Files::checked(std::string_view name) const {
         if (part == "." || part.empty()) continue;
         if (part == ".." || is_private_name(part.string()))
             throw Error("path is outside the allowed workspace");
-        relative /= part;
-        auto full = root_ / relative;
-        if (full == home_ || fs::is_symlink(fs::symlink_status(full)))
+        auto candidate = root_ / relative / part;
+        auto st = fs::symlink_status(candidate);
+        if (fs::is_symlink(st))
             throw Error("private directory or symbolic link is not allowed");
+        if (fs::exists(st)) {
+            auto real = fs::canonical(candidate);
+            if (real == home_)
+                throw Error("private directory or symbolic link is not allowed");
+            relative /= real.filename();
+        } else {
+#ifdef __APPLE__
+            if (lower_ascii(candidate.string()) == lower_ascii(home_.string()))
+                throw Error("private directory or symbolic link is not allowed");
+#endif
+            if (candidate == home_)
+                throw Error("private directory or symbolic link is not allowed");
+            relative /= part;
+        }
     }
     return relative.empty() ? fs::path(".") : relative;
 }
