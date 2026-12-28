@@ -3,10 +3,18 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <curl/curl.h>
+#include <memory>
 #include <mutex>
 
 namespace kilncode {
 namespace {
+
+std::string str_or(const Json& obj, const char* key, const std::string& fallback = {}) {
+    if (!obj.is_object()) return fallback;
+    auto it = obj.find(key);
+    return (it != obj.end() && it->is_string()) ? it->get<std::string>() : fallback;
+}
 
 bool is_env_name(std::string_view id) {
     return !id.empty() && id.size() <= 128 &&
@@ -27,6 +35,30 @@ std::string trim_trailing_slash(std::string s) {
     return s;
 }
 
+bool same_origin(const std::string& a, const std::string& b) {
+    auto parse = [](const std::string& raw) -> std::tuple<bool, std::string, std::string, std::string> {
+        std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> u(curl_url(), curl_url_cleanup);
+        if (!u || curl_url_set(u.get(), CURLUPART_URL, raw.c_str(), 0) != CURLUE_OK)
+            return {false, {}, {}, {}};
+        auto part = [&](CURLUPart which, unsigned int flags = 0) -> std::string {
+            char* val = nullptr;
+            if (curl_url_get(u.get(), which, &val, flags) != CURLUE_OK || !val) return {};
+            std::string s(val);
+            curl_free(val);
+            return lower_ascii(s);
+        };
+        auto scheme = part(CURLUPART_SCHEME);
+        auto host = part(CURLUPART_HOST);
+        auto port = part(CURLUPART_PORT, CURLU_DEFAULT_PORT);
+        if (scheme.empty() || host.empty()) return {false, {}, {}, {}};
+        return {true, scheme, host, port};
+    };
+    auto pa = parse(a);
+    auto pb = parse(b);
+    return std::get<0>(pa) && std::get<0>(pb) && std::get<1>(pa) == std::get<1>(pb) &&
+           std::get<2>(pa) == std::get<2>(pb) && std::get<3>(pa) == std::get<3>(pb);
+}
+
 std::string require_secret(const std::string& env_name, const AuthContext& ctx) {
     auto it = ctx.secrets.find(env_name);
     if (it == ctx.secrets.end() || it->second.empty())
@@ -37,16 +69,21 @@ std::string require_secret(const std::string& env_name, const AuthContext& ctx) 
 }
 
 void apply_extra_headers(const AuthSpec& spec, const AuthContext& ctx, TransportOptions& out) {
-    bool has_anthropic_version = false;
-    for (const auto& [name, val] : spec.static_headers) {
-        if (lower_ascii(name) == "anthropic-version") has_anthropic_version = true;
+    std::set<std::string> seen;
+    for (const auto& [name, val] : out.headers) {
+        (void)val;
+        seen.insert(lower_ascii(name));
+    }
+    auto push = [&](const std::string& name, const std::string& val) {
+        auto key = lower_ascii(name);
+        if (!seen.insert(key).second) throw Error("duplicate HTTP header: " + name);
         out.headers.emplace_back(name, val);
-    }
-    for (const auto& [name, env_name] : spec.secret_header_envs) {
-        if (lower_ascii(name) == "anthropic-version") has_anthropic_version = true;
-        out.headers.emplace_back(name, require_secret(env_name, ctx));
-    }
-    if (ctx.protocol == ProtocolKind::AnthropicMessages && !has_anthropic_version)
+    };
+    for (const auto& [name, val] : spec.static_headers)
+        push(name, val);
+    for (const auto& [name, env_name] : spec.secret_header_envs)
+        push(name, require_secret(env_name, ctx));
+    if (ctx.protocol == ProtocolKind::AnthropicMessages && !seen.contains("anthropic-version"))
         out.headers.emplace_back("anthropic-version", "2023-06-01");
 }
 
@@ -84,19 +121,21 @@ std::string discover_sprite_url(const AuthSpec& spec, const AuthContext& ctx,
         if (entry.contains("connected") && entry.at("connected").is_boolean() &&
             !entry.at("connected").get<bool>())
             continue;
-        auto id = entry.value("id", entry.value("connection_id", std::string{}));
-        auto prov = lower_ascii(entry.value("provider", entry.value("name", std::string{})));
+        auto id = str_or(entry, "id", str_or(entry, "connection_id"));
+        auto prov = lower_ascii(str_or(entry, "provider", str_or(entry, "name")));
         bool match = false;
         if (!spec.connection_id.empty())
             match = (id == spec.connection_id);
         else if (!want_provider.empty())
             match = (prov == want_provider);
         if (!match) continue;
-        for (const char* field : {"gateway_base_url", "base_url", "url"}) {
-            if (entry.contains(field) && entry.at(field).is_string() &&
-                !entry.at(field).get<std::string>().empty()) {
-                return entry.at(field).get<std::string>();
-            }
+        for (const char* field : {"gateway_base_url", "base_url"}) {
+            auto candidate = str_or(entry, field);
+            if (candidate.empty()) continue;
+            if (!same_origin(gateway, candidate))
+                throw Error("sprite connector discovery returned cross-origin URL for profile " +
+                            ctx.profile_name);
+            return candidate;
         }
     }
     throw Error("sprite connector not found for profile " + ctx.profile_name +
@@ -122,9 +161,12 @@ void resolve_api_key(const AuthSpec& spec, const AuthContext& ctx, TransportOpti
 
     std::string chosen_var;
     std::string chosen_key;
-    // Respect explicit clearing of primary_env (e.g. KILNCODE_API_KEY="") without falling back.
+    // Respect explicit clearing of the primary env (or first key_envs entry when primary is unset).
     if (!spec.primary_env.empty() && ctx.explicitly_cleared.contains(spec.primary_env))
         throw Error("missing " + spec.primary_env + " for profile " + ctx.profile_name);
+    if (spec.primary_env.empty() && !spec.key_envs.empty() &&
+        ctx.explicitly_cleared.contains(spec.key_envs.front()))
+        throw Error("missing " + spec.key_envs.front() + " for profile " + ctx.profile_name);
 
     std::vector<std::string> order;
     if (!spec.primary_env.empty()) order.push_back(spec.primary_env);
@@ -184,14 +226,16 @@ void resolve_sprite_connector(const AuthSpec& spec, const AuthContext& ctx, Tran
     out.anonymous = true;
     out.endpoint_path = spec.endpoint_path;
     out.append_v1 = spec.append_v1;
+    const char* env_gw = std::getenv("SPRITES_GATEWAY_URL");
+    const bool has_env_gw = env_gw && *env_gw;
     std::string gateway = spec.gateway_url.empty()
                               ? env_or_default("SPRITES_GATEWAY_URL",
                                                "http://sprite.internal/v1/gateway")
                               : spec.gateway_url;
     if (spec.discover || ctx.base_url == "auto") {
         out.base_url = discover_sprite_url(spec, ctx, gateway);
-    } else if (!spec.gateway_url.empty()) {
-        std::string built = trim_trailing_slash(spec.gateway_url);
+    } else if (!spec.gateway_url.empty() || has_env_gw) {
+        std::string built = trim_trailing_slash(gateway);
         if (!spec.provider.empty()) built += "/" + spec.provider;
         if (!spec.connection_id.empty()) built += "/" + spec.connection_id;
         out.base_url = built;
@@ -286,8 +330,10 @@ void validate_header_name(std::string_view name) {
 }
 
 void validate_header_value(std::string_view value) {
-    if (value.find_first_of("\r\n\0") != value.npos)
-        throw Error("invalid control character in auth header value");
+    for (unsigned char c : value) {
+        if (c == '\0' || c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7f)
+            throw Error("invalid control character in auth header value");
+    }
 }
 
 bool is_internal_http_host(std::string_view host) {
@@ -322,7 +368,7 @@ std::string AuthSpec::display_source(const std::string& resolved_env) const {
 }
 
 AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d, ProtocolKind) {
-    if (d.contains("api_key") || d.contains("access_token"))
+    if (d.contains("api_key") || d.contains("access_token") || d.contains("token"))
         throw Error("invalid profile " + profile_name +
                     "; use api_key_env or auth.api_key_envs instead of inline secrets");
     AuthSpec spec;

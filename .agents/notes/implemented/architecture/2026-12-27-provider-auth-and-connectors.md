@@ -24,4 +24,4 @@ Touches: src/core/**, src/protocol/**, config/defaults.json, docs/configuration.
 
 ## Consequences
 
-所有通过 `auth` 引用的环境变量都会被自动纳入 `unsetenv` 与按长度降序脱敏集合（含 JSON 对象键名）。新增认证协议只需注册一个 `AuthResolver`。Sprite Connectors 的内网 HTTP 放行仅限于 `kind: "sprite_connector"` 且主机为 `sprite.internal` 或 `*.internal`。
+所有通过 `auth` 引用的环境变量及其 URL 编码形式都会被自动纳入 `unsetenv` 与按长度降序脱敏集合（含 JSON 对象键名）。`http_sse_client.cpp` 不再包含遗留鉴权头回退分支，避免 `scheme: "query"` 泄露额外 `Authorization` 头。新增认证协议只需注册一个 `AuthResolver`。Sprite Connectors 的内网 HTTP 放行仅限于 `kind: "sprite_connector"` 且主机为 `sprite.internal` 或 `*.internal`，`/list` 自动发现仅接受与网关同源的 `gateway_base_url` / `base_url`。重试遵循 `Retry-After` 与抖动退避，覆盖 HTTP 408/429/5xx（排除 501/505）。

@@ -158,9 +158,6 @@ Settings::Settings(Paths p, std::string cli_permission) : paths(std::move(p)), d
         m.base_url = d.contains("base_url") && d.at("base_url").is_string()
                          ? d.at("base_url").get<std::string>()
                          : std::string{};
-        m.api_key_env = d.contains("api_key_env") && d.at("api_key_env").is_string()
-                            ? d.at("api_key_env").get<std::string>()
-                            : std::string{};
         m.auth = AuthSpec::parse(name, d, m.protocol);
         bool needs_base_url = (m.auth.kind != "sprite_connector");
         if (m.model.empty() || (needs_base_url && m.base_url.empty()))
@@ -276,7 +273,11 @@ void Settings::rebuild_secret_values() {
     // Sort unique secret values longest-first so overlapping prefixes never leak suffixes.
     std::set<std::string> unique_secrets;
     for (const auto& [var, val] : secrets) {
-        if (val.size() >= 4) unique_secrets.insert(val);
+        if (val.size() >= 4) {
+            unique_secrets.insert(val);
+            auto encoded = url_encode(val);
+            if (encoded.size() >= 4) unique_secrets.insert(std::move(encoded));
+        }
     }
     secret_values.assign(unique_secrets.begin(), unique_secrets.end());
     std::sort(secret_values.begin(), secret_values.end(),

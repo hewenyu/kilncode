@@ -270,8 +270,8 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
             if (output) std::cerr << "\n  本次输出未完成，以上草稿已作废。";
             output = false;
             if (!unit_.active())
-                std::cerr << "\n  " << used.name << " · " << data.at("attempt") << "/5  "
-                          << one_line(data.value("reason", "")) << "\n";
+                std::cerr << "\n  " << used.name << " · " << data.at("attempt") << "/"
+                          << cfg_.attempts << "  " << one_line(data.value("reason", "")) << "\n";
         };
         auto reply = exchange_model(cfg_, used, body, [this] { check(); }, delta, retry);
         auto msg = reply.value("text", "");

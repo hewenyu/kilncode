@@ -112,6 +112,26 @@ ModelProfile Settings::active(const std::string& role) const {
     if (role == "commander") return active(RoleKind::Commander);
     return active(RoleKind::Executor);
 }
+namespace {
+std::string resolved_auth_env(const ModelProfile& m,
+                              const std::map<std::string, std::string>& secrets,
+                              const std::set<std::string>& cleared) {
+    if (m.auth.kind != "api_key") return {};
+    auto has = [&](const std::string& k) {
+        auto it = secrets.find(k);
+        return it != secrets.end() && !it->second.empty();
+    };
+    if (!m.auth.primary_env.empty()) {
+        if (cleared.contains(m.auth.primary_env)) return m.auth.primary_env;
+        if (has(m.auth.primary_env)) return m.auth.primary_env;
+    }
+    for (const auto& k : m.auth.key_envs) {
+        if (cleared.contains(k)) continue;
+        if (has(k)) return k;
+    }
+    return {};
+}
+} // namespace
 Json Settings::choices(const std::string& role) const {
     auto out = Json::array();
     for (const auto& id : data.at("roles").at(role).at("candidates")) {
@@ -123,7 +143,8 @@ Json Settings::choices(const std::string& role) const {
                        {"model", m.model},
                        {"protocol", m.origin()},
                        {"auth_kind", m.auth.kind},
-                       {"auth_source", m.auth.display_source()},
+                       {"auth_source", m.auth.display_source(
+                                           resolved_auth_env(m, secrets, explicitly_cleared))},
                        {"levels", effort_options(m)},
                        {"labels", labels},
                        {"default_level", m.level()}});
@@ -138,7 +159,8 @@ Json Settings::routing() const {
                      {"protocol", m.origin()},
                      {"model", m.model},
                      {"auth_kind", m.auth.kind},
-                     {"auth_source", m.auth.display_source()},
+                     {"auth_source", m.auth.display_source(
+                                         resolved_auth_env(m, secrets, explicitly_cleared))},
                      {"reasoning_level", m.level()},
                      {"available_levels", effort_options(m)},
                      {"fixed", m.reasoning.is_fixed()},

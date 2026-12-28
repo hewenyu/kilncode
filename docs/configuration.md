@@ -57,7 +57,7 @@
 ```
 
 - `scheme` 支持：`auto`（默认：Responses 或 `*_AUTH_TOKEN` / `*_BEARER_TOKEN` 环境变量用 `Authorization: Bearer`，其他 `anthropic_messages` API Key 用 `x-api-key`）、`bearer`、`x-api-key`、`header`（配合 `header` 与可选 `prefix`）、`query`（配合 `query_param`，默认 `api_key`）、`none`。
-- `auth.headers` 添加固定请求头；`auth.header_envs` 从环境变量读取敏感请求头（自动加入进程 `unsetenv` 与脱敏集合）。禁止覆盖 `Content-Type`、`Host`、`Content-Length`、`Transfer-Encoding`。
+- `auth.headers` 添加固定请求头（禁止大小写重复）；`auth.header_envs` 从环境变量读取敏感请求头（自动加入进程 `unsetenv` 与含 URL 编码形式的脱敏集合）。禁止覆盖 `Content-Type`、`Host`、`Content-Length`、`Transfer-Encoding`，且拒绝控制字符（含 `\0`）。
 - 匿名本机服务可设 `"auth": {"kind": "none"}` 或省略 `api_key_env`。
 
 ### 2. Fly.io Sprite Connectors 免密网关（`kind: "sprite_connector"`）
@@ -95,9 +95,9 @@
 }
 ```
 
-- **Sprites 2 内网网关**：默认 `http://sprite.internal/v1/gateway/<provider>/<connection_id>`（也可通过 `SPRITES_GATEWAY_URL` 覆盖）。仅在 `kind: "sprite_connector"` 下允许 `http://sprite.internal` 与 `http://*.internal`。
-- **Sprites 1 / 自动发现**：设置 `"discover": true` 或 `"base_url": "auto"` 时，自动请求 `<gateway_url>/list`（或显式 `discovery_url`）匹配 `connection_id`/`provider` 的 `gateway_base_url`。
-- 发现地址和发送模型请求共用五次尝试。发现阶段的网络故障、HTTP 429 和 5xx 会触发退避重试。发现成功后，本次推理重试时复用同一地址。其他 4xx、配置错误和用户中断直接结束。
+- **Sprites 2 内网网关**：默认 `http://sprite.internal/v1/gateway/<provider>/<connection_id>`（也可通过 `SPRITES_GATEWAY_URL` 覆盖，配置未显式指定 `gateway_url` 时优先生效）。仅在 `kind: "sprite_connector"` 下允许 `http://sprite.internal` 与 `http://*.internal`。
+- **Sprites 1 / 自动发现**：设置 `"discover": true` 或 `"base_url": "auto"` 时，自动请求 `<gateway_url>/list`（或显式 `discovery_url`，支持查询参数）匹配 `connection_id`/`provider` 的 `gateway_base_url` 或 `base_url`（不接受模糊 `"url"` 字段）。发现结果必须与 `gateway_url` 同源（`scheme + host + port`），否则拒绝附带凭证并报错。
+- 发现地址和发送模型请求共用五次尝试（支持 `Retry-After` 与抖动退避）。发现阶段的网络故障、HTTP 408/429 和 5xx（不含 501/505）会触发退避重试。发现成功后，本次推理重试时复用同一地址。其他 4xx、配置错误、响应超限和用户中断直接结束。
 - 未配置 `token_env` 时不发送 `Authorization` / `x-api-key`，避免凭证泄漏。
 
 ## 只给出上游实际接受的选项

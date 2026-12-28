@@ -37,7 +37,7 @@ struct ReasoningSchema {
 };
 
 struct ModelProfile {
-    std::string name, model, base_url, api_key_env;
+    std::string name, model, base_url;
     AuthSpec auth;
     ProtocolKind protocol = ProtocolKind::OpenAIResponses;
     uint32_t context_limit = 200000;
