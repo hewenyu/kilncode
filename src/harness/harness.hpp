@@ -1,6 +1,7 @@
 #pragma once
 #include "core/types.hpp"
 #include "harness/files.hpp"
+#include <list>
 #include <memory>
 #include <sys/stat.h>
 
@@ -18,6 +19,8 @@ class Child {
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
     ~Child();
+    bool alive();
+    void detach_in_fork() noexcept;
     void stop();
     Result communicate(const std::string& input, bool daemon, int timeout, const Pump& pump);
     int pid() const { return pid_; }
@@ -29,6 +32,7 @@ Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
 struct Version {
     std::string hash, text;
     int64_t mtime = 0;
+    uint64_t size = 0;
     unsigned mode = 0644;
     bool stored = true;
     bool same(const Version& other) const { return hash == other.hash && mtime == other.mtime; }
@@ -41,14 +45,20 @@ class Harness {
     Files files_;
     std::string actor_;
     Changes seen_;
+    std::list<std::string> seen_order_;
+    std::map<std::string, std::list<std::string>::iterator> seen_pos_;
+    void remember_seen(const std::string& path, Version v);
+    void forget_seen(const std::string& path);
     Version snapshot(const std::string& path, bool text_only) const;
-    Changes scan() const;
+    Changes scan(const Changes* prev = nullptr) const;
     void journal(const std::string& path, const Version& before, const Version& after,
-                 const std::string& via);
+                 const std::string& via, uint64_t rolled_back_turn = 0,
+                 const std::string& rolled_back_owner = {});
     std::string conflict(const std::string& path, const Version& before,
                          const Version& after) const;
     Result replace(const std::string& path, const Version& before, const Version& after,
-                   const std::string& via);
+                   const std::string& via, uint64_t rolled_back_turn = 0,
+                   const std::string& rolled_back_owner = {});
 
   public:
     uint64_t turn_id = 0;

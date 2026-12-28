@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <ctime>
 #include <iomanip>
+#include <poll.h>
 #include <random>
 #include <sstream>
 #include <sys/stat.h>
@@ -9,6 +10,7 @@
 
 namespace kilncode {
 volatile std::sig_atomic_t interrupted = 0;
+volatile std::sig_atomic_t terminating = 0;
 
 std::string new_id() {
     std::string date = timestamp();
@@ -63,7 +65,7 @@ std::string clip(std::string_view s, size_t limit) {
 }
 
 std::string redact(std::string text, std::string_view key) {
-    if (key.empty()) return text;
+    if (key.size() < 4) return text;
     size_t pos = 0;
     while ((pos = text.find(key, pos)) != text.npos) {
         text.replace(pos, key.size(), "[REDACTED]");
@@ -80,6 +82,11 @@ void write_all(int fd, std::string_view data) {
     while (!data.empty()) {
         auto n = ::write(fd, data.data(), data.size());
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pfd{fd, POLLOUT, 0};
+            if (::poll(&pfd, 1, 50) < 0 && errno != EINTR) system_error("poll write");
+            continue;
+        }
         if (n <= 0) system_error("write");
         data.remove_prefix(static_cast<size_t>(n));
     }

@@ -115,6 +115,8 @@ button.node:hover { border-color:#efa47e; box-shadow:0 3px 8px #242a3412 }
 .lead .glyph,.tile .glyph { color:#d15420; background:#ffede1 }
 .lead b { font-size:14px }
 .children { width:100%; margin-top:48px; display:grid; grid-template-columns:repeat(var(--count), minmax(0,1fr)); gap:12px; position:relative }
+.children.multi { margin-top:26px }
+.children.multi:before,.children.multi:after,.children.multi .node:before,.children.multi .node:after { display:none }
 .children:before { content:""; position:absolute; left:var(--inset); right:var(--inset); top:-25px; height:1px; background:#b8c2d0 }
 .children:after { content:""; position:absolute; left:50%; top:-48px; height:24px; border-left:1px solid #b8c2d0 }
 .children .node:before { content:""; position:absolute; top:-25px; left:50%; height:24px; border-left:1px solid #b8c2d0 }
@@ -156,9 +158,9 @@ input[type=checkbox] { margin:0; accent-color:var(--orange) }
 .feed { padding:0 21px; max-height:540px; overflow:auto; overflow-wrap:anywhere; font-size:13px; scrollbar-width:thin }
 .feed article,.feed details { padding:16px 0 }
 .feed article+article,.feed details+details { border-top:1px solid #edf0f3 }
-.feed article p { white-space:pre-line; margin-top:6px; color:#515c6c; line-height:1.8 }
+.feed article p { white-space:pre-wrap; overflow-wrap:anywhere; margin-top:6px; color:#515c6c; line-height:1.8 }
 .feed .row { align-items:baseline }
-.feed .task { margin-top:6px; font-weight:550 }
+.feed .task { margin-top:6px; font-weight:550; white-space:pre-wrap; overflow-wrap:anywhere }
 .feed .eyebrow { font:12px var(--mono); color:#93502b }
 .feed time { white-space:nowrap; color:#87909d; font:11.5px var(--mono) }
 .feed summary { cursor:pointer; color:#495467; font:12px/1.6 var(--mono) }

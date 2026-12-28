@@ -23,7 +23,7 @@ void Corps::emit(const Json& event) {
 
 void Corps::refresh(bool notify) {
     auto status =
-        paused_ ? "paused" : (!pending_.empty() ? "awaiting_approval" : state_name(state_));
+        paused_ ? "paused" : (!approvals_.empty() ? "awaiting_approval" : state_name(state_));
     if (unit_.active()) {
         if (notify)
             emit({{"type", "unit_state"},
@@ -34,18 +34,17 @@ void Corps::refresh(bool notify) {
     }
     meta_["updated_ms"] = now_ms();
     meta_["status"] = status;
+    auto active_profile = cfg_.active(role_);
     meta_["context"] = {{"used", log_->tokens()},
-                        {"limit", cfg_.profiles.at(cfg_.commander).context_limit},
-                        {"compact_ratio", cfg_.profiles.at(cfg_.commander).compact_ratio}};
+                        {"limit", active_profile.context_limit},
+                        {"compact_ratio", active_profile.compact_ratio}};
     meta_["routing"] = cfg_.routing();
     meta_["changes"] = changes_;
     meta_["seq"] = log_->seq();
     meta_["mail_cursor"] = mail_cursor_;
     meta_["board_cursor"] = board_cursor_;
     meta_["wave"] = wave_;
-    meta_["pending_approvals"] = Json::array();
-    for (auto& item : pending_)
-        meta_["pending_approvals"].push_back(item);
+    meta_["pending_approvals"] = approvals_.pending_array();
     atomic_json(cfg_.paths.meta(opt_.id), meta_);
     if (notify)
         emit({{"type", "state"},
@@ -62,6 +61,22 @@ void Corps::record_change(const Json& change) {
     changes_.insert(change.at("path").get<std::string>());
     log_->append("file_mutation", change);
     refresh();
+}
+Json Corps::authorize(const std::string& name, const Json& args) {
+    const auto saved = state_;
+    return gate_.authorize(
+        name, args, meta_.value("task", ""), *log_, [this] { check(); },
+        [this] { transition(CorpsState::Auditing); },
+        [this] { transition(CorpsState::AwaitingApproval); },
+        [this, saved] { transition(saved); });
+}
+bool Corps::decide(const std::string& id, const std::string& decision, const std::string& note) {
+    return approvals_.decide(
+        id, decision, note, [this](const Json& ev) { emit(ev); }, [this] { refresh(); });
+}
+void Corps::close_pending(const std::string& actor) {
+    approvals_.close_actor(
+        actor, *log_, [this](const Json& ev) { emit(ev); }, [this] { refresh(); });
 }
 
 Json Corps::switch_route(const Json& req) {
@@ -128,11 +143,10 @@ Json Corps::control(const Json& req) {
         } else if (action == "abort_tool") {
             if (busy_) {
                 interrupted = 1;
-            } else if (!pending_.empty()) {
+            } else if (!approvals_.empty()) {
                 // An idle inbox approval precedes the new turn. Reject it so that the
                 // message is consumed and does not immediately prompt a second time.
-                auto id = pending_.begin().key();
-                decide(id, "reject", "cancelled");
+                decide(approvals_.first_pending_id(), "reject", "cancelled");
             } else {
                 throw Error("no active task");
             }
@@ -156,7 +170,8 @@ void Corps::pulse() {
     } exit{watching_};
     if (server_) {
         server_->tick([this](const Json& req) { return control(req); });
-        if (!pending_.empty()) poll_approvals();
+        if (!approvals_.empty())
+            approvals_.poll_console([this](const Json& ev) { emit(ev); }, [this] { refresh(); });
     }
     if (Clock::now() >= next_check_) {
         plugins_.reap();
@@ -178,11 +193,11 @@ void Corps::check() {
 
 void Corps::finish() {
     if (unit_.active()) return;
+    approvals_.clear_all();
     meta_["online"] = false;
     meta_["pid"] = 0;
     meta_["active_units"] = Json::array();
-    pending_.clear();
     refresh(false);
     emit({{"type", "offline"}, {"corps_id", opt_.id}, {"status", meta_.at("status")}});
 }
-}
+} // namespace kilncode

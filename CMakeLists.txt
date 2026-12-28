@@ -27,7 +27,7 @@ FetchContent_Declare(httplib
 FetchContent_MakeAvailable(httplib)
 
 add_library(kiln_common STATIC
-    src/core/common.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/harness/files.cpp src/tui/terminal.cpp)
+    src/core/common.cpp src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/harness/files.cpp src/tui/terminal.cpp)
 target_compile_features(kiln_common PUBLIC cxx_std_20)
 target_compile_definitions(kiln_common PUBLIC KILNCODE_VERSION="${PROJECT_VERSION}")
 target_include_directories(kiln_common SYSTEM PUBLIC "${JSON_INCLUDE_DIR}")
@@ -39,7 +39,7 @@ add_executable(kilncode
     src/event/jsonl_store.cpp src/event/compactor.cpp src/event/history.cpp
     src/protocol/retry_policy.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
     src/corps/commander.cpp src/corps/control.cpp src/corps/uds.cpp src/corps/blackboard.cpp
-    src/security/permission_gate.cpp src/swarm/wave_scheduler.cpp
+    src/security/approval_broker.cpp src/security/permission_gate.cpp src/swarm/wave_scheduler.cpp
     src/plugin/registry.cpp src/tools/bootstrap_tools.cpp src/tui/app_ui.cpp src/web/server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     config/defaults.json ui/index.html ui/style.css ui/app.js)

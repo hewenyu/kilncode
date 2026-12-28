@@ -8,7 +8,6 @@
 #endif
 
 namespace kilncode {
-volatile std::sig_atomic_t terminating = 0;
 namespace {
 constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
 
@@ -27,6 +26,7 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode candidates | forge 哈希 插件名     聚类重复命令或生成插件
   kilncode journal [代号]                  查看文件变更和补丁
   kilncode rollback 代号 [轮次]             仅在版本仍匹配时回滚
+  kilncode clean [代号]                    清理本工作区已离线的历史兵团
 
   -C 目录      --name 代号      --mode full|auto      --max-steps N
   --commander Profile    --commander-effort 档位
@@ -70,7 +70,7 @@ int cli(int argc, char** argv) {
     static const std::set<std::string> commands = {
         "status",  "ls",       "resume",  "run",   "swarm",   "models",     "ui",
         "plugins", "sessions", "show",    "stats", "scripts", "candidates", "forge",
-        "journal", "rollback", "context", "send",  "rpc"};
+        "journal", "rollback", "context", "send",  "rpc",     "clean"};
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto value = [&]() -> std::string {
@@ -189,7 +189,7 @@ int cli(int argc, char** argv) {
             auto& r = routes.at(role);
             auto level = r.value("reasoning_level", Json(nullptr));
             auto override = lead ? opt.commander_effort : opt.executor_effort;
-            cfg.choose(role, r.at("profile"),
+            cfg.assign(role, r.at("profile"),
                        !override.empty()   ? override
                        : level.is_string() ? level.get<std::string>()
                                            : "");
@@ -199,10 +199,10 @@ int cli(int argc, char** argv) {
     if (slots) cfg.slots = slots;
     if (!opt.permission.empty()) cfg.set_permission(opt.permission);
     if (!opt.commander.empty() || !opt.commander_effort.empty())
-        cfg.choose("commander", opt.commander.empty() ? cfg.commander : opt.commander,
+        cfg.assign("commander", opt.commander.empty() ? cfg.commander : opt.commander,
                    opt.commander_effort);
     if (!opt.executor.empty() || !opt.executor_effort.empty())
-        cfg.choose("executor", opt.executor.empty() ? cfg.executor : opt.executor,
+        cfg.assign("executor", opt.executor.empty() ? cfg.executor : opt.executor,
                    opt.executor_effort);
     if (cmd == "models") {
         Json result = {

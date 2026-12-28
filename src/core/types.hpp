@@ -1,5 +1,6 @@
 #pragma once
 #include "core/common.hpp"
+#include "protocol/auth.hpp"
 #include <chrono>
 #include <map>
 #include <optional>
@@ -9,8 +10,8 @@
 namespace kilncode {
 using Clock = std::chrono::steady_clock;
 using Pump = std::function<void()>;
-extern volatile std::sig_atomic_t terminating;
 enum class PermissionMode { Full, Auto };
+enum class RoleKind { Commander, Executor, Auditor };
 enum class CorpsState { Idle, Thinking, ToolRunning, Auditing, AwaitingApproval, Paused, Halted };
 
 struct InvalidEffort : Error {
@@ -19,9 +20,6 @@ struct InvalidEffort : Error {
         : Error(std::move(message)), available(std::move(levels)) {}
 };
 struct Halted : Error {
-    using Error::Error;
-};
-struct Cancelled : Error {
     using Error::Error;
 };
 struct ReasoningLevelSpec {
@@ -40,9 +38,11 @@ struct ReasoningSchema {
 
 struct ModelProfile {
     std::string name, model, base_url, api_key_env;
+    AuthSpec auth;
     ProtocolKind protocol = ProtocolKind::OpenAIResponses;
     uint32_t context_limit = 200000;
     double compact_ratio = 0.8;
+    std::optional<int64_t> max_output_tokens;
     ReasoningSchema reasoning;
     std::optional<std::string> reasoning_level;
     Json level() const { return reasoning_level ? Json(*reasoning_level) : Json(nullptr); }
@@ -67,6 +67,8 @@ struct Settings {
     Json data;
     std::map<std::string, ModelProfile> profiles;
     std::map<std::string, std::string> secrets;
+    std::set<std::string> explicitly_cleared;
+    std::vector<std::string> secret_values;
     std::string commander, executor, auditor;
     std::string commander_effort, executor_effort, auditor_effort;
     PermissionMode permission = PermissionMode::Full;
@@ -74,12 +76,14 @@ struct Settings {
         max_delay = 16000;
     explicit Settings(Paths p);
     const ModelProfile& select(const std::string& role, const std::string& name) const;
+    void assign(const std::string& role, const std::string& name, std::string effort = {});
     void choose(const std::string& role, const std::string& name, std::string effort = {});
+    ModelProfile active(RoleKind role) const;
     ModelProfile active(const std::string& role) const;
     Json choices(const std::string& role) const;
     Json routing() const;
     void set_permission(const std::string& name);
-    TransportOptions wire(const ModelProfile& profile) const;
+    TransportOptions wire(const ModelProfile& profile, const Pump& pump = {}) const;
     std::string clean(std::string text) const;
     void scrub(Json& value) const;
     std::string mode() const { return permission == PermissionMode::Full ? "full" : "auto"; }
@@ -115,13 +119,15 @@ std::string short_label(std::string_view text);
 bool identifier(std::string_view id);
 void check_id(std::string_view id);
 std::string state_name(CorpsState state);
-Json load_json(const fs::path& path, Json fallback = Json::object());
+Json load_json(const fs::path& path, Json fallback = Json::object(), bool follow_symlink = false);
 void atomic_json(const fs::path& path, const Json& data);
 void append_line(const fs::path& path, const Json& row);
 Fd lock_file(const fs::path& path, int mode, const Pump& pump = {});
+std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,
+                                                          size_t limit = SIZE_MAX);
 Json lines(const fs::path& path, uint64_t& from, size_t limit = SIZE_MAX);
 Json lines(const fs::path& path);
-std::string slurp(const fs::path& file, size_t cap = 1024 * 1024);
+std::string slurp(const fs::path& file, size_t cap = 1024 * 1024, bool follow_symlink = false);
 std::string next_id(const Paths& paths);
 std::string one_line(std::string_view value, size_t limit = 160);
 void nap(int ms, const Pump& pump);

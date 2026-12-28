@@ -79,6 +79,16 @@ bool Child::reap() {
     if (rc == pid_ || (rc < 0 && errno == ECHILD)) finished_ = true;
     return finished_;
 }
+bool Child::alive() {
+    return pid_ > 0 && !reap();
+}
+void Child::detach_in_fork() noexcept {
+    writer_ = Fd();
+    reader_ = Fd();
+    errors_ = Fd();
+    pid_ = -1;
+    finished_ = true;
+}
 void Child::stop() {
     if (pid_ <= 0) return;
     writer_ = Fd();
@@ -105,16 +115,22 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
     std::string err;
     size_t sent = 0;
     bool clipped = false;
-    auto drain = [&](Fd& fd, std::string& output, size_t cap) {
+    auto drain = [&](Fd& fd, std::string& output, size_t cap, bool to_eof = false) {
         std::array<char, 8192> buf;
-        for (int i = 0; fd && i < 32; ++i) {
+        for (int i = 0; fd && (to_eof || i < 32); ++i) {
             auto n = ::read(fd.get(), buf.data(), buf.size());
             if (n == 0) {
                 fd = Fd();
                 break;
             }
             if (n < 0) {
-                if (errno == EAGAIN || errno == EINTR) break;
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (!to_eof || Clock::now() >= deadline) break;
+                    pollfd pfd{fd.get(), POLLIN, 0};
+                    if (poll(&pfd, 1, 10) <= 0) break;
+                    continue;
+                }
                 system_error("read child output");
             }
             size_t size = static_cast<size_t>(n);
@@ -152,8 +168,8 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
             }
         }
         if (reap()) {
-            drain(reader_, pending_, 1024 * 1024);
-            drain(errors_, err, 16384);
+            drain(reader_, pending_, 1024 * 1024, true);
+            drain(errors_, err, 16384, true);
             stop();
             if (daemon) return {"daemon exited before replying: " + clip(err, 600), "error"};
             if (clipped) pending_ += "\n[truncated]";

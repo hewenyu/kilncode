@@ -6,16 +6,14 @@ void Corps::gather_mail() {
     auto file = cfg_.paths.run / (opt_.id + ".inbox.jsonl");
     // Keep a committed offset separate from the read head until the message reaches the turn.
     auto offset = mail_read_;
-    auto rows = lines(file, offset, 64);
-    for (auto& row : rows) {
-        mail_read_ += dump(row).size() + 1;
-        row["_through"] = mail_read_;
+    auto rows = lines_with_offsets(file, offset, 64);
+    for (auto& [row, end_offset] : rows) {
         if (row.value("priority", "") == "urgent") {
             std::cerr << "\r\033[2K\033[1;31m紧急 @" << row.value("from", "") << "\033[0m  "
                       << one_line(row.value("content", ""), 380) << "\n";
             emit({{"type", "urgent"}, {"actor", opt_.id}, {"payload", row}});
         }
-        inbox_.push_back(std::move(row));
+        inbox_.push_back({std::move(row), end_offset, false});
     }
     mail_read_ = offset;
 }
@@ -82,9 +80,9 @@ void Corps::reply_pending(const std::string& answer) {
 
 void Corps::receive(bool idle) {
     if (unit_.active() || inbox_.empty() || paused_) return;
-    auto row = inbox_.front();
-    auto through = row.at("_through").get<uint64_t>();
-    row.erase("_through");
+    auto item = inbox_.front();
+    auto& row = item.row;
+    const auto through = item.through;
     auto kind = row.value("kind", "note");
     auto from = row.value("from", "");
     auto content = cfg_.clean(row.value("content", ""));
@@ -95,7 +93,7 @@ void Corps::receive(bool idle) {
                            : "From @" + from + " (" + kind + "): " + content;
     std::string answer;
     try {
-        auto injected = hooks("on_corps_msg", row);
+        auto injected = tools_.hooks("on_corps_msg", row);
         if (!injected.empty()) text += "\n" + injected;
         if (kind == "instruction") {
             auto verdict = authorize("corps_msg_in", row);
@@ -104,8 +102,15 @@ void Corps::receive(bool idle) {
                 row["decision"] = "reject";
             }
         }
-    } catch (const Cancelled&) {
-        throw;
+    } catch (const Cancelled& e) {
+        if (idle && !terminating && !stop_ && !paused_) {
+            close_pending(actor_);
+            interrupted = 0;
+            answer = "指令已取消。" + cfg_.clean(e.what());
+            row["decision"] = "reject";
+        } else {
+            throw;
+        }
     } catch (const std::exception& e) {
         answer = "指令拦截。" + cfg_.clean(e.what());
         row["decision"] = "reject";
@@ -118,7 +123,7 @@ void Corps::receive(bool idle) {
     }
     // Publish the cursor only after the text is durable in the log. A new turn appends its
     // user_input before publishing the first state snapshot.
-    if (answer.empty() && !start_turn)
+    if (answer.empty() && !start_turn && !item.delivered_inline)
         log_->append("context_note", {{"source", "inbox"}, {"text", text}});
     mail_cursor_ = through;
     inbox_.pop_front();
@@ -134,4 +139,4 @@ void Corps::receive(bool idle) {
         }
     }
 }
-}
+} // namespace kilncode

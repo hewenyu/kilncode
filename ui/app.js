@@ -55,7 +55,7 @@ const tone = s => (["halted","interrupted","error"].includes(s) ? "error"
 const status = c => !c.online && c.status !== "halted" ? "offline" : c.status;
 const chip = s => `<span class="state ${tone(s)}"><i class="dot"></i>${esc(labels[s] ?? s)}</span>`;
 const btn = (act, glyph, text, cls = "") => `<button data-action="${act}" class="btn ${cls}">${icon(glyph,15)}${text}</button>`;
-let root, corps = [], selected, scope = "all", section = "tail_turns", loading = false;
+let root, corps = [], selected, scope = "all", section = "tail_turns", loading = false, refreshSeq = 0;
 let frameId, feedKey, activeDialog, activeToast, lastLog = "", lastFeed = "";
 const dismissed = new Set(), events = new Map(), deltas = new Map(), drafts = new Map();
 const current = () => corps.find(r => r.corps_id === selected);
@@ -89,7 +89,7 @@ function renderList() {
   const online = rows.filter(r => r.online);
   $(".overview").classList.toggle("selected", selected === null);
   $("#scope").innerHTML = (scope === "all" ? "所有项目" : "当前项目") + icon("chevron",13);
-  $("#online-count").textContent = visible().length;
+  $("#online-count").textContent = visible().filter(r => r.online).length;
   const group = (title, list) => list.length ? `<div class="group">${title}<span>${list.length}</span></div>` + list.map(c =>
     `<button class="peer ${!c.online?"off":""} ${selected===c.corps_id?"selected":""}" data-peer="${esc(c.corps_id)}"
         title="${esc(c.root)} · ${esc(c.task || "等待任务")}">
@@ -202,7 +202,7 @@ function graph(c) {
     <span class="ntext"><b>${esc(c.corps_id)}</b>
     <small>指挥官 · ${esc(m.profile)}${m.reasoning_level ? " / "+esc(m.reasoning_level):""}</small></span>
     <i class="dot ${tone(state)}"></i></button>`;
-  const children = n ? `<div class="children" style="--count:${cols};--inset:calc(${50/cols}% - ${6-6/cols}px)">
+  const children = n ? `<div class="children ${n > 3 ? "multi" : ""}" style="--count:${cols};--inset:calc(${50/cols}% - ${6-6/cols}px)">
     ${units.map((u,i) => `<button class="node ${tone(u.status)}" data-unit="${i}" title="${esc(u.task)}">
       <span class="glyph">${icon("unit",18)}</span><span class="ntext">
         <b>${esc(u.name)}</b><small>${esc(labels[u.status] || u.status)} · ${esc(u.profile)}</small>
@@ -221,10 +221,13 @@ function renderRoutes(c) {
     const route = c.routing[role], choices = c.candidates[role];
     const profile = choices.find(p => p.profile === route.profile);
     const levels = profile?.levels ?? route.available_levels;
+    const authTag = route.auth_kind === "sprite_connector" ? "Sprite"
+      : route.auth_kind === "none" ? "Local"
+      : (route.auth_source || "Key");
     const option = (value, label, chosen) =>
       `<option value="${esc(value)}" ${chosen?"selected":""}>${esc(label)}</option>`;
     setHTML($("#"+role), `<div class="row"><label for="${role}-profile">${title}</label>
-      <small>${route.protocol === "openai_responses"?"Responses":"Messages"}</small></div>
+      <small>${route.protocol === "openai_responses"?"Responses":"Messages"} · ${esc(authTag)}</small></div>
       <div class="selects">
         <select data-role="${role}" data-field="profile" id="${role}-profile" aria-label="${title}模型" ${c.online?"":"disabled"}>
           ${choices.map(p => option(p.profile,p.profile,p.profile===route.profile)).join("")}
@@ -257,7 +260,7 @@ function drawFeed(c, log) {
   if (section === "tail_turns") {
     html += (log.turns||[]).slice().reverse().map(t => `<article>
       <div class="row"><span class="eyebrow">#${fmt(t.seq)}</span><time>${stamp(t.ts_ms)}</time></div>
-      <div class="task">${esc(t.task)}</div><p>${esc(t.summary || (t.seq===c.turn_id?labels[status(c)]:"无文本结果"))}</p>
+      <div class="task">${esc(t.full_task || t.task)}</div><p>${esc(t.full_text || t.summary || (t.seq===c.turn_id?labels[status(c)]:"无文本结果"))}</p>
       </article>`).join("");
   } else if (section === "journal") {
     html += (log.changes||[]).slice().reverse().map(ch =>
@@ -350,10 +353,11 @@ function connection(online) {
   $("#live").innerHTML = '<i class="dot"></i>' + (online ? "已连接" : "连接中断");
 }
 async function refresh(force = false) {
-  if (loading && !force) return;
+  const seq = ++refreshSeq;
   loading = true;
   try {
     const data = await request("/api/corps");
+    if (seq !== refreshSeq) return;
     connection(true);
     root = data.root;
     corps = data.corps.sort(byRecent);
@@ -363,10 +367,13 @@ async function refresh(force = false) {
     }
     render(force || section==="board");
   } catch (err) {
+    if (seq !== refreshSeq) return;
     connection(false);
     if (!root) $("#view").innerHTML = `<div class="alert error">${esc(err.message)}</div>`;
     else if (force) notice(err.message);
-  } finally { loading = false; }
+  } finally {
+    if (seq === refreshSeq) loading = false;
+  }
 }
 function event(e) {
   const id = e.corps_id;
@@ -395,10 +402,12 @@ function event(e) {
 }
 async function subscribe() {
   for (;;) {
+    let delay = 50;
     try {
       const res = await fetch("/api/events", {headers:{"X-Kiln-Token":token || ""}});
       if (res.status===403) return;
       if (!res.ok) throw Error();
+      connection(true);
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = "";
       for (;;) {
@@ -408,8 +417,11 @@ async function subscribe() {
         pending = chunks.pop();
         for (const chunk of chunks) if (chunk.startsWith("data: ")) event(JSON.parse(chunk.slice(6)));
       }
-    } catch { connection(false); }
-    await new Promise(r => setTimeout(r, 900));
+    } catch {
+      connection(false);
+      delay = 900;
+    }
+    await new Promise(r => setTimeout(r, delay));
   }
 }
 function detail(title, html) {

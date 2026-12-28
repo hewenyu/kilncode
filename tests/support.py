@@ -47,6 +47,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        api = self.server
+        api.requests.append((self.path, self.headers, None))
+        fn = getattr(api, "get_respond", None)
+        status, reply = fn(self.path, self.headers) if fn else (404, {"error": "not found"})
+        data = json.dumps(reply, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(data)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         api = self.server
@@ -165,8 +178,9 @@ class CLI(unittest.TestCase):
         self.api.respond = lambda body: next(replies)
 
     def cli(self, *args, code=0, input="", env=None, cwd=None):
+        merged = {k: v for k, v in {**self.env, **(env or {})}.items() if v is not None}
         p = subprocess.run([BIN, *args], cwd=cwd or self.root, input=input, text=True,
-                           capture_output=True, env={**self.env, **(env or {})}, timeout=15)
+                           capture_output=True, env=merged, timeout=15)
         self.assertEqual(code, p.returncode, (args, p.stdout, p.stderr))
         self.assertNotIn(KEY, p.stdout + p.stderr)
         return p

@@ -5,9 +5,11 @@
 #include <ftxui/dom/node.hpp>
 #include <ftxui/screen/screen.hpp>
 #include <iostream>
+#include <poll.h>
 #include <sstream>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 
 namespace kilncode {
 namespace {
@@ -51,7 +53,7 @@ void levels(const Settings& settings, const std::string& role) {
     if (m.reasoning.is_fixed()) std::cerr << "锁定";
     std::cerr << "\n";
 }
-}
+} // namespace
 
 void render_status(const Json& meta, bool welcome) {
     auto& routes = meta.at("routing");
@@ -88,15 +90,55 @@ void render_status(const Json& meta, bool welcome) {
 void render_approval(const Json& req) {
     auto reason = printable(req.value("audit_reason", ""));
     auto args = printable(dump(req.at("arguments"), 2));
+    auto task = printable(one_line(req.value("task", ""), 200));
     if (isatty(STDERR_FILENO)) std::cerr << "\033[?1049h\033[H";
-    draw_frame(
-        vbox({text(" 需要裁决  ·  " + req.value("actor", "")) | bold | color(accent),
-              text(" " + req.value("approval_id", "")) | dim, separator(), paragraph(" " + reason),
-              separator(), text(" " + req.value("tool_name", "")) | bold, paragraph(args),
-              separator(), text(" 1  放行一次     2  放行并加入白名单") | color(teal),
-              text(" 3  拒绝，可在数字后补充原因")}) |
-        borderRounded);
+    Elements body = {text(" 需要裁决  ·  " + req.value("actor", "")) | bold | color(accent),
+                     text(" " + req.value("approval_id", "")) | dim};
+    if (!task.empty()) body.push_back(text(" 任务: " + task) | dim);
+    body.push_back(separator());
+    body.push_back(paragraph(" " + reason));
+    body.push_back(separator());
+    body.push_back(text(" " + req.value("tool_name", "")) | bold);
+    body.push_back(paragraph(args));
+    body.push_back(separator());
+    body.push_back(text(" 1  放行一次     2  放行并加入白名单") | color(teal));
+    body.push_back(text(" 3  拒绝，可在数字后补充原因"));
+    draw_frame(vbox(std::move(body)) | borderRounded);
     std::cerr << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+}
+
+void leave_approval_screen() {
+    if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
+    if (isatty(STDERR_FILENO)) std::cerr << "\033[?1049l";
+}
+
+ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
+    ApprovalConsoleHooks hooks;
+    hooks.interactive = [headless] { return isatty(STDIN_FILENO) && !headless; };
+    hooks.show = [](const Json& req) { render_approval(req); };
+    hooks.clear = [](const std::string& id, const std::string& decision) {
+        leave_approval_screen();
+        std::cerr << "\r\033[2K  裁决  " << id << "  " << decision << "\n" << std::flush;
+    };
+    hooks.poll_input = [](std::string& action, std::string& note) -> bool {
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        if (poll(&input, 1, 0) <= 0 || !(input.revents & POLLIN)) return false;
+        char bytes[2048];
+        auto n = ::read(STDIN_FILENO, bytes, sizeof(bytes));
+        if (n <= 0) return false;
+        auto text = trim(std::string_view(bytes, static_cast<size_t>(n)));
+        auto end = text.find(' ');
+        auto raw_action = text.substr(0, end);
+        note = end == text.npos ? "" : trim(text.substr(end + 1));
+        if (raw_action == "y" || raw_action == "1" || raw_action == "allow_once")
+            action = "allow_once";
+        else if (raw_action == "2" || raw_action == "allow_and_whitelist")
+            action = "allow_and_whitelist";
+        else
+            action = "reject";
+        return true;
+    };
+    return hooks;
 }
 
 void render_units(const Json& units) {
@@ -162,6 +204,8 @@ bool Corps::command(const std::string& line) {
   /abort 代号                          中止对方当前操作
   /stats   /scripts [关键词]  /show    复盘
   /context [步骤]   /candidates        模型输入与重复脚本
+  /journal [代号]   /rollback [轮次]   变更账本与回滚
+  /forge 哈希 插件名  /clean [代号]    生成插件与清理离线历史
   /exit                               退出
 )";
     } else if (cmd == "/models") {
@@ -237,12 +281,49 @@ bool Corps::command(const std::string& line) {
                           ? control(req)
                           : rpc(find_corps(cfg_.paths, to).at("socket").get<std::string>(), req);
         std::cerr << "  " << dump(result) << "\n";
+    } else if (cmd == "/rollback") {
+        auto arg = rest(input);
+        uint64_t turn = 0;
+        if (!arg.empty()) {
+            if (arg.find_first_not_of("0123456789") != arg.npos) throw Error("invalid turn ID");
+            turn = std::stoull(arg);
+            if (!turn) throw Error("invalid turn ID");
+        }
+        std::cerr << "  " << files_.rollback(opt_.id, turn).content << "\n";
+    } else if (cmd == "/journal" || cmd == "/forge" || cmd == "/clean") {
+        Options query;
+        query.command = cmd.substr(1);
+        if (cmd == "/journal") {
+            auto who = next(input);
+            query.args.push_back(who.empty() ? opt_.id : who);
+        } else if (cmd == "/forge") {
+            auto hash = next(input);
+            auto name = next(input);
+            if (hash.empty() || name.empty() || !next(input).empty())
+                throw Error("use /forge <command hash> <plugin name>");
+            query.args = {hash, name};
+        } else {
+            auto who = next(input);
+            if (!who.empty()) {
+                if (who == opt_.id) throw Error("cannot clean the active corps");
+                query.args.push_back(who);
+            }
+        }
+        history(cfg_, query);
     } else if (cmd == "/stats" || cmd == "/scripts" || cmd == "/show" || cmd == "/context" ||
                cmd == "/candidates") {
         Options query;
         query.command = cmd.substr(1);
         if (cmd == "/context" || cmd == "/show") query.args.push_back(opt_.id);
-        if (cmd == "/context" && !input.eof()) query.step = std::stoi(rest(input));
+        if (cmd == "/context") {
+            auto arg = rest(input);
+            if (!arg.empty()) {
+                if (arg.find_first_not_of("0123456789") != arg.npos)
+                    throw Error("expected positive step integer");
+                query.step = std::stoi(arg);
+                if (query.step < 1) throw Error("expected positive step integer");
+            }
+        }
         if (cmd == "/scripts") query.args.push_back(rest(input));
         history(cfg_, query);
     } else

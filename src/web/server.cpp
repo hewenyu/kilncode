@@ -18,15 +18,26 @@ void reply(httplib::Response& res, Json data, int status = 200) {
     res.status = status;
     res.set_content(dump(data), "application/json; charset=utf-8");
 }
-void resume_process(const fs::path& binary, const std::string& id) {
+struct Spawned {
+    pid_t pid = -1;
+    Fd err;
+};
+Spawned resume_process(const fs::path& binary, const std::string& id) {
+    int err_pipe[2]{-1, -1};
+    if (pipe(err_pipe) != 0) system_error("create resume pipe");
+    Fd err_r(err_pipe[0]), err_w(err_pipe[1]);
+    fcntl(err_r.get(), F_SETFD, FD_CLOEXEC);
+    fcntl(err_r.get(), F_SETFL, O_NONBLOCK);
     std::string program = binary.string();
     posix_spawn_file_actions_t actions{};
     posix_spawnattr_t attr{};
     posix_spawn_file_actions_init(&actions);
     posix_spawnattr_init(&attr);
-    for (int fd = 0; fd <= 2; fd++)
-        posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY,
-                                         0);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, err_w.get(), 2);
+    posix_spawn_file_actions_addclose(&actions, err_r.get());
+    posix_spawn_file_actions_addclose(&actions, err_w.get());
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
     posix_spawnattr_setpgroup(&attr, 0);
     std::vector<char*> args{program.data(), const_cast<char*>("resume"),
@@ -37,10 +48,21 @@ void resume_process(const fs::path& binary, const std::string& id) {
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
     if (code) throw std::system_error(code, std::generic_category(), "resume commander");
-    std::thread([pid] {
-        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-        }
-    }).detach();
+    return {pid, std::move(err_r)};
+}
+std::string drain_stderr(Fd& fd) {
+    std::string out;
+    char buf[1024];
+    while (fd && out.size() < 4096) {
+        auto n = ::read(fd.get(), buf, sizeof(buf));
+        if (n > 0)
+            out.append(buf, static_cast<size_t>(n));
+        else if (n < 0 && errno == EINTR)
+            continue;
+        else
+            break;
+    }
+    return trim(out);
 }
 struct Subscription {
     Fd socket;
@@ -104,6 +126,7 @@ bool stream_events(const Paths& paths, httplib::DataSink& sink) {
 
 int web(Settings cfg, Options options, const fs::path& program) {
     httplib::Server server;
+    server.new_task_queue = [] { return new httplib::ThreadPool(32); };
     server.set_payload_max_length(128 * 1024);
     const std::string host = "127.0.0.1";
     int port = options.port;
@@ -161,16 +184,35 @@ int web(Settings cfg, Options options, const fs::path& program) {
             if (name == "resume") {
                 std::lock_guard guard(resume_mutex);
                 if (find_corps(cfg.paths, id).at("online")) throw Error("corps already online");
-                resume_process(program, id);
+                auto spawned = resume_process(program, id);
+                bool reaped = false;
                 for (int i = 0; i < 60; ++i) {
                     auto row = find_corps(cfg.paths, id);
                     if (row.at("online")) {
+                        std::thread([pid = spawned.pid] {
+                            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+                            }
+                        }).detach();
                         reply(res, row);
                         return;
                     }
+                    int status = 0;
+                    if (waitpid(spawned.pid, &status, WNOHANG) == spawned.pid) {
+                        reaped = true;
+                        auto msg = cfg.clean(drain_stderr(spawned.err));
+                        throw Error(msg.empty() ? ("resume failed for " + id) : msg);
+                    }
                     poll(nullptr, 0, 40);
                 }
-                throw Error("resume did not start; check configuration with kilncode resume " + id);
+                if (!reaped)
+                    std::thread([pid = spawned.pid] {
+                        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+                        }
+                    }).detach();
+                auto msg = cfg.clean(drain_stderr(spawned.err));
+                throw Error(msg.empty()
+                                ? ("resume did not start; check configuration with kilncode resume " + id)
+                                : msg);
             }
             auto row = find_corps(cfg.paths, id);
             fs::path sock = row.at("socket").get<std::string>();

@@ -1,3 +1,4 @@
+#include "corps/uds.hpp"
 #include "event/log.hpp"
 #include "harness/harness.hpp"
 #include "plugin/registry.hpp"
@@ -51,14 +52,24 @@ void write_new(const fs::path& file, const std::string& data, mode_t mode) {
 }
 void forge(const Settings& cfg, const std::string& name, const Json& candidate) {
     if (!identifier(name) || reserved_tool(name)) throw Error("invalid or reserved plugin name");
+    auto code = candidate.at("command").get<std::string>();
+    if (code.find("[REDACTED]") != code.npos) throw Error("cannot forge a redacted command");
     auto root = cfg.paths.home / "plugins";
     if (!fs::exists(root)) private_dir(root);
     auto dest = root / name;
     if (fs::exists(dest)) throw Error("plugin already exists: " + name);
     auto dir = root / (".forge-" + new_id());
     private_dir(dir);
-    auto code = candidate.at("command").get<std::string>();
-    if (code.find("[REDACTED]") != code.npos) throw Error("cannot forge a redacted command");
+    struct TempGuard {
+        fs::path path;
+        bool committed = false;
+        ~TempGuard() {
+            if (!committed) {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+        }
+    } guard{dir, false};
     std::string script = "#!/usr/bin/env python3\nimport json, subprocess, sys\n"
                          "json.load(sys.stdin)\ncommand = " +
                          dump(code) +
@@ -80,6 +91,7 @@ void forge(const Settings& cfg, const std::string& name, const Json& candidate) 
     write_new(dir / "run.py", script, 0700);
     write_new(dir / "plugin.json", dump(plugin, 2) + "\n", 0600);
     fs::rename(dir, dest);
+    guard.committed = true;
     std::cout << "已生成 " << dest << "，尚未执行。检查脚本后使用 /reload 加载。\n";
 }
 std::string field(const Json& row, const char* key) {
@@ -93,6 +105,50 @@ int history(const Settings& cfg, const Options& opt) {
     const auto& cmd = opt.command;
     const auto& args = opt.args;
     auto id = args.empty() ? std::string{} : args.front();
+    if (cmd == "clean") {
+        if (args.size() > 1) throw Error("use kilncode clean [corps_id]");
+        auto rows = discover(cfg.paths, false);
+        std::vector<std::string> targets;
+        if (!id.empty()) {
+            check_id(id);
+            bool found = false;
+            for (const auto& row : rows) {
+                if (row.at("corps_id") != id) continue;
+                found = true;
+                if (row.value("online", false)) throw Error("cannot clean an online corps: " + id);
+                targets.push_back(id);
+            }
+            if (!found) throw Error("unknown corps: " + id);
+        } else {
+            for (const auto& row : rows)
+                if (!row.value("online", false)) targets.push_back(row.at("corps_id"));
+        }
+        Json removed = Json::array();
+        for (const auto& cid : targets) {
+            std::error_code ec;
+            for (const char* ext : {".meta.json", ".lock", ".sock", ".inbox.jsonl",
+                                    ".whitelist.json", ".policy.lock"})
+                fs::remove(cfg.paths.run / (cid + ext), ec);
+            auto sess = cfg.paths.sessions / (cid + ".jsonl");
+            fs::remove(sess, ec);
+            if (fs::exists(cfg.paths.sessions)) {
+                auto prefix = cid + ".jsonl.";
+                for (const auto& entry : fs::directory_iterator(cfg.paths.sessions, ec)) {
+                    auto fname = entry.path().filename().string();
+                    if (fname.starts_with(prefix) && fname.ends_with(".partial"))
+                        fs::remove(entry.path(), ec);
+                }
+            }
+            fs::remove_all(cfg.paths.sessions / (cid + ".sub"), ec);
+            removed.push_back(cid);
+        }
+        if (opt.json)
+            print({{"cleaned", removed}}, true);
+        else
+            std::cout << "cleaned " << removed.size() << " offline corps"
+                      << (removed.empty() ? "" : (": " + dump(removed))) << "\n";
+        return 0;
+    }
     if (cmd == "journal") {
         auto rows = journal_view(cfg.paths, id, SIZE_MAX);
         if (opt.json)

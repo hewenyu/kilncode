@@ -1,6 +1,8 @@
 #include "tui/terminal.hpp"
 #include <algorithm>
+#include <cctype>
 #include <clocale>
+#include <csignal>
 #include <cwchar>
 #include <iostream>
 #include <poll.h>
@@ -9,22 +11,68 @@
 
 namespace kilncode {
 namespace {
+volatile std::sig_atomic_t g_suspended = 0;
+volatile std::sig_atomic_t g_resumed = 0;
+termios g_saved_term{};
+volatile std::sig_atomic_t g_raw_active = 0;
+
+void handle_sigtstp(int) {
+    if (g_raw_active) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_term);
+        static constexpr char kLeave[] = "\033[?2004l\r\033[2K";
+        auto n = ::write(STDERR_FILENO, kLeave, sizeof(kLeave) - 1);
+        (void)n;
+    }
+    g_suspended = 1;
+    signal(SIGTSTP, SIG_DFL);
+    raise(SIGTSTP);
+}
+
+void handle_sigcont(int) {
+    g_resumed = 1;
+}
+
 class RawInput {
     termios saved_{};
+    struct sigaction prev_tstp_{};
+    struct sigaction prev_cont_{};
 
   public:
-    RawInput() {
-        if (tcgetattr(STDIN_FILENO, &saved_) != 0) system_error("read terminal settings");
+    void apply_raw() const {
         auto raw = saved_;
         raw.c_lflag &= ~(ICANON | ECHO);
         raw.c_cc[VMIN] = 1;
         raw.c_cc[VTIME] = 0;
         if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) system_error("set terminal mode");
-        std::cerr << "\033[?2004h";
+        std::cerr << "\033[?2004h" << std::flush;
+    }
+    void install_tstp() const {
+        struct sigaction st{};
+        st.sa_handler = handle_sigtstp;
+        sigemptyset(&st.sa_mask);
+        sigaction(SIGTSTP, &st, nullptr);
+    }
+    RawInput() {
+        if (tcgetattr(STDIN_FILENO, &saved_) != 0) system_error("read terminal settings");
+        g_saved_term = saved_;
+        g_raw_active = 1;
+        g_suspended = 0;
+        g_resumed = 0;
+        struct sigaction st{}, sc{};
+        st.sa_handler = handle_sigtstp;
+        sc.sa_handler = handle_sigcont;
+        sigemptyset(&st.sa_mask);
+        sigemptyset(&sc.sa_mask);
+        sigaction(SIGTSTP, &st, &prev_tstp_);
+        sigaction(SIGCONT, &sc, &prev_cont_);
+        apply_raw();
     }
     ~RawInput() {
+        g_raw_active = 0;
+        sigaction(SIGTSTP, &prev_tstp_, nullptr);
+        sigaction(SIGCONT, &prev_cont_, nullptr);
         tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
-        std::cerr << "\033[?2004l";
+        std::cerr << "\033[?2004l" << std::flush;
     }
 };
 
@@ -57,17 +105,24 @@ int width(std::string_view s) {
 
 std::string escape_sequence() {
     std::string seq;
-    while (seq.size() < 8) {
+    while (seq.size() < 32) {
         pollfd fd{STDIN_FILENO, POLLIN, 0};
         if (poll(&fd, 1, 30) <= 0) break;
         char ch;
         if (::read(STDIN_FILENO, &ch, 1) != 1) break;
         seq += ch;
-        if ((seq.size() == 1 && ch != '[') || (seq.size() > 1 && ch >= '@' && ch <= '~')) break;
+        if (seq.size() == 1) {
+            if (ch == '\r' || ch == '\n') return "\n";
+            if (ch != '[' && ch != 'O') break;
+        } else if (seq[0] == 'O') {
+            break;
+        } else if (seq[0] == '[' && ch >= '@' && ch <= '~') {
+            break;
+        }
     }
     return seq;
 }
-}
+} // namespace
 
 Terminal::Terminal(std::string name) : prefix_(std::move(name)) {
     std::setlocale(LC_CTYPE, "");
@@ -80,6 +135,7 @@ void Terminal::draw() const {
     int available = std::max(8, (ws.ws_col ? ws.ws_col : 80) - int(prefix_.size()) - 5);
     auto text = buffer_;
     std::replace(text.begin(), text.end(), '\n', ' ');
+    std::replace(text.begin(), text.end(), '\t', ' ');
     size_t begin = cursor_, end = cursor_;
     int left = 0, right = 0;
     while (begin > 0) {
@@ -99,6 +155,7 @@ void Terminal::draw() const {
     std::cerr << "\r\033[2K" << (color_ ? "\033[1;36m" : "") << prefix_ << " › "
               << (color_ ? "\033[0m" : "") << text.substr(begin, end - begin);
     if (right) std::cerr << "\033[" << right << "D";
+    std::cerr << std::flush;
 }
 
 Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
@@ -106,9 +163,17 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
     bool paste = false;
     draw();
     for (;;) {
+        if (g_resumed) {
+            g_resumed = 0;
+            g_suspended = 0;
+            raw.install_tstp();
+            raw.apply_raw();
+            draw();
+        }
         if (interrupted) {
             interrupted = 0;
             buffer_.clear();
+            draft_.clear();
             cursor_ = 0;
             position_ = history_.size();
             std::cerr << "\r\033[2K^C\n";
@@ -130,37 +195,53 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
         }
         if (ch == 27) {
             auto seq = escape_sequence();
-            if (seq == "[200~")
+            if (seq == "\n") {
+                if (buffer_.size() < 128 * 1024) buffer_.insert(cursor_++, 1, '\n');
+            } else if (seq == "[200~")
                 paste = true;
             else if (seq == "[201~")
                 paste = false;
-            else if (seq == "[D")
+            else if (seq.starts_with("[<") || (seq.size() == 2 && seq[0] == 'O' && seq[1] >= 'P' &&
+                                               seq[1] <= 'S')) {
+                // Ignore SGR mouse and function keys cleanly.
+            } else if (seq == "[D")
                 cursor_ = previous(buffer_, cursor_);
             else if (seq == "[C")
                 cursor_ = following(buffer_, cursor_);
-            else if (seq == "[H")
+            else if (seq == "[H" || seq == "OH" || seq == "[1~" || seq == "[7~")
                 cursor_ = 0;
-            else if (seq == "[F")
+            else if (seq == "[F" || seq == "OF" || seq == "[4~" || seq == "[8~")
                 cursor_ = buffer_.size();
             else if (seq == "[3~")
                 buffer_.erase(cursor_, following(buffer_, cursor_) - cursor_);
             else if (seq == "[A" || seq == "[B") {
-                if (seq == "[A" && position_ > 0) --position_;
-                if (seq == "[B" && position_ < history_.size()) ++position_;
-                buffer_ = position_ == history_.size() ? "" : history_[position_];
-                cursor_ = buffer_.size();
+                if (seq == "[A" && position_ > 0) {
+                    if (position_ == history_.size()) draft_ = buffer_;
+                    --position_;
+                    buffer_ = history_[position_];
+                    cursor_ = buffer_.size();
+                } else if (seq == "[B" && position_ < history_.size()) {
+                    ++position_;
+                    buffer_ = position_ == history_.size() ? draft_ : history_[position_];
+                    cursor_ = buffer_.size();
+                }
             }
         } else if ((ch == '\n' || ch == '\r') && !paste) {
-            prompt = trim(buffer_);
-            if (!prompt.empty() && (history_.empty() || history_.back() != prompt)) {
-                if (history_.size() == 100) history_.erase(history_.begin());
-                history_.push_back(prompt);
+            if (cursor_ == buffer_.size() && !buffer_.empty() && buffer_.back() == '\\') {
+                buffer_.back() = '\n';
+            } else {
+                prompt = trim(buffer_);
+                if (!prompt.empty() && (history_.empty() || history_.back() != prompt)) {
+                    if (history_.size() == 100) history_.erase(history_.begin());
+                    history_.push_back(prompt);
+                }
+                position_ = history_.size();
+                cursor_ = 0;
+                buffer_.clear();
+                draft_.clear();
+                std::cerr << "\r\033[2K" << prefix_ << " › " << printable(prompt) << "\n";
+                return Input::Line;
             }
-            position_ = history_.size();
-            cursor_ = 0;
-            buffer_.clear();
-            std::cerr << "\r\033[2K" << prefix_ << " › " << printable(prompt) << "\n";
-            return Input::Line;
         } else if (ch == 127 || ch == 8) {
             auto p = previous(buffer_, cursor_);
             buffer_.erase(p, cursor_ - p);
@@ -169,14 +250,24 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
             cursor_ = 0;
         else if (ch == 5)
             cursor_ = buffer_.size();
+        else if (ch == 11)
+            buffer_.erase(cursor_);
         else if (ch == 21) {
             buffer_.erase(0, cursor_);
             cursor_ = 0;
-        } else if ((static_cast<unsigned char>(ch) >= 32 || (paste && ch == '\n')) &&
+        } else if (ch == 23) {
+            size_t p = cursor_;
+            while (p > 0 && std::isspace(static_cast<unsigned char>(buffer_[p - 1])))
+                --p;
+            while (p > 0 && !std::isspace(static_cast<unsigned char>(buffer_[p - 1])))
+                --p;
+            buffer_.erase(p, cursor_ - p);
+            cursor_ = p;
+        } else if ((static_cast<unsigned char>(ch) >= 32 || ch == '\t' || (paste && ch == '\n')) &&
                    buffer_.size() < 128 * 1024) {
             buffer_.insert(cursor_++, 1, ch);
         }
         if (!paste && poll(&fd, 1, 0) == 0) draw();
     }
 }
-}
+} // namespace kilncode

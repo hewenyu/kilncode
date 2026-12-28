@@ -72,6 +72,15 @@
       "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" build/kilncode ui --port 99999",
       "negativeExpectExit": 1,
       "negativeExpectOutput": "expected integer 0..65535"
+    },
+    {
+      "id": "v1-provider-auth",
+      "requirement": "Profiles resolve fallback API key env vars, custom auth headers/query schemes, and Sprite connector gateways while rejecting unknown auth kinds.",
+      "command": "python3 tests/kernel.py build/kilncode -v Kernel.test_provider_auth_fallbacks_custom_schemes_and_sprite_connectors",
+      "expectOutput": "test_provider_auth_fallbacks_custom_schemes_and_sprite_connectors",
+      "negativeCommand": "KILNCODE_HOME=\"$PWD/build/acceptance-empty\" KILNCODE_API_KEY=\"\" build/kilncode \"missing key\"",
+      "negativeExpectExit": 1,
+      "negativeExpectOutput": "missing KILNCODE_API_KEY"
     }
   ],
   "regressionSuite": [

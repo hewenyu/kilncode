@@ -1,5 +1,6 @@
 #include "core/types.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -165,12 +166,14 @@ Fd lock_file(const fs::path& path, int mode, const Pump& pump) {
     }
 }
 
-std::string slurp(const fs::path& file, size_t cap) {
-    Fd fd(open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+std::string slurp(const fs::path& file, size_t cap, bool follow_symlink) {
+    int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (follow_symlink ? 0 : O_NOFOLLOW);
+    Fd fd(open(file.c_str(), flags));
     if (!fd) system_error("read " + file.string());
     struct stat st{};
     if (fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode))
         throw Error("not a regular file: " + file.string());
+    if (st.st_size > static_cast<off_t>(cap)) throw Error("file too large: " + file.string());
     std::string out;
     char buf[16384];
     for (;;) {
@@ -184,15 +187,17 @@ std::string slurp(const fs::path& file, size_t cap) {
     return out;
 }
 
-Json load_json(const fs::path& file, Json fallback) {
+Json load_json(const fs::path& file, Json fallback, bool follow_symlink) {
     if (!fs::exists(file)) return fallback;
-    auto data = Json::parse(slurp(file, 8 * 1024 * 1024), nullptr, false);
+    auto data = Json::parse(slurp(file, 8 * 1024 * 1024, follow_symlink), nullptr, false);
     if (!data.is_object()) throw Error("invalid JSON object in " + file.string());
     return data;
 }
 
 void atomic_json(const fs::path& path, const Json& value) {
-    const auto tmp = path.string() + "." + std::to_string(getpid()) + ".tmp";
+    static std::atomic<uint64_t> seq{0};
+    const auto tmp = path.string() + "." + std::to_string(getpid()) + "." +
+                     std::to_string(++seq) + ".tmp";
     Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (!fd) system_error("write " + tmp);
     try {
@@ -211,8 +216,9 @@ void append_line(const fs::path& path, const Json& row) {
     write_all(fd.get(), dump(row) + "\n");
 }
 
-Json lines(const fs::path& path, uint64_t& from, size_t limit) {
-    Json rows = Json::array();
+std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,
+                                                          size_t limit) {
+    std::vector<std::pair<Json, uint64_t>> rows;
     if (!fs::exists(path)) return rows;
     if (fs::is_symlink(path)) throw Error("invalid journal path");
     std::ifstream src(path);
@@ -225,6 +231,14 @@ Json lines(const fs::path& path, uint64_t& from, size_t limit) {
         if (!item.is_object())
             throw Error("invalid record at byte " + std::to_string(from) + " in " + path.string());
         from += line.size() + 1;
+        rows.emplace_back(std::move(item), from);
+    }
+    return rows;
+}
+Json lines(const fs::path& path, uint64_t& from, size_t limit) {
+    Json rows = Json::array();
+    for (auto& [item, off] : lines_with_offsets(path, from, limit)) {
+        (void)off;
         rows.push_back(std::move(item));
     }
     return rows;
@@ -246,9 +260,15 @@ std::string next_id(const Paths& paths) {
     std::set<std::string> used;
     for (auto& ws : fs::directory_iterator(paths.home / "workspaces")) {
         auto dir = ws.path() / "run";
-        if (!fs::is_directory(dir)) continue;
-        for (auto& f : fs::directory_iterator(dir))
-            if (f.path().string().ends_with(".meta.json")) used.insert(f.path().stem().stem());
+        if (fs::is_directory(dir)) {
+            for (auto& f : fs::directory_iterator(dir))
+                if (f.path().string().ends_with(".meta.json")) used.insert(f.path().stem().stem());
+        }
+        auto sdir = ws.path() / "sessions";
+        if (fs::is_directory(sdir)) {
+            for (auto& f : fs::directory_iterator(sdir))
+                if (f.path().extension() == ".jsonl") used.insert(f.path().stem().string());
+        }
     }
     auto start = std::random_device{}() % (colors.size() * animals.size());
     for (size_t i = 0;; ++i) {

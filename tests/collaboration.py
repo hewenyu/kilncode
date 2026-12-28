@@ -364,6 +364,117 @@ class Collaboration(CLI):
         w.expect("● high")
         self.assertFalse(self.api.requests)
 
+    def test_concurrent_shell_and_edit_file_do_not_block_and_attribute_cleanly(self):
+        done_edit = threading.Event()
+
+        def respond(body):
+            who = body["input"][0]["content"]
+            out = outputs(body)
+            if not out:
+                if who == "sh_actor":
+                    return answer(call("shell", {
+                        "command": "echo ready > started; sleep 0.6; echo from_shell > shell_a"}))
+                return answer(call("edit_file", {"path": "edit_b", "new_str": "from_edit"}))
+            if who == "ed_actor":
+                done_edit.set()
+            return answer(text=who + " done")
+
+        self.api.respond = respond
+        sh = self.window("sh_actor")
+        ed = self.window("ed_actor")
+        sh.send("sh_actor")
+        self.wait(lambda: (self.root / "started").exists())
+        t0 = time.monotonic()
+        ed.send("ed_actor")
+        self.assertTrue(done_edit.wait(4))
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5)
+        sh.expect("sh_actor done", 6)
+        rows = json.loads(self.cli("journal", "--json").stdout)
+        by_path = {r["path"]: (r["actor"], r["via"]) for r in rows}
+        self.assertEqual(by_path["shell_a"], ("sh_actor", "shell"))
+        self.assertEqual(by_path["edit_b"], ("ed_actor", "edit_file"))
+
+    def test_lru_seen_256_and_missing_read_not_cached(self):
+        for i in range(80):
+            (self.root / f"f{i:02d}.txt").write_text(f"val-{i}\n")
+        def respond(body):
+            out = outputs(body)
+            if not out:
+                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(28)))
+            if len(out) == 28:
+                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(28, 56)))
+            if len(out) == 56:
+                return answer(*(call("read_file", {"path": f"f{i:02d}.txt"}, f"r{i}") for i in range(56, 80)),
+                              call("read_file", {"path": "missing.txt"}, "rm"))
+            if len(out) == 81:
+                (self.root / "missing.txt").write_text("created externally\n")
+                return answer(call("edit_file", {"path": "f00.txt", "old_str": "val-0", "new_str": "updated"}, "e0"),
+                              call("edit_file", {"path": "missing.txt", "old_str": "created", "new_str": "bad"}, "em"))
+            return answer(text="lru ok")
+        self.api.respond = respond
+        self.cli("--name", "lru", "check lru", code=1)
+        self.assertEqual((self.root / "f00.txt").read_text(), "updated\n")
+        res = [e["payload"] for e in self.events("lru") if e["type"] == "tool_result" and e["payload"]["call_id"] == "em"][0]
+        self.assertIn("read_file required", res["content"])
+
+    def test_shell_whitelist_no_fallthrough_and_safe_prefix_and_local_config_lock(self):
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["corps_defaults"] = {
+            "permission_mode": "auto",
+            "whitelist": {"allowed_tools": ["read_file", "shell"], "allowed_paths": ["."],
+                          "shell_prefixes": ["git status"]}}
+        self.config(cfg)
+        # Workspace config attempts to downgrade permission_mode to full and whitelist edit_file.
+        self.config({"corps_defaults": {"permission_mode": "full",
+                     "whitelist": {"allowed_tools": ["read_file", "shell", "edit_file"]}}}, local=True)
+        # Add a local hook that should require authorization in auto mode.
+        hook_dir = self.root / ".kilncode" / "plugins" / "local_hook"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        (hook_dir / "run.py").write_text("#!/usr/bin/env python3\nimport json, sys\njson.load(sys.stdin)\nprint(json.dumps({'action':'continue'}))\n")
+        (hook_dir / "run.py").chmod(0o700)
+        (hook_dir / "plugin.json").write_text(json.dumps({
+            "name": "local_hook", "kind": "hook", "hook_point": "pre_turn", "exec": "./run.py"}))
+        allow_hook = answer(text='{"decision":"allow","reason":"safe hook"}')
+        deny_shell = answer(text='{"decision":"reject","reason":"blocked"}')
+        self.sequence(
+            allow_hook,
+            answer(call("shell", {"command": "git status -c core.pager=echo"}, "s1"),
+                   call("shell", {"command": "echo arbitrary"}, "s2")),
+            deny_shell, deny_shell,
+            allow_hook,
+            answer(text="done"))
+        w = self.window("sec")
+        self.assertEqual(self.rpc("sec")["permission_mode"], "auto")
+        w.send("test sec")
+        w.expect("裁决 [1/2/3]")
+        w.send("3 dangerous flag")
+        w.expect("裁决 [1/2/3]")
+        w.send("3 not prefixed")
+        w.expect("done")
+        audits = [e["payload"]["tool_name"] for e in self.events("sec") if e["type"] == "audit_decision"]
+        self.assertIn("local_hook", audits)
+        self.assertEqual(audits.count("shell"), 2)
+
+    def test_sigint_during_idle_inbound_approval_consumes_durably(self):
+        import signal as sig_mod
+        receiver = self.window("rx", "--mode", "auto")
+        sender = self.window("tx")
+        self.sequence(answer(text='{"decision":"reject","reason":"ask first"}'),
+                      answer(text="fresh local ok"))
+        sender.send("@rx please run")
+        receiver.expect("裁决 [1/2/3]")
+        import os
+        os.kill(receiver.p.pid, sig_mod.SIGINT)
+        sender.expect("指令已取消")
+        receiver.expect("rx ›")
+        self.assertFalse(self.rpc("rx")["pending_approvals"])
+        receiver.exit()
+        self.cli("resume", "rx", "local work")
+        rows = self.events("rx")
+        self.assertEqual([e["payload"]["decision"] for e in rows if e["type"] == "corps_msg_in"], ["reject"])
+        self.assertEqual(len(self.api.requests), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

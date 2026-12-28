@@ -106,6 +106,20 @@ class Console(CLI):
         if self.rows("ci")[0]["online"]:
             self.rpc("ci", "control", action="shutdown")
 
+    def test_multiline_full_text_and_concurrent_sse_streams(self):
+        self.sequence(answer(text="line one\nline two\nline three"))
+        self.cli("--name", "multi", "task line 1\ntask line 2")
+        turn = self.fetch("/api/corps/multi", {"op": "tail_turns"})["turns"][0]
+        self.assertNotIn("\n", turn["summary"])
+        self.assertIn("line one\nline two\nline three", turn["full_text"])
+        self.assertIn("task line 1\ntask line 2", turn["full_task"])
+        streams = [self.fetch("/api/events") for _ in range(10)]
+        for s in streams:
+            self.assertEqual(s.readline(), b": connected\n")
+        # Control plane remains responsive despite 10 active SSE streams (ThreadPool(32)).
+        corps = self.fetch("/api/corps")["corps"]
+        self.assertEqual(corps[0]["corps_id"], "multi")
+
 
 if __name__ == "__main__":
     unittest.main()

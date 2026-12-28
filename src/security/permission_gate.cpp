@@ -1,30 +1,51 @@
-#include "corps/commander.hpp"
+#include "event/log.hpp"
 #include "protocol/protocol.hpp"
+#include "security/security.hpp"
 #include <algorithm>
-#include <fcntl.h>
 #include <fnmatch.h>
-#include <iostream>
-#include <poll.h>
-#include <sys/file.h>
-#include <termios.h>
+#include <sstream>
 
 namespace kilncode {
 namespace {
 bool contains(const Json& values, const std::string& id) {
     return std::find(values.begin(), values.end(), id) != values.end();
 }
+bool has_dangerous_arg(std::string_view rest) {
+    std::istringstream in{std::string(rest)};
+    std::string tok;
+    while (in >> tok) {
+        if (tok == "-c" || tok == "--exec" || tok == "--upload-pack" || tok == "--receive-pack" ||
+            tok == "--pre" || tok == "-o" || tok == "--output" || tok.starts_with("--exec=") ||
+            tok.starts_with("--pre=") || tok.starts_with("--output=") ||
+            (tok.starts_with("-c") && tok.find('=') != tok.npos))
+            return true;
+    }
+    return false;
+}
 bool safe_prefix(const std::string& command, const std::string& prefix) {
     if (prefix.empty() || !command.starts_with(prefix)) return false;
     if (command.size() > prefix.size() && prefix.back() != ' ' && command[prefix.size()] != ' ')
         return false;
-    return command.find_first_of(";&|$<>\x60\n\r\\()") == command.npos;
+    if (command.find_first_of(";&|$<>\x60\n\r\\()\t~*?[]") != command.npos) return false;
+    if (command.size() > prefix.size() && has_dangerous_arg(command.substr(prefix.size())))
+        return false;
+    return true;
 }
-std::string rule_for(const std::string& name, Json args, const std::string& fingerprint) {
-    if (name == "corps_msg_in") {
-        args.erase("ts_ms");
-        args.erase("id");
-    }
-    return sha256(name + "\n" + fingerprint + "\n" + dump(args));
+std::string normalize_glob(std::string glob) {
+    while (glob.starts_with("./"))
+        glob.erase(0, 2);
+    while (glob.size() > 1 && glob.ends_with('/'))
+        glob.pop_back();
+    return glob;
+}
+std::string strip_json_fence(std::string text) {
+    text = trim(text);
+    if (!text.starts_with("```")) return text;
+    auto first_nl = text.find('\n');
+    if (first_nl == text.npos) return text;
+    auto close = text.rfind("```");
+    if (close == text.npos || close <= first_nl) return text;
+    return trim(text.substr(first_nl + 1, close - first_nl - 1));
 }
 Json audit_body(const ModelProfile& auditor, const Json& request) {
     Events events = {
@@ -52,17 +73,25 @@ Json audit_body(const ModelProfile& auditor, const Json& request) {
     body.erase("tools");
     return body;
 }
-}
+} // namespace
 
-bool Corps::whitelisted(const std::string& name, const Json& args) {
+PermissionGate::PermissionGate(const Settings& cfg, const Harness& files, const Registry& plugins,
+                               const std::string& corps_id, const std::string& actor,
+                               ApprovalBroker& approvals)
+    : cfg_(cfg), files_(files), plugins_(plugins), corps_id_(corps_id), actor_(actor),
+      approvals_(approvals) {}
+
+bool PermissionGate::whitelisted(const std::string& name, const Json& args) const {
     const auto& rules = cfg_.data.at("corps_defaults").at("whitelist");
-    auto permanent = load_json(cfg_.paths.run / (opt_.id + ".whitelist.json"));
-    if (!permanent.empty() && permanent.contains(rule_for(name, args, plugins_.fingerprint(name))))
+    auto permanent = load_json(cfg_.paths.run / (corps_id_ + ".whitelist.json"));
+    if (!permanent.empty() &&
+        permanent.contains(approvals_.whitelist_hash(name, args, plugins_.fingerprint(name))))
         return true;
     if (name == "shell") {
         auto command = trim(args.at("command").get<std::string>());
         for (const auto& prefix : rules.at("shell_prefixes"))
             if (safe_prefix(command, prefix.get<std::string>())) return true;
+        return false;
     }
     if (!contains(rules.at("allowed_tools"), name)) {
         auto* plugin = plugins_.find(name);
@@ -74,7 +103,7 @@ bool Corps::whitelisted(const std::string& name, const Json& args) {
     if (!args.contains("path")) return true;
     auto path = files_.checked(args.at("path"));
     for (const auto& item : rules.at("allowed_paths")) {
-        auto glob = item.get<std::string>();
+        auto glob = normalize_glob(item.get<std::string>());
         if (glob == "." || path == glob || path.starts_with(glob + "/") ||
             fnmatch(glob.c_str(), path.c_str(), 0) == 0)
             return true;
@@ -82,122 +111,25 @@ bool Corps::whitelisted(const std::string& name, const Json& args) {
     return false;
 }
 
-bool Corps::decide(const std::string& id, const std::string& decision, const std::string& note) {
-    if (!pending_.contains(id)) return false;
-    if (decision != "allow_once" && decision != "allow_and_whitelist" && decision != "reject")
-        throw Error("invalid approval decision");
-    auto request = pending_.at(id);
-    if (decision == "allow_and_whitelist") {
-        auto file = cfg_.paths.run / (opt_.id + ".whitelist.json");
-        auto guard = lock_file(cfg_.paths.run / (opt_.id + ".policy.lock"), LOCK_EX);
-        auto permanent = load_json(file);
-        permanent[rule_for(request.at("tool_name"), request.at("arguments"),
-                           request.value("fingerprint", ""))] = {{"name", request.at("tool_name")},
-                                                                 {"granted_ms", now_ms()}};
-        atomic_json(file, permanent);
-    }
-    Json result = {{"approval_id", id},
-                   {"actor", request.at("actor")},
-                   {"decision", decision},
-                   {"allowed", decision != "reject"},
-                   {"reason", request.at("audit_reason")},
-                   {"note", clip(note, 2048)}};
-    pending_.erase(id);
-    decisions_[id] = result;
-    if (console_approval_ == id) {
-        if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
-        if (isatty(STDERR_FILENO)) std::cerr << "\033[?1049l";
-        std::cerr << "\r\033[2K  裁决  " << id << "  " << decision << "\n";
-        console_approval_.clear();
-    }
-    if (request.at("actor") != actor_) emit({{"type", "approval_resolved"}, {"payload", result}});
-    refresh();
-    return true;
-}
-
-void Corps::close_pending(const std::string& actor) {
-    std::vector<std::string> ids;
-    for (auto& [id, req] : pending_.items())
-        if (req.at("actor") == actor) ids.push_back(id);
-    for (auto& id : ids)
-        decide(id, "reject", "cancelled");
-    ids.clear();
-    for (auto& [id, result] : decisions_.items())
-        if (result.at("actor") == actor) ids.push_back(id);
-    for (auto& id : ids) {
-        // An interrupted approve() cannot append its normal completion event.
-        if (actor == actor_) log_->append("approval_resolved", decisions_.at(id));
-        decisions_.erase(id);
-    }
-}
-void Corps::poll_approvals() {
-    if (pending_.empty()) return;
-    if (console_approval_.empty()) {
-        auto& request = pending_.begin().value();
-        console_approval_ = request.at("approval_id");
-        render_approval(request);
-    }
-    if (!isatty(STDIN_FILENO) || opt_.headless) return;
-    pollfd input{STDIN_FILENO, POLLIN, 0};
-    if (poll(&input, 1, 0) <= 0 || !(input.revents & POLLIN)) return;
-    char bytes[2048];
-    auto n = ::read(STDIN_FILENO, bytes, sizeof(bytes));
-    if (n < 0) return;
-    auto text = trim(std::string_view(bytes, static_cast<size_t>(n)));
-    auto end = text.find(' ');
-    auto action = text.substr(0, end);
-    auto note = end == text.npos ? "" : trim(text.substr(end + 1));
-    if (action == "y" || action == "1" || action == "allow_once")
-        action = "allow_once";
-    else if (action == "a" || action == "2" || action == "allow_and_whitelist")
-        action = "allow_and_whitelist";
-    else
-        action = "reject";
-    auto id = console_approval_;
-    decide(id, action, cfg_.clean(note));
-}
-
-Json Corps::approve(const Json& request) {
-    auto id = request.at("approval_id").get<std::string>();
-    if (!unit_.active()) pending_[id] = request;
-    log_->append("approval_requested", request);
-    transition(CorpsState::AwaitingApproval);
-    while (!decisions_.contains(id)) {
-        check();
-        if (unit_.active()) {
-            pollfd fd{unit_.channel, POLLIN, 0};
-            if (poll(&fd, 1, 25) > 0) {
-                auto input = read_frame(unit_.channel, child_input_);
-                if (input.empty()) continue;
-                auto decision = Json::parse(input);
-                if (decision.at("approval_id") == id) decisions_[id] = decision;
-            }
-        } else
-            poll(nullptr, 0, 20);
-    }
-    auto result = decisions_.at(id);
-    decisions_.erase(id);
-    log_->append("approval_resolved", result);
-    return result;
-}
-
-Json Corps::authorize(const std::string& name, const Json& args) {
+Json PermissionGate::authorize(const std::string& name, const Json& args, const std::string& task,
+                               Log& log, const Pump& check, const std::function<void()>& on_audit,
+                               const std::function<void()>& on_await,
+                               const std::function<void()>& on_restore) {
     if (cfg_.permission == PermissionMode::Full) return {{"allowed", true}, {"source", "full"}};
     if (whitelisted(name, args)) {
-        log_->append("audit_decision",
-                     {{"tool_name", name}, {"decision", "allow"}, {"source", "whitelist"}});
+        log.append("audit_decision",
+                   {{"tool_name", name}, {"decision", "allow"}, {"source", "whitelist"}});
         return {{"allowed", true}, {"source", "whitelist"}};
     }
-    const auto saved = state_;
-    transition(CorpsState::Auditing);
-    auto auditor = cfg_.active("auditor");
+    if (on_audit) on_audit();
+    auto auditor = cfg_.active(RoleKind::Auditor);
     Json request = {{"actor", actor_},
-                    {"corps_id", opt_.id},
+                    {"corps_id", corps_id_},
                     {"tool_name", name},
                     {"arguments", args},
                     {"target_path", args.value("path", "")},
-                    {"task", meta_.value("task", "")}};
-    if (auto* plugin = plugins_.find(name)) {
+                    {"task", task}};
+    if (auto* plugin = plugins_.find_any(name)) {
         request["plugin"] = *plugin;
         request["fingerprint"] = plugins_.fingerprint(name);
     }
@@ -206,10 +138,11 @@ Json Corps::authorize(const std::string& name, const Json& args) {
     bool permitted = false;
     Json usage = Json::object();
     try {
-        auto reply = exchange_model(
-            cfg_, auditor, audit_body(auditor, request), [this] { check(); }, [](auto) {}, {});
+        auto reply = exchange_model(cfg_, auditor, audit_body(auditor, request), check, [](auto) {},
+                                    [](auto) {});
         usage = reply.at("usage");
-        const auto verdict = Json::parse(trim(reply.at("text").get<std::string>()), nullptr, false);
+        const auto cleaned = strip_json_fence(reply.at("text").get<std::string>());
+        const auto verdict = Json::parse(cleaned, nullptr, false);
         if (!verdict.is_object())
             reason = "invalid audit response";
         else {
@@ -222,22 +155,22 @@ Json Corps::authorize(const std::string& name, const Json& args) {
         reason = "audit unavailable: " + cfg_.clean(e.what());
     }
     check();
-    log_->append("audit_decision",
-                 {{"tool_name", name},
-                  {"decision", permitted ? "allow" : "reject"},
-                  {"reason", reason},
-                  {"source", "model"},
-                  {"usage", usage}},
-                 nullptr, &auditor);
+    log.append("audit_decision",
+               {{"tool_name", name},
+                {"decision", permitted ? "allow" : "reject"},
+                {"reason", reason},
+                {"source", "model"},
+                {"usage", usage}},
+               nullptr, &auditor);
     Json decision = {{"allowed", true}, {"source", "model"}};
     if (!permitted) {
         request["approval_id"] = "apr_" + new_id();
         request["audit_reason"] = reason;
-        decision = approve(request);
+        decision = approvals_.wait_for_decision(request, log, check, on_await);
     }
-    transition(saved);
+    if (on_restore) on_restore();
     if (request.contains("fingerprint") && request.at("fingerprint") != plugins_.fingerprint(name))
         return {{"allowed", false}, {"reason", "plugin changed while awaiting authorization"}};
     return decision;
 }
-}
+} // namespace kilncode

@@ -14,60 +14,110 @@ int bounded(const Json& config, const char* field, int fallback, int min, int ma
     return entry.get<int>();
 }
 
+std::string env_alias(const char* primary, const char* alias, std::string fallback) {
+    if (auto p = std::getenv(primary); p && *p) return p;
+    if (alias) {
+        if (auto p = std::getenv(alias); p && *p) return p;
+    }
+    return fallback;
+}
+
 Json defaults() {
     auto cfg = Json::parse(assets::defaults);
     for (auto& [name, m] : cfg.at("profiles").items()) {
-        auto model = env("KILNCODE_MODEL", m.at("model"));
+        auto model = env_alias("KILNCODE_MODEL", "KILN_MODEL", m.at("model"));
         if (m.at("model") != model) m.erase("reasoning");
         m["model"] = model;
-        m["base_url"] = env("KILNCODE_BASE_URL", m.at("base_url"));
+        m["base_url"] = env_alias("KILNCODE_BASE_URL", "KILN_BASE_URL", m.at("base_url"));
     }
-    auto origin = env("KILNCODE_PROTOCOL", "responses");
+    auto origin = env_alias("KILNCODE_PROTOCOL", "KILN_PROTOCOL", "responses");
     if (origin != "responses" && origin != "anthropic" && origin != "openai_responses" &&
         origin != "anthropic_messages")
         throw Error("invalid KILNCODE_PROTOCOL");
-    if (origin.starts_with("anthropic"))
+    if (origin.starts_with("anthropic")) {
         for (auto role : {"commander", "executor"})
             cfg["roles"][role]["default"] = "flash-messages";
+        if (cfg["profiles"].contains("audit"))
+            cfg["profiles"]["audit"]["protocol"] = "anthropic_messages";
+    }
     return cfg;
 }
 
-void merge_config(Json& data, const fs::path& file) {
-    auto layer = load_json(file);
+void merge_config(Json& data, const fs::path& file, bool follow_symlink) {
+    auto layer = load_json(file, Json::object(), follow_symlink);
     if (layer.contains("profiles") && layer["profiles"].is_object()) {
         for (const auto& [id, p] : layer["profiles"].items()) {
             if (!data["profiles"].contains(id)) continue;
+            if (!p.is_object()) throw Error("profile " + id + " must be an object");
             auto& base = data["profiles"][id];
-            if (p.contains("reasoning") ||
-                (p.contains("model") && base.value("model", "") != p.value("model", "")) ||
-                (p.contains("protocol") && base.value("protocol", "") != p.value("protocol", "")))
-                base.erase("reasoning");
+            if (p.contains("model") && !p.at("model").is_null() && !p.at("model").is_string())
+                throw Error(id + ": model must be a string");
+            if (p.contains("protocol") && !p.at("protocol").is_null() &&
+                !p.at("protocol").is_string())
+                throw Error(id + ": protocol must be a string");
+            bool model_changed =
+                p.contains("model") && p.at("model").is_string() &&
+                base.value("model", std::string{}) != p.at("model").get<std::string>();
+            bool proto_changed =
+                p.contains("protocol") && p.at("protocol").is_string() &&
+                base.value("protocol", std::string{}) != p.at("protocol").get<std::string>();
+            if (p.contains("reasoning") || model_changed || proto_changed) base.erase("reasoning");
         }
     }
     data.merge_patch(layer);
 }
-}
+} // namespace
+
 Settings::Settings(Paths p) : paths(std::move(p)), data(defaults()) {
-    merge_config(data, paths.home / "config.json");
-    merge_config(data, paths.root / ".kilncode/config.json");
+    merge_config(data, paths.home / "config.json", true);
+    const auto global_defaults = data.at("corps_defaults");
+    const bool global_auto = global_defaults.value("permission_mode", "full") == "auto";
+    merge_config(data, paths.root / ".kilncode/config.json", false);
+    if (global_auto) {
+        if (data["corps_defaults"].value("permission_mode", "full") != "auto")
+            data["corps_defaults"]["permission_mode"] = "auto";
+        if (global_defaults.contains("whitelist"))
+            data["corps_defaults"]["whitelist"] = global_defaults.at("whitelist");
+    }
     const auto& defs = data.at("profiles");
     if (!defs.is_object()) throw Error("profiles must be an object");
     for (const auto& [name, d] : defs.items()) {
         if (!identifier(name) || !d.is_object()) throw Error("invalid profile name or definition");
         ModelProfile m;
         m.name = name;
-        auto proto = d.value("protocol", "");
+        auto proto = d.contains("protocol") && d.at("protocol").is_string()
+                         ? d.at("protocol").get<std::string>()
+                         : std::string{};
         if (proto == "anthropic_messages")
             m.protocol = ProtocolKind::AnthropicMessages;
         else if (proto != "openai_responses")
             throw Error("invalid protocol for profile " + name);
-        m.model = d.value("model", "");
-        m.base_url = d.value("base_url", "");
-        m.api_key_env = d.value("api_key_env", "");
-        if (m.model.empty() || m.base_url.empty() ||
-            (!m.api_key_env.empty() && !identifier(m.api_key_env)) || d.contains("api_key"))
+        m.model = d.contains("model") && d.at("model").is_string()
+                      ? d.at("model").get<std::string>()
+                      : std::string{};
+        m.base_url = d.contains("base_url") && d.at("base_url").is_string()
+                         ? d.at("base_url").get<std::string>()
+                         : std::string{};
+        m.api_key_env = d.contains("api_key_env") && d.at("api_key_env").is_string()
+                            ? d.at("api_key_env").get<std::string>()
+                            : std::string{};
+        m.auth = AuthSpec::parse(name, d, m.protocol);
+        bool needs_base_url = (m.auth.kind != "sprite_connector");
+        if (m.model.empty() || (needs_base_url && m.base_url.empty()))
             throw Error("invalid profile " + name + "; use model, base_url and api_key_env");
+        if (m.auth.kind == "sprite_connector" && m.base_url.empty() && m.auth.gateway_url.empty() &&
+            m.auth.provider.empty() && !m.auth.discover)
+            throw Error("invalid sprite_connector profile " + name +
+                        "; specify base_url, gateway_url, or provider");
         m.context_limit = bounded(d, "context_limit", 200000, 64, 16000000);
+        if (d.contains("max_output_tokens") && !d.at("max_output_tokens").is_null()) {
+            auto max_out = d.at("max_output_tokens");
+            if (!max_out.is_number_integer() || max_out < 1 || max_out > 100000000)
+                throw Error(name + ": invalid max_output_tokens");
+            m.max_output_tokens = max_out.get<int64_t>();
+        }
+        if (d.contains("compact_ratio") && !d.at("compact_ratio").is_number())
+            throw Error("compact_ratio must be a number");
         m.compact_ratio = d.value("compact_ratio", 0.80);
         if (!std::isfinite(m.compact_ratio) || m.compact_ratio <= 0 || m.compact_ratio > 1)
             throw Error("compact_ratio must be in (0,1]");
@@ -85,9 +135,22 @@ Settings::Settings(Paths p) : paths(std::move(p)), data(defaults()) {
         options(m.extra);
         for (auto& level : m.reasoning.levels)
             options(level.wire);
-        if (!m.api_key_env.empty()) secrets[m.api_key_env] = env(m.api_key_env);
+        for (const auto& var : m.auth.env_vars()) {
+            const char* raw = std::getenv(var.c_str());
+            if (raw && !*raw) explicitly_cleared.insert(var);
+            secrets[var] = raw ? std::string(raw) : std::string{};
+        }
         profiles.emplace(name, std::move(m));
     }
+    // Sort unique secret values longest-first so overlapping prefixes never leak suffixes.
+    std::set<std::string> unique_secrets;
+    for (const auto& [var, val] : secrets) {
+        if (val.size() >= 4) unique_secrets.insert(val);
+    }
+    secret_values.assign(unique_secrets.begin(), unique_secrets.end());
+    std::sort(secret_values.begin(), secret_values.end(),
+              [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+
     for (auto role : {"commander", "executor"}) {
         const auto& cfg = data.at("roles").at(role);
         if (!cfg.at("candidates").is_array()) throw Error("candidates must be an array");
@@ -99,7 +162,7 @@ Settings::Settings(Paths p) : paths(std::move(p)), data(defaults()) {
             level = cfg.at("default_reasoning").get<std::string>();
             if (level.empty()) throw Error("empty default_reasoning for " + std::string(role));
         }
-        choose(role, cfg.at("default"), level);
+        assign(role, cfg.at("default"), level);
     }
     auditor = data.at("roles").at("auditor").at("profile");
     if (!profiles.contains(auditor)) throw Error("unknown auditor profile");
@@ -136,6 +199,7 @@ const ModelProfile& Settings::select(const std::string& role, const std::string&
         throw Error("profile is outside the " + role + " candidate list: " + name);
     return profiles.at(name);
 }
+
 void Settings::set_permission(const std::string& name) {
     if (name == "full")
         permission = PermissionMode::Full;
@@ -144,26 +208,47 @@ void Settings::set_permission(const std::string& name) {
     else
         throw Error("permission mode must be full or auto");
 }
-TransportOptions Settings::wire(const ModelProfile& p) const {
+
+TransportOptions Settings::wire(const ModelProfile& p, const Pump& pump) const {
     TransportOptions io;
-    io.base_url = p.base_url;
     io.protocol = p.protocol;
-    io.anonymous = p.api_key_env.empty();
-    if (!io.anonymous) io.api_key = secrets.at(p.api_key_env);
-    if (!io.anonymous && io.api_key.empty())
-        throw Error("missing " + p.api_key_env + " for profile " + p.name);
+    io.pump = pump;
+    AuthContext ctx{p.name, p.base_url, p.protocol, secrets, explicitly_cleared, secret_values, pump};
+    resolve_auth(p.auth, ctx, io);
     return io;
 }
+
 std::string Settings::clean(std::string text) const {
-    for (const auto& [key, value] : secrets)
-        if (!value.empty()) text = redact(std::move(text), value);
+    for (const auto& value : secret_values)
+        text = redact(std::move(text), value);
     return text;
 }
+
 void Settings::scrub(Json& value) const {
-    if (value.is_string())
+    if (value.is_string()) {
         value = clean(value.get<std::string>());
-    else if (value.is_array() || value.is_object())
+    } else if (value.is_array()) {
         for (auto& item : value)
             scrub(item);
+    } else if (value.is_object()) {
+        bool key_dirty = false;
+        for (const auto& [k, v] : value.items()) {
+            if (clean(k) != k) {
+                key_dirty = true;
+                break;
+            }
+        }
+        if (key_dirty) {
+            Json rebuilt = Json::object();
+            for (auto& [k, v] : value.items()) {
+                scrub(v);
+                rebuilt[clean(k)] = std::move(v);
+            }
+            value = std::move(rebuilt);
+        } else {
+            for (auto& [k, v] : value.items())
+                scrub(v);
+        }
+    }
 }
-}
+} // namespace kilncode

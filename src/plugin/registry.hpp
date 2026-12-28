@@ -19,11 +19,13 @@ class Registry {
     explicit Registry(const Settings& cfg) : cfg_(cfg) {}
     void reload();
     void reap();
+    void detach_in_child() noexcept;
     Json list() const;
     bool global(const std::string& name) const;
     std::string fingerprint(const std::string& name) const;
     Json schemas() const;
     const Json* find(const std::string& name, const std::string& kind = "tool") const;
+    const Json* find_any(const std::string& name) const;
     Result invoke(const std::string& name, const Json& args, const Pump& pump);
     std::vector<std::string> hooks(const std::string& point) const;
 };

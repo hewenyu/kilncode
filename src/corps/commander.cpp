@@ -16,9 +16,11 @@ std::string unit_file(const std::string& actor) {
 
 Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
     : cfg_(std::move(cfg)), opt_(std::move(opt)), unit_(std::move(unit)),
-      ownership_(std::move(ownership)), files_(cfg_, unit_.active() ? unit_.actor : opt_.id),
-      plugins_(cfg_) {
-    actor_ = unit_.active() ? unit_.actor : opt_.id;
+      role_(unit_.active() ? RoleKind::Executor : RoleKind::Commander),
+      actor_(unit_.active() ? unit_.actor : opt_.id), ownership_(std::move(ownership)),
+      files_(cfg_, actor_), plugins_(cfg_),
+      approvals_(cfg_, opt_.id, actor_, unit_.channel, terminal_approval_hooks(opt_.headless)),
+      gate_(cfg_, files_, plugins_, opt_.id, actor_, approvals_), tools_(*this), scheduler_(*this) {
     interactive_ = !unit_.active() && !opt_.headless && opt_.prompt.empty() && isatty(STDIN_FILENO);
     auto& p = cfg_.paths;
     auto path = unit_.active() ? p.sessions / (opt_.id + ".sub") / unit_file(actor_)
@@ -28,7 +30,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
     else
         meta_ = Json::object();
     plugins_.reload();
-    log_ = std::make_unique<Log>(cfg_, opt_.id, actor_, path, opt_.resume);
+    log_ = std::make_unique<Log>(cfg_, opt_.id, actor_, path, opt_.resume, role_);
     files_.pump = [this] { check(); };
     files_.mutation = [this](const Json& change) { record_change(change); };
     if (!unit_.active()) {
@@ -51,6 +53,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
              {"pending_approvals", Json::array()},
              {"candidates",
               {{"commander", cfg_.choices("commander")}, {"executor", cfg_.choices("executor")}}}});
+        if (!meta_.contains("last_units")) meta_["last_units"] = Json::array();
         if (!meta_.contains("territory")) meta_["territory"] = Json::array();
         if (!meta_.contains("label")) meta_["label"] = "";
     }
@@ -125,15 +128,15 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
     for (int step = 0; step < opt_.steps; ++step) {
         check();
         sync_board();
-        auto note = hooks("pre_turn", {{"task", meta_.value("task", "")}, {"step", step + 1}});
+        auto note = tools_.hooks("pre_turn", {{"task", meta_.value("task", "")}, {"step", step + 1}});
         if (!note.empty()) log_->append("context_note", {{"source", "pre_turn"}, {"text", note}});
-        log_->setup(instructions(), schemas());
+        log_->setup(tools_.instructions(), tools_.schemas());
         if (log_->compact(false, true) && !unit_.active())
             std::cerr << "  上下文已压缩，原始记录保留。\n";
         meta_["tool"] = "";
         transition(CorpsState::Thinking);
         // A live model switch is for the next inference. Keep this response on its actual route.
-        auto used = cfg_.active("commander");
+        auto used = cfg_.active(role_);
         auto body = log_->request();
         bool output = false;
         auto delta = [&](std::string_view part) {
@@ -190,7 +193,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
                 std::cerr << "\n";
             }
             auto start = Clock::now();
-            auto result = tool(call);
+            auto result = tools_.dispatch(call);
             result.content = clip(cfg_.clean(result.content));
             auto elapsed =
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
@@ -219,6 +222,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
 }
 
 void Corps::halt(const std::string& reason) {
+    approvals_.clear_console();
     meta_["last_error"] = reason;
     meta_["tool"] = "";
     if (!unit_.active()) {
@@ -236,7 +240,10 @@ int Corps::run() {
             result = turn(unit_.task);
         } catch (const std::exception& e) {
             auto reason = cfg_.clean(e.what());
-            log_->append("unit_error", {{"reason", reason}});
+            try {
+                log_->append("unit_error", {{"reason", reason}});
+            } catch (...) {
+            }
             result = {{"actor", actor_},
                       {"ok", false},
                       {"summary", reason},
@@ -244,10 +251,14 @@ int Corps::run() {
                       {"risks", Json::array({reason})},
                       {"upstream_failed", dynamic_cast<const Halted*>(&e) != nullptr}};
         }
+        auto route = cfg_.active(RoleKind::Executor);
         result["name"] = unit_.name;
-        result["profile"] = cfg_.commander;
-        result["reasoning_level"] = cfg_.active("commander").level();
-        log_->append("subagent_result", result);
+        result["profile"] = route.name;
+        result["reasoning_level"] = route.level();
+        try {
+            log_->append("subagent_result", result);
+        } catch (...) {
+        }
         return result.at("ok").get<bool>() ? 0 : 1;
     }
     std::unique_ptr<Terminal> terminal;
@@ -305,8 +316,14 @@ int Corps::run() {
                 if (input.starts_with("/swarm ")) {
                     input = trim(input.substr(7));
                     swarm = true;
-                } else if (command(input))
-                    continue;
+                } else {
+                    try {
+                        if (command(input)) continue;
+                    } catch (const std::exception& e) {
+                        std::cerr << "kilncode: " << printable(cfg_.clean(e.what())) << "\n";
+                        continue;
+                    }
+                }
             }
             auto result = turn(input, swarm, continuing);
             if (!result.at("ok").get<bool>() && !interactive_) code = 1;
@@ -320,9 +337,12 @@ int Corps::run() {
             auto message = cfg_.clean(e.what());
             bool cancelled = interrupted || terminating;
             close_pending(actor_);
-            log_->repair();
-            reply_pending("未完成。" + message);
-            log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+            try {
+                log_->repair();
+                reply_pending("未完成。" + message);
+                log_->append("turn_error", {{"reason", message}, {"cancelled", cancelled}});
+            } catch (...) {
+            }
             std::cerr << "kilncode: " << printable(message) << "\n";
             meta_["last_error"] = clip(message, 600);
             meta_["tool"] = "";

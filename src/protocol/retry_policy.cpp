@@ -5,8 +5,7 @@
 namespace kilncode {
 Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json& body,
                     const Pump& pump, const TextSink& delta, const Emitter& on_retry) {
-    auto io = cfg.wire(profile);
-    io.pump = pump;
+    auto io = cfg.wire(profile, pump);
     int delay = std::min(cfg.base_delay, cfg.max_delay);
     for (int attempt = 1;; ++attempt) {
         std::string pending;
@@ -15,8 +14,7 @@ Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json
             pending = cfg.clean(std::move(pending));
             // A key can straddle two SSE frames. Never render a possible prefix.
             size_t hold = 0;
-            for (const auto& [var, secret] : cfg.secrets) {
-                if (secret.empty()) continue;
+            for (const auto& secret : cfg.secret_values) {
                 auto n = std::min(secret.size() - 1, pending.size());
                 while (n > hold && !pending.ends_with(std::string_view(secret).substr(0, n)))
                     --n;

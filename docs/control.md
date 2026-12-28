@@ -15,6 +15,8 @@
 | 声明、取消防区 | `/claim src/* include/*`、`/claim -` | `kilncode status ci` 可查看 |
 | 共享简报 | `/post 制品格式已确定`、`/board` | 使用 `blackboard_post` 工具 |
 | 调度控制 | `/pause [代号]`、`/resume [代号]`、`/abort 代号` | 通过 `rpc` 发送 `control` |
+| 账本与回滚 | `/journal [代号]`、`/rollback [轮次]` | `kilncode journal [代号]`、`kilncode rollback 代号 [轮次]` |
+| 插件与清理 | `/forge 哈希 插件名`、`/clean [代号]` | `kilncode forge 哈希 插件名`、`kilncode clean [代号]` |
 
 `/status`、`/corps` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信绑定原任务。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
 

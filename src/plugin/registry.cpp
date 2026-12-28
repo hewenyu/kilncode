@@ -16,7 +16,9 @@ void Registry::reload() {
         if (!fs::exists(dir)) continue;
         std::set<std::string> in_layer;
         for (auto& entry : fs::directory_iterator(dir)) {
-            if (entry.is_symlink() || !entry.is_directory()) continue;
+            if (entry.is_symlink() || !entry.is_directory() ||
+                entry.path().filename().string().starts_with('.'))
+                continue;
             auto file = entry.path() / "plugin.json";
             if (!fs::exists(file)) continue;
             Plugin plugin;
@@ -78,6 +80,12 @@ const Json* Registry::find(const std::string& name, const std::string& kind) con
     return &it->second.manifest;
 }
 
+const Json* Registry::find_any(const std::string& name) const {
+    auto it = items_.find(name);
+    if (it == items_.end()) return nullptr;
+    return &it->second.manifest;
+}
+
 bool Registry::global(const std::string& name) const {
     auto it = items_.find(name);
     return it != items_.end() && !it->second.local;
@@ -128,6 +136,14 @@ void Registry::reap() {
         if (Clock::now() - item.last >= std::chrono::seconds(idle)) item.daemon.reset();
     }
 }
+void Registry::detach_in_child() noexcept {
+    for (auto& [name, item] : items_) {
+        if (item.daemon) {
+            item.daemon->detach_in_fork();
+            item.daemon.reset();
+        }
+    }
+}
 Result Registry::invoke(const std::string& name, const Json& args, const Pump& pump) {
     auto& item = items_.at(name);
     auto& m = item.manifest;
@@ -140,6 +156,7 @@ Result Registry::invoke(const std::string& name, const Json& args, const Pump& p
                  {"id", ++serial_},
                  {"method", m.value("method", name)},
                  {"params", args}};
+    if (item.daemon && !item.daemon->alive()) item.daemon.reset();
     if (!item.daemon) item.daemon = std::make_unique<Child>(argv, false);
     item.busy = true;
     try {
