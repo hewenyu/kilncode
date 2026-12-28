@@ -47,17 +47,6 @@ std::string normalize_glob(std::string glob) {
         glob.pop_back();
     return glob;
 }
-std::string rollback_path_key(const std::string& p) {
-#ifdef __APPLE__
-    return lower_ascii(p);
-#else
-    return p;
-#endif
-}
-bool owner_overlaps(const std::string& a, const std::string& b) {
-    if (a.empty() || b.empty()) return false;
-    return a == b || a.starts_with(b + "/") || b.starts_with(a + "/");
-}
 Fd lock_file_uninterruptible(const fs::path& path) {
     Fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (!fd) system_error("open lock " + path.string());
@@ -68,18 +57,15 @@ Fd lock_file_uninterruptible(const fs::path& path) {
     return fd;
 }
 struct PreserveSignals {
-    bool active;
     sig_atomic_t saved_int = 0;
     sig_atomic_t saved_term = 0;
-    explicit PreserveSignals(bool enable) : active(enable) {
-        if (!active) return;
+    PreserveSignals() {
         saved_int = interrupted;
         saved_term = terminating;
         interrupted = 0;
         terminating = 0;
     }
     ~PreserveSignals() {
-        if (!active) return;
         if (saved_int) interrupted = saved_int;
         if (saved_term) terminating = saved_term;
     }
@@ -164,49 +150,98 @@ bool belongs(const Json& row, const std::string& owner, const std::string& sessi
     return actor == owner || actor.starts_with(owner + "/");
 }
 
-// journal.lock serializes managed replacements. One pending row suffices even
-// when many actors share the workspace. Recovery never writes workspace files.
+// Read-only classification. A pending managed intent can represent either
+// side of an atomic replacement, and must never replay the filesystem write.
+bool pending_applied(const Paths& paths, const Json& row) {
+    Files files(paths.root, paths.home);
+    auto path = files.checked(row.at("path").get<std::string>());
+    std::string hash;
+    unsigned mode = 0644;
+    struct stat st{};
+    try {
+        auto text = files.load(path, &st);
+        hash = sha256(text);
+        mode = st.st_mode & 0777;
+    } catch (const std::system_error& e) {
+        if (e.code().value() == ENOENT) {
+            // Absent file.
+        } else if (e.code().value() == ELOOP || e.code().value() == EISDIR) {
+            hash = "non-regular";
+        } else {
+            throw;
+        }
+    } catch (const Error& e) {
+        if (std::string_view(e.what()) == "expected a regular file")
+            hash = "non-regular";
+        else
+            throw;
+    }
+    if (row.at("after_hash") == hash && row.at("after_mode") == mode) return true;
+    if (row.at("before_hash") == hash && row.at("before_mode") == mode) return false;
+    throw Error("pending change conflicts with current file: " + path.string());
+}
+
+// Caller holds journal.lock. Skip any committed prefix after a crash in repair.
 void recover_pending(const Paths& paths) {
     const auto pending = paths.space / "file_journal.pending";
     if (!fs::exists(pending)) return;
     auto intent = load_json(pending);
-    auto& row = intent.at("change");
     auto offset = intent.at("offset").get<uint64_t>();
     const auto journal = paths.space / "file_journal.jsonl";
     if (complete_lines_size(journal) < offset) throw Error("pending journal prefix is missing");
-    auto committed = lines(journal, offset, 1);
-    if (!committed.empty()) {
-        if (committed.front() != row) throw Error("pending journal offset has another record");
-    } else {
-        Files files(paths.root, paths.home);
-        auto path = files.checked(row.at("path").get<std::string>());
-        std::string hash;
-        unsigned mode = 0644;
-        struct stat st{};
-        try {
-            auto text = files.load(path, &st);
-            hash = sha256(text);
-            mode = st.st_mode & 0777;
-        } catch (const std::system_error& e) {
-            if (e.code().value() == ENOENT) {
-                // Absent file.
-            } else if (e.code().value() == ELOOP || e.code().value() == EISDIR) {
-                hash = "non-regular";
-            } else {
-                throw;
+    const auto staged = paths.space / "file_journal.pending.objects";
+    const auto batch = paths.space / "file_journal.pending.jsonl";
+    std::set<std::string> staged_hashes;
+    if (intent.contains("scan_count")) {
+        // Scans record observations of completed writes, never unexecuted intents.
+        // Read bounded batches so neither the JSON object cap nor memory usage
+        // depends on the total number of scanned changes.
+        auto remaining = intent.at("scan_count").get<size_t>();
+        uint64_t cursor = 0;
+        bool appending = false;
+        while (remaining) {
+            auto changes = lines(batch, cursor, std::min<size_t>(remaining, 64));
+            if (changes.empty()) throw Error("pending scan is incomplete");
+            auto committed = appending ? Json::array() : lines(journal, offset, changes.size());
+            for (size_t i = 0; i < changes.size(); ++i) {
+                auto& row = changes[i];
+                if (row.erase("staged_objects")) {
+                    for (auto key : {"before_hash", "after_hash"}) {
+                        auto hash = row.at(key).get<std::string>();
+                        if (hash.empty() || !staged_hashes.insert(hash).second) continue;
+                        if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != hash.npos)
+                            throw Error("invalid pending archive hash");
+                        Version v{hash, slurp(staged / hash)};
+                        if (sha256(v.text) != hash) throw Error("damaged pending archive");
+                        keep(paths.space / "objects", v);
+                    }
+                }
+                if (i < committed.size()) {
+                    if (committed[i] != row) throw Error("pending scan prefix mismatch");
+                } else {
+                    appending = true;
+                    append_line(journal, row, true);
+                }
             }
-        } catch (const Error& e) {
-            if (std::string_view(e.what()) == "expected a regular file")
-                hash = "non-regular";
-            else
-                throw;
+            remaining -= changes.size();
         }
-        if (row.at("after_hash") == hash && row.at("after_mode") == mode)
+    } else {
+        auto& row = intent.at("change");
+        auto committed = lines(journal, offset, 1);
+        if (!committed.empty()) {
+            if (committed.front() != row) throw Error("pending journal offset has another record");
+        } else if (pending_applied(paths, row)) {
             append_line(journal, row, true);
-        else if (row.at("before_hash") != hash || row.at("before_mode") != mode)
-            throw Error("pending change conflicts with current file: " + path.string());
+        }
     }
     fs::remove(pending);
+    if (intent.contains("scan_count")) {
+        sync_parent(pending);
+        std::error_code ec;
+        fs::remove(batch, ec);
+        for (const auto& hash : staged_hashes) fs::remove(staged / hash, ec);
+        fs::remove(staged, ec);
+    }
 }
 
 bool skip_dir_or_file(std::string_view name) {
@@ -290,10 +325,30 @@ Version Harness::snapshot(const std::string& path, bool text_only) const {
     struct stat st{};
     Version v;
     try {
-        if (text_only)
+        if (text_only) {
             v.text = files_.load(path, &st);
-        else
-            v.text = files_.load_raw(path, 64 * 1024 * 1024, &st);
+            v.hash = sha256(v.text);
+        } else {
+            // Hash all bytes, but never retain binary/oversized buffers in the scan maps.
+            v.hash = sha256_chunks([&](const TextSink& digest) {
+                auto consume = [&](std::string_view chunk) {
+                    digest(chunk);
+                    if (!v.stored) return;
+                    if (st.st_size > 1024 * 1024 || v.text.size() + chunk.size() > 1024 * 1024 ||
+                        chunk.find('\0') != chunk.npos) {
+                        v.stored = false;
+                        std::string().swap(v.text);
+                    } else {
+                        v.text += chunk;
+                    }
+                };
+                files_.read_chunks(path, 64 * 1024 * 1024, consume, &st);
+            });
+            if (v.stored && cfg_.clean(v.text) != v.text) {
+                v.stored = false;
+                std::string().swap(v.text);
+            }
+        }
     } catch (const std::system_error& e) {
         if (e.code().value() == ENOENT) return {};
         throw;
@@ -303,16 +358,10 @@ Version Harness::snapshot(const std::string& path, bool text_only) const {
     v.ctime = ctime_ns(st);
     v.ino = static_cast<uint64_t>(st.st_ino);
     v.size = static_cast<uint64_t>(st.st_size);
-    if (!text_only) {
-        v.stored = v.text.size() <= 1024 * 1024 && v.text.find('\0') == v.text.npos &&
-                   cfg_.clean(v.text) == v.text;
-    }
-    v.hash = sha256(v.text);
-    if (!v.stored) v.text.clear();
     return v;
 }
 
-std::string Harness::read(const Json& args) {
+Result Harness::read(const Json& args) {
     auto raw = args.at("path").get<std::string>();
     if (raw.find_first_of("\r\n") != raw.npos) throw Error("expected a relative file path");
     auto rel_path = files_.checked(raw);
@@ -356,7 +405,7 @@ std::string Harness::read(const Json& args) {
             listing += d + "\n";
         for (const auto& f : items)
             listing += f + "\n";
-        return listing.empty() ? "(empty directory)" : Files::numbered(listing, args);
+        return {listing.empty() ? "(empty directory)" : Files::numbered(listing, args)};
     }
     auto path = rel_path.string();
     if (path == ".") throw Error("expected a relative file path");
@@ -374,14 +423,14 @@ std::string Harness::read(const Json& args) {
         static_cast<uint64_t>(after_st.st_size) != v.size)
         throw Error("file changed while reading; retry read_file");
     remember_seen(path, std::move(v));
-    return text;
+    return {std::move(text), "ok", false, {{"read_file", true}}};
 }
 
 std::string Harness::conflict(const std::string& path, const Version& a, const Version& b) const {
     auto history = lines(cfg_.paths.space / "file_journal.jsonl");
     std::string who = "external/unknown";
     for (auto it = history.rbegin(); it != history.rend(); ++it) {
-        if (it->at("path") != path) continue;
+        if (it->at("path") != path || it->contains("precedes_offset")) continue;
         if (it->at("after_hash") == b.hash) who = it->at("actor");
         break;
     }
@@ -394,10 +443,6 @@ Json Harness::prepare(const std::string& path, const Version& a, const Version& 
                       const std::string& via) const {
     const bool can_undo =
         a.stored && b.stored && cfg_.clean(a.text) == a.text && cfg_.clean(b.text) == b.text;
-    if (can_undo) {
-        keep(cfg_.paths.space / "objects", a);
-        keep(cfg_.paths.space / "objects", b);
-    }
     auto clean = [this](std::string s) { return cfg_.clean(std::move(s)); };
     Json row = {{"actor", actor_},
                 {"session_id", session_id},
@@ -413,17 +458,6 @@ Json Harness::prepare(const std::string& path, const Version& a, const Version& 
                 {"reversible", can_undo}};
     cfg_.scrub(row);
     return row;
-}
-
-void Harness::journal(const std::string& path, const Version& a, const Version& b,
-                      const std::string& via, std::vector<Json>* emitted) {
-    if (a.hash != "unknown" && a.hash == b.hash && a.mode == b.mode) return;
-    auto row = prepare(path, a, b, via);
-    append_line(cfg_.paths.space / "file_journal.jsonl", row);
-    if (emitted)
-        emitted->push_back(std::move(row));
-    else if (mutation)
-        mutation(row);
 }
 
 Result Harness::replace(const std::string& path, const Version& before, const Version& after,
@@ -448,6 +482,10 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
     }
     // Archive and persist the intended change before touching the working file.
     auto row = prepare(path, before, target, via);
+    if (row.at("reversible").get<bool>()) {
+        keep(cfg_.paths.space / "objects", before);
+        keep(cfg_.paths.space / "objects", target);
+    }
     if (rolled_back_turn) {
         row["rolled_back_turn"] = rolled_back_turn;
         row["rolled_back_owner"] = rolled_back_owner;
@@ -624,8 +662,8 @@ Changes Harness::scan(std::map<fs::path, bool>& nonfiles, const Changes* prev,
                 found->second.size == static_cast<uint64_t>(st.st_size) &&
                 found->second.mode == (st.st_mode & 0777) && mt < safe_cutoff_ns &&
                 ct < safe_cutoff_ns) {
-                v = found->second;
-                v.text.clear();
+                const auto& old = found->second;
+                v = {old.hash, {}, mt, ct, old.ino, old.size, old.mode, false};
                 unchanged_from_prev = true;
             }
         }
@@ -649,7 +687,8 @@ Changes Harness::scan(std::map<fs::path, bool>& nonfiles, const Changes* prev,
             auto found = prev->find(rel);
             if (found != prev->end() && found->second.hash == v.hash &&
                 found->second.mode == v.mode && found->second.size == v.size) {
-                v.text.clear();
+                v.stored = false;
+                std::string().swap(v.text);
                 unchanged_from_prev = true;
             }
         }
@@ -658,7 +697,7 @@ Changes Harness::scan(std::map<fs::path, bool>& nonfiles, const Changes* prev,
                 stored += v.text.size();
             else {
                 v.stored = false;
-                v.text.clear();
+                std::string().swap(v.text);
             }
         }
         changes.emplace(rel, std::move(v));
@@ -691,27 +730,66 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
         } catch (...) {
             failure = std::current_exception();
         }
-        {
-            // When cancelled/failed, acquire journal.lock uninterruptibly and temporarily
-            // mask signal flags during short attribution so disk side effects are never dropped
-            // under lock contention, then restore flags before rethrowing failure.
-            PreserveSignals preserve(failure != nullptr);
-            auto jlock = failure
-                             ? lock_file_uninterruptible(cfg_.paths.run / "leases" / "journal.lock")
-                             : lock_file(cfg_.paths.run / "leases" / "journal.lock", LOCK_EX, pump);
-            recover_pending(cfg_.paths);
-            auto concurrent_rows = lines(journal_path, journal_offset);
-            std::map<std::string, std::pair<std::string, unsigned>> concurrent;
-            for (const auto& row : concurrent_rows) {
-                if (row.value("unchanged", false)) continue;
-                auto p = row.value("path", std::string{});
-                if (p.empty()) continue;
-                concurrent[p] = {row.value("after_hash", std::string{}),
-                                 row.value("after_mode", 0644U)};
-                // Do not trust prev metadata cache for paths written concurrently during invoke().
-                before.erase(p);
+        try {
+            const auto lock_path = cfg_.paths.run / "leases" / "journal.lock";
+            Fd jlock;
+            // Even a successful invoke may be cancelled during the following lock
+            // wait. Keep servicing control until cancelled, then finish attribution.
+            if (!failure) {
+                try {
+                    jlock = lock_file(lock_path, LOCK_EX, pump);
+                } catch (const Cancelled&) {
+                    failure = std::current_exception();
+                }
             }
-            auto after = scan(nonfiles, &before, prev_scan_wall_ns);
+            if (!jlock) jlock = lock_file_uninterruptible(lock_path);
+            PreserveSignals preserve;
+            recover_pending(cfg_.paths);
+            auto concurrent_rows = lines_with_offsets(journal_path, journal_offset);
+            Fd pending;
+            uint64_t pending_start = 0;
+            size_t deferred = 0;
+            auto record = [&](const std::string& path, const Version& a, const Version& b,
+                              uint64_t precedes = 0) {
+                if (a.hash != "unknown" && a.hash == b.hash && a.mode == b.mode) return;
+                auto row = prepare(path, a, b, name);
+                if (precedes) row["precedes_offset"] = precedes;
+                bool archived = false;
+                try {
+                    if (row.at("reversible").get<bool>()) {
+                        keep(cfg_.paths.space / "objects", a);
+                        keep(cfg_.paths.space / "objects", b);
+                    }
+                    archived = true;
+                    if (!pending) {
+                        append_line(journal_path, row);
+                        emitted.push_back(std::move(row));
+                        return;
+                    }
+                } catch (const std::exception& e) {
+                    if (!pending) {
+                        result = {"Files changed, journal pending at " + path + ": " + e.what() +
+                                  ". Inspect changes and run kilncode journal --repair; do not repeat.",
+                                  "error", true};
+                        pending_start = complete_lines_size(journal_path);
+                        auto batch = cfg_.paths.space / "file_journal.pending.jsonl";
+                        pending = Fd(open(batch.c_str(), O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC |
+                                                            O_WRONLY, 0600));
+                        if (!pending) system_error("stage pending changes");
+                    }
+                }
+                // A failed append must not reorder the rest of the batch. Save
+                // clean text only for versions whose archive write actually failed.
+                if (!archived) {
+                    const auto staged = cfg_.paths.space / "file_journal.pending.objects";
+                    private_dir(staged);
+                    keep(staged, a);
+                    keep(staged, b);
+                    row["staged_objects"] = true;
+                }
+                write_all(pending.get(), dump(row) + "\n");
+                ++deferred;
+            };
             auto missing = [&](const std::string& key) {
                 Version v;
                 for (fs::path p = key; p.has_filename(); p = p.parent_path()) {
@@ -724,33 +802,62 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
                 }
                 return v;
             };
-            for (auto& [key, old] : before) {
+            // Each managed change splits the scan interval. Account for a
+            // preceding external write before advancing to the managed after-image.
+            using State = std::pair<std::string, unsigned>;
+            std::map<std::string, State> concurrent;
+            auto archived = [&](const State& v) {
+                return load_archived_version(cfg_.paths, v.first, v.second);
+            };
+            for (const auto& [row, through] : concurrent_rows) {
+                if (row.value("unchanged", false)) continue;
+                auto key = row.at("path").get<std::string>();
+                if (has_skipped_component(key)) continue;
+                State prior{row.at("before_hash"), row.at("before_mode")};
+                auto prev = concurrent.find(key);
+                if (prev != concurrent.end()) {
+                    if (prev->second != prior)
+                        record(key, archived(prev->second), archived(prior), through);
+                } else {
+                    auto first = before.extract(key);
+                    const auto& old = first.empty() ? missing(key) : std::move(first.mapped());
+                    if (old.hash != prior.first || old.mode != prior.second)
+                        record(key, old, archived(prior), through);
+                }
+                concurrent[key] = {row.at("after_hash"), row.at("after_mode")};
+            }
+            auto after = scan(nonfiles, &before, prev_scan_wall_ns);
+            for (const auto& [key, old] : before) {
                 auto it = after.find(key);
                 if (it == after.end()) {
-                    journal(key, old, missing(key), name, &emitted);
+                    record(key, old, missing(key));
                 } else if (!old.same(it->second) || old.mode != it->second.mode ||
                            old.size != it->second.size) {
-                    journal(key, old, it->second, name, &emitted);
+                    record(key, old, it->second);
                 }
             }
-            for (auto& [key, now] : after) {
+            for (const auto& [key, now] : after) {
                 auto cit = concurrent.find(key);
                 if (cit != concurrent.end()) {
-                    if (cit->second.first == now.hash && cit->second.second == now.mode) continue;
-                    const auto& [hash, mode] = cit->second;
-                    journal(key, load_archived_version(cfg_.paths, hash, mode), now, name,
-                            &emitted);
-                    continue;
-                }
-                if (!before.contains(key)) journal(key, missing(key), now, name, &emitted);
-            }
-            for (auto& [key, state] : concurrent) {
-                if (!state.first.empty() && !after.contains(key)) {
-                    if (has_skipped_component(key)) continue;
-                    journal(key, load_archived_version(cfg_.paths, state.first, state.second),
-                            missing(key), name, &emitted);
+                    if (cit->second.first != now.hash || cit->second.second != now.mode)
+                        record(key, archived(cit->second), now);
+                } else if (!before.contains(key)) {
+                    record(key, missing(key), now);
                 }
             }
+            for (const auto& [key, state] : concurrent)
+                if (!state.first.empty() && !after.contains(key))
+                    record(key, archived(state), missing(key));
+            if (pending) {
+                if (fsync(pending.get()) < 0) system_error("sync pending changes");
+                atomic_json(cfg_.paths.space / "file_journal.pending",
+                            {{"offset", pending_start}, {"scan_count", deferred}}, true);
+            }
+        } catch (const std::exception& e) {
+            // The external operation ran. A failed post-scan cannot certify zero
+            // writes. Still publish the committed prefix after releasing both locks.
+            result = {std::string("External operation ran; changes need manual review: ") + e.what(),
+                      "error", true, {{"attribution", "unknown"}}};
         }
     }
     if (mutation) {
@@ -765,22 +872,43 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
             }
         }
     }
-    if (failure) std::rethrow_exception(failure);
+    if (failure) {
+        try {
+            std::rethrow_exception(failure);
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception& e) {
+            // A malformed plugin reply can coincide with a failed first archive.
+            // Without a committed prefix the dispatcher cannot infer that write.
+            if (!result.changed) throw;
+            result.content += "\nTool error: " + std::string(e.what());
+        }
+    }
     return result;
 }
 
+void repair_journal(const Paths& p) {
+    if (!fs::exists(p.space / "file_journal.pending")) return;
+    auto lock = lock_file(p.run / "leases" / "journal.lock", LOCK_EX);
+    recover_pending(p);
+}
+
 Json journal_view(const Paths& p, const std::string& owner, size_t limit) {
-    if (fs::exists(p.space / "file_journal.pending")) {
+    auto session = owner.empty() ? std::string{} : current_session(p, owner);
+    auto rows = lines(p.space / "file_journal.jsonl", LineLock::TryShared);
+    // Only CLI journal needs disk triage. Never wait for a lock or repair from a query.
+    if (limit == SIZE_MAX && fs::exists(p.space / "file_journal.pending")) {
         try {
-            auto jlock = lock_file(p.run / "leases" / "journal.lock", LOCK_EX | LOCK_NB);
-            if (jlock) recover_pending(p);
+            auto intent = load_json(p.space / "file_journal.pending");
+            if (intent.contains("change") && (rows.empty() || rows.back() != intent["change"]))
+                pending_applied(p, intent.at("change"));
+            if (!intent.empty())
+                std::cerr << "kilncode: journal pending; run kilncode journal --repair\n";
         } catch (const std::exception& e) {
             std::cerr << "kilncode: warning: pending journal conflict (" << printable(e.what())
                       << "); showing committed entries\n";
         }
     }
-    auto session = owner.empty() ? std::string{} : current_session(p, owner);
-    auto rows = lines(p.space / "file_journal.jsonl");
     Json filtered = Json::array();
     for (auto it = rows.rbegin(); it != rows.rend() && filtered.size() < limit; ++it)
         if (belongs(*it, owner, session)) filtered.push_back(*it);
@@ -807,47 +935,59 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
         if (session.empty() || (!session_id.empty() && session_id != session))
             throw Error("cannot verify session for " + owner + "; inspect kilncode journal --json");
         session_id = session;
-        auto rows = lines(cfg_.paths.space / "file_journal.jsonl");
-        // Each committed rollback row completes exactly one path. A retry after
-        // an interruption must neither overwrite that path nor skip its siblings.
-        std::map<uint64_t, std::set<std::string>> undone;
-        for (const auto& row : rows) {
-            if (row.value("session_id", "") == session &&
-                owner_overlaps(row.value("rolled_back_owner", ""), owner)) {
-                undone[row.at("rolled_back_turn").get<uint64_t>()].insert(
-                    rollback_path_key(row.at("path").get<std::string>()));
+        uint64_t offset = 0;
+        auto rows = lines_with_offsets(cfg_.paths.space / "file_journal.jsonl", offset);
+        // Walk backwards so a marker covers only *earlier* writes by its own
+        // owner (and descendants). A worker never consumes its parent's edits.
+        std::map<std::pair<uint64_t, std::string>, std::set<std::string>> undone;
+        bool already_undone = false;
+        std::vector<std::pair<uint64_t, const Json*>> targets;
+        for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+            const auto& [row, through] = *it;
+            if (row.value("session_id", "") != session) continue;
+            auto raw_path = row.at("path").get<std::string>();
+            if (row.contains("rolled_back_turn")) {
+                auto target = row.at("rolled_back_turn").get<uint64_t>();
+                undone[{target, raw_path}].insert(row.at("rolled_back_owner").get<std::string>());
+                continue;
             }
+            if (!belongs(row, owner, session)) continue;
+            auto candidate = row.at("turn_id").get<uint64_t>();
+            if (!candidate || (turn && candidate != turn)) continue;
+            auto done = undone.find({candidate, raw_path});
+            if (done != undone.end() &&
+                std::any_of(done->second.begin(), done->second.end(),
+                            [&](const auto& who) { return belongs(row, who, session); })) {
+                already_undone = true;
+                continue;
+            }
+            if (!turn) turn = candidate;
+            // End offsets are unique. A late scan gap must replay immediately
+            // before the managed write whose before-image revealed that gap.
+            targets.emplace_back(row.value("precedes_offset", through + 1), &row);
         }
+        std::sort(targets.begin(), targets.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
         struct Entry {
             std::string path;
             Version original;
             Version target;
         };
         std::map<std::string, Entry> entries;
-        for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
-            if (!belongs(*it, owner, session) || it->contains("rolled_back_turn")) continue;
-            auto candidate = it->at("turn_id").get<uint64_t>();
-            if (!candidate || (turn && candidate != turn)) continue;
-            auto raw_path = it->at("path").get<std::string>();
-            auto key = rollback_path_key(raw_path);
-            auto done = undone.find(candidate);
-            if (done != undone.end() && done->second.contains(key)) continue;
-            if (!turn) turn = candidate;
-            auto path = checked(raw_path);
-            key = rollback_path_key(path);
-            if (done != undone.end() && done->second.contains(key)) continue;
-            if (!it->at("reversible").get<bool>()) throw Error("entry is not reversible: " + path);
-            auto entry_it = entries.find(key);
+        for (const auto& [position, row] : targets) {
+            auto path = checked(row->at("path").get<std::string>());
+            if (!row->at("reversible").get<bool>()) throw Error("entry is not reversible: " + path);
+            auto entry_it = entries.find(path);
             if (entry_it == entries.end()) {
                 auto snap = snapshot(path, true);
-                entry_it = entries.emplace(key, Entry{path, snap, snap}).first;
+                entry_it = entries.emplace(path, Entry{path, snap, snap}).first;
             }
             auto& current = entry_it->second.target;
-            if (it->at("after_hash") != current.hash || it->at("after_mode") != current.mode)
+            if (row->at("after_hash") != current.hash || row->at("after_mode") != current.mode)
                 throw Error("rollback CAS conflict: " + path + " was changed by another operation");
             Version version;
-            version.hash = it->at("before_hash");
-            version.mode = it->at("before_mode");
+            version.hash = row->at("before_hash");
+            version.mode = row->at("before_mode");
             if (version.present()) {
                 if (version.hash.size() != 64 ||
                     version.hash.find_first_not_of("0123456789abcdef") != version.hash.npos)
@@ -860,7 +1000,7 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
         }
         if (!turn) throw Error("no reversible turns remaining for " + owner);
         if (entries.empty()) {
-            if (undone.contains(turn)) throw Error("turn already rolled back");
+            if (already_undone) throw Error("turn already rolled back");
             throw Error("turn not found in file journal");
         }
         target_count = entries.size();

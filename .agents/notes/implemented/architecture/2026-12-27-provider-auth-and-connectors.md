@@ -9,7 +9,7 @@ Touches: src/core/**, src/protocol/**, config/defaults.json, docs/configuration.
 
 ## Decision
 
-在 `src/protocol/auth.{hpp,cpp}` 引入 `AuthSpec`、`AuthContext` 与 `register_auth_provider(kind, resolver)` 注册表，将鉴权逻辑从 `http_sse_client.cpp` 中解耦。首批内置三种认证模式：`api_key`（支持 `api_key_envs` 优先级回退、`bearer` / `x-api-key` / 自定义 `header` / `query` / `none`、静态 `headers` 与密钥 `header_envs`）、`none`（本地匿名服务）和 `sprite_connector`（支持 Sprites 2 内网网关 `http://sprite.internal/v1/gateway`、Sprites 1 网关 `https://api.sprites.dev/v1/gateway` 以及 `/list` 自动发现）。默认配置保留 `KILNCODE_API_KEY` 为首选，未设置时自动回退至 `ANTHROPIC_AUTH_TOKEN`；显式置空 `KILNCODE_API_KEY=""` 仍严格报错，不触发静默回退。同时补充 OpenAI Responses `include: ["reasoning.encrypted_content"]`、推理输出上限抬升、空闲流超时和日志半写回滚。
+在 `src/protocol/auth.{hpp,cpp}` 引入 `AuthSpec`、`AuthContext` 与 `register_auth_provider(kind, resolver)` 注册表，将鉴权逻辑从 `http_sse_client.cpp` 中解耦。首批内置三种认证模式：`api_key`（支持 `api_key_envs` 优先级回退、`bearer` / `x-api-key` / 自定义 `header` / `query` / `none`、静态 `headers` 与密钥 `header_envs`）、`none`（本地匿名服务）和 `sprite_connector`（支持 Sprites 2 内网网关 `http://sprite.internal/v1/gateway`、Sprites 1 网关 `https://api.sprites.dev/v1/gateway` 以及 `/list` 自动发现）。默认配置保留 `KILNCODE_API_KEY` 为首选，未显式配置端点或认证时，内置默认端点不会回退至 `ANTHROPIC_AUTH_TOKEN`。回退条件见[后续修订](2026-12-27-v1-hardening-and-stack-reconciliation.md)与[配置说明](../../../../docs/configuration.md)；显式置空 `KILNCODE_API_KEY=""` 仍严格报错，不触发静默回退。同时补充 OpenAI Responses `include: ["reasoning.encrypted_content"]`、推理输出上限抬升、空闲流超时和日志半写回滚。
 
 同一次推理的自动发现和模型请求共用五次尝试。发现成功后复用选定的网关地址，下一次推理重新解析。配置错误及用户中断直接返回。非交互命令只在本轮完成且没有后续工具调用时输出最终答复，交互订阅通过 `text_delta.attempt` 和 `upstream_retry` 区分草稿。
 

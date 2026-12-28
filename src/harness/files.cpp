@@ -88,7 +88,8 @@ fs::path Files::checked(std::string_view name) const {
     return relative.empty() ? fs::path(".") : relative;
 }
 
-std::string Files::load_raw(const fs::path& path, size_t cap, struct stat* out_stat) const {
+void Files::read_chunks(const fs::path& path, size_t cap, const TextSink& consume,
+                        struct stat* out_stat) const {
     auto dir = open_dir(path.parent_path());
     Fd file(
         openat(dir.get(), path.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
@@ -97,22 +98,23 @@ std::string Files::load_raw(const fs::path& path, size_t cap, struct stat* out_s
     if (fstat(file.get(), &info) < 0) system_error("stat");
     if (!S_ISREG(info.st_mode)) throw Error("expected a regular file");
     if (info.st_size > static_cast<off_t>(cap)) throw Error("file exceeds limit");
-    std::array<char, 8192> buf;
-    std::string text;
+    if (out_stat) *out_stat = info;
+    std::array<char, 65536> buf;
+    size_t total = 0;
     for (;;) {
         auto n = ::read(file.get(), buf.data(), buf.size());
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) system_error("read");
         if (!n) break;
-        text.append(buf.data(), static_cast<size_t>(n));
-        if (text.size() > cap) throw Error("file exceeds limit");
+        total += static_cast<size_t>(n);
+        if (total > cap) throw Error("file exceeds limit");
+        consume(std::string_view(buf.data(), static_cast<size_t>(n)));
     }
-    if (out_stat) *out_stat = info;
-    return text;
 }
 
 std::string Files::load(const fs::path& path, struct stat* out_stat) const {
-    auto text = load_raw(path, file_limit, out_stat);
+    std::string text;
+    read_chunks(path, file_limit, [&](std::string_view chunk) { text += chunk; }, out_stat);
     if (text.find('\0') != text.npos) throw Error("binary file");
     return text;
 }

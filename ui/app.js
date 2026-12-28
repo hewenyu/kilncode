@@ -70,6 +70,7 @@ let frameId, feedKey, lastLogKey = "", activeDialog, activeToast, lastLog = null
 let pollTimer = null, refreshDebounceTimer = null, authFailed = false, reviewCursor = 0;
 const sseChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kiln-events:" + location.host) : null;
 const dismissed = new Set(), events = new Map(), deltas = new Map(), drafts = new Map(), busyActions = new Map();
+const sessionKey = c => JSON.stringify([c.corps_id, c.session_id]);
 const current = () => corps.find(r => r.corps_id === selected);
 const visible = () => corps.filter(c => scope === "all" || c.root === root);
 const byRecent = (a,b) => Number(b.online) - Number(a.online) || (b.updated_ms - a.updated_ms);
@@ -123,7 +124,8 @@ async function request(url, data) {
   if (!res.ok || json.ok === false) throw Error(json.error || "操作失败");
   return json;
 }
-const rpc = (id, op, data = {}) => request("/api/corps/" + encodeURIComponent(id), {op, ...data});
+const rpc = (c, op, data = {}) => request("/api/corps/" + encodeURIComponent(c.corps_id),
+  {op, ...data, target_session_id:c.session_id});
 function setHTML(el, html) {
   if (el && el._content !== html) { el.innerHTML = html; el._content = html; }
 }
@@ -182,10 +184,10 @@ function overview() {
 }
 function frame(c) {
   $("#view")._content = undefined;
-  frameId = selected;
+  frameId = sessionKey(c);
   feedKey = lastFeed = lastLogKey = "";
   lastLog = null;
-  const draft = drafts.get(selected) || {};
+  const draft = drafts.get(frameId) || {};
   $("#view").innerHTML = `<div id="title"></div><div id="alerts"></div>
     <div class="layout">
       <div class="stack">
@@ -215,7 +217,7 @@ function frame(c) {
 function renderTitle(c) {
   setHTML($("#crumbs"), `${icon("folder",16)}<span title="${esc(c.root)}" class="clip">${esc(basename(c.root))}</span>
     <b>/</b><strong class="clip">${esc(c.corps_id)}</strong>`);
-  const busy = busyActions.get(c.corps_id);
+  const busy = busyActions.get(sessionKey(c));
   const actBtn = (act, glyph, text, cls = "") =>
     `<button data-action="${act}" class="btn ${cls}" ${busy === act ? "disabled" : ""}>${icon(glyph,15)}${text}</button>`;
   let actions = "";
@@ -356,7 +358,7 @@ async function feed(c, force = false) {
   }
   feedKey = key;
   try {
-    const data = await rpc(c.corps_id,section);
+    const data = await rpc(c,section);
     if (feedKey!==key || !current()) return;
     lastLog = data;
     drawFeed(current(), data);
@@ -368,10 +370,11 @@ async function feed(c, force = false) {
 }
 function approvals(force, stepNext = false) {
   const dialog = $("#decision");
-  const waiting = corps.flatMap(c => c.pending_approvals.map(req => ({id:c.corps_id,req})));
+  const waiting = corps.flatMap(c => c.pending_approvals.map(req => ({id:c.corps_id,req,target:c})));
   const active = waiting.find(w => w.req.approval_id === activeDialog);
   if (active && dialog.open && !stepNext) return;
   if (dialog.open) dialog.close();
+  dialog._target = undefined;
   activeDialog = undefined;
   let next;
   let peerWaiting = [];
@@ -388,10 +391,10 @@ function approvals(force, stepNext = false) {
     if (next) peerWaiting = waiting.filter(w => w.id === next.id);
   }
   if (!next) return;
-  const {id,req} = next;
+  const {req} = next;
   const pos = Math.max(0, peerWaiting.findIndex(w => w.req.approval_id === req.approval_id));
   activeDialog = req.approval_id;
-  dialog.dataset.id = id;
+  dialog._target = next.target;
   dialog.innerHTML = `<div class="dialog-title"><h2 id="approval-title">${icon("alert",20)}需要你裁决${peerWaiting.length > 1 ? ` (${pos + 1}/${peerWaiting.length})` : ""}</h2>
       <div class="row">${peerWaiting.length > 1 ? '<button class="btn" data-action="next-approval">下一项</button>' : ""}<button class="icon" aria-label="稍后处理" data-action="later">${icon("close")}</button></div></div>
     <div class="alert waiting">${esc(req.audit_reason)}</div>
@@ -414,7 +417,7 @@ function render(force = false) {
   renderList();
   const c = current();
   if (c) {
-    if (frameId !== selected) frame(c);
+    if (frameId !== sessionKey(c)) frame(c);
     renderTitle(c);
     setHTML($("#topology"),graph(c));
     renderRoutes(c);
@@ -458,7 +461,8 @@ async function refresh(force = false) {
     const liveApprovals = new Set(corps.flatMap(c => c.pending_approvals.map(a => a.approval_id)));
     for (const k of events.keys()) if (!liveIds.has(k)) events.delete(k);
     for (const k of deltas.keys()) if (!liveIds.has(k)) deltas.delete(k);
-    for (const k of drafts.keys()) if (!liveIds.has(k)) drafts.delete(k);
+    const liveSessions = new Set(corps.map(sessionKey));
+    for (const k of drafts.keys()) if (!liveSessions.has(k)) drafts.delete(k);
     for (const a of dismissed) if (!liveApprovals.has(a)) dismissed.delete(a);
     if (selected === undefined || (selected !== null && !current())) {
       const first = corps.find(c => c.online && c.root === root) || corps[0];
@@ -606,17 +610,18 @@ document.addEventListener("click", async ev => {
     const buttons = d.querySelectorAll("button");
     buttons.forEach(el => el.disabled = true);
     try {
-      await rpc(d.dataset.id,"resolve_approval",{approval_id:id,decision:verdict,note:$("#note").value});
+      await rpc(d._target,"resolve_approval",{approval_id:id,decision:verdict,note:$("#note").value});
       dismissed.add(id);
-      if (id === activeDialog) d.close();
-      notice("已提交裁决");
+      if (id === activeDialog) {
+        d.close();
+        notice("已提交裁决");
+      }
     } catch (err) {
       if (id === activeDialog) $("#decision-error").textContent = err.message;
       buttons.forEach(el => el.disabled = false);
     }
     return refresh(true);
   }
-  const targetId = selected;
   switch (action) {
     case "refresh": return refresh(true);
     case "inspect": return inspect(c);
@@ -643,23 +648,24 @@ document.addEventListener("click", async ev => {
     case "pause": case "resume": case "resume-history": break;
     default: return;
   }
-  if (!targetId) return;
+  if (!c || frameId !== sessionKey(c)) return;
+  const key = frameId;
   b.disabled = true;
-  busyActions.set(targetId, action);
+  busyActions.set(key, action);
   try {
     if (action === "resume-history") {
-      await rpc(targetId,"resume");
-      notice("已续接历史兵团");
-    } else await rpc(targetId,"control",{action});
-  } catch (err) { notice(err.message); }
-  finally { busyActions.delete(targetId); b.disabled=false; await refresh(true); }
+      await rpc(c,"resume");
+      if (frameId === key) notice("已续接历史兵团");
+    } else await rpc(c,"control",{action});
+  } catch (err) { if (frameId === key) notice(err.message); }
+  finally { busyActions.delete(key); b.disabled=false; await refresh(true); }
 });
 
 $("#decision").addEventListener("cancel", ev => {ev.preventDefault();later();});
 $("#filter").addEventListener("input", renderList);
 document.addEventListener("input", ev => {
   if (ev.target.closest("#composer"))
-    drafts.set(selected, {text:$("#task").value, urgent:$("#urgent").checked});
+    drafts.set(frameId, {text:$("#task").value, urgent:$("#urgent").checked});
 });
 document.addEventListener("keydown", ev => {
   if (ev.key==="Escape") document.body.classList.remove("open");
@@ -673,31 +679,34 @@ document.addEventListener("keydown", ev => {
 });
 document.addEventListener("change", async ev => {
   if (!ev.target.matches("select[data-role]")) return;
-  const targetId = selected;
-  if (!targetId) return;
+  const c = current(), key = frameId;
+  if (!c || key !== sessionKey(c)) return;
   const select = ev.target, {role, field} = select.dataset;
   const op = field==="profile" ? "switch_model" : "set_reasoning";
   const row = select.closest(".route");
   select.disabled = true;
   try {
-    const result = await rpc(targetId,op,{role,[field]:select.value});
-    notice(result.adjusted ? "已自动对齐思考等级 · "+(result.reasoning_level||"无档位") : "配置已更新，将在下一次请求生效");
-  } catch (err) { notice(err.message); }
+    const result = await rpc(c,op,{role,[field]:select.value});
+    if (frameId === key) notice(result.adjusted ? "已自动对齐思考等级 · "+(result.reasoning_level||"无档位") : "配置已更新，将在下一次请求生效");
+  } catch (err) { if (frameId === key) notice(err.message); }
   finally { select.disabled = false; row._content = ""; row._routeSig = ""; await refresh(true); }
 });
 document.addEventListener("submit", async ev => {
   ev.preventDefault();
   if (ev.target.id !== "composer") return;
-  const id = selected, input = $("#task"), urgent = $("#urgent"), content = input.value.trim();
+  const c = current(), key = frameId;
+  if (!c || key !== sessionKey(c) || ev.target !== $("#composer")) return;
+  const id = c.corps_id, input = $("#task"), urgent = $("#urgent"), content = input.value.trim();
   if (!content || input.readOnly) return;
   input.readOnly = true;
   try {
-    await rpc(id,"send_msg",{content,priority:urgent.checked?"urgent":"normal",kind:"instruction"});
-    drafts.delete(id);
+    await rpc(c,"send_msg",{content,priority:urgent.checked?"urgent":"normal",kind:"instruction"});
+    if (drafts.get(key)?.text?.trim() === content) drafts.delete(key);
+    if (frameId !== key || !input.isConnected) return;
     input.value = "";
     urgent.checked = false;
     notice("已发送给 "+id);
-  } catch (err) { notice(err.message); }
+  } catch (err) { if (frameId === key) notice(err.message); }
   finally { input.readOnly = false; }
 });
 refresh();

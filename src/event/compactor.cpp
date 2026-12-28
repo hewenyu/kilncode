@@ -99,12 +99,14 @@ void Log::account(const Json& event) {
     const auto& type = event.at("type");
     const auto& payload = event.at("payload");
     if (type == "session_meta" && payload.value("kind", "") == "setup") {
+        setup_ = payload;
         const auto next = estimate(dump(payload));
         if (reported_tokens_ && next > setup_tokens_) reported_tokens_ += next - setup_tokens_;
         setup_tokens_ = next;
         return;
     }
     if (type == "compaction") {
+        last_anchor_ = event.at("seq").get<size_t>() - 1;
         // Account only for fields compile_request() actually replays to the model.
         size_t total = 0;
         const auto summary = payload.value("summary", std::string{});

@@ -77,6 +77,5 @@ std::string clip(std::string_view text, size_t limit = output_limit);
 std::string redact(std::string text, std::string_view key);
 std::string dump(const Json& data, int indent = -1);
 void write_all(int fd, std::string_view data);
-void write_all_bounded(int fd, std::string_view data, int timeout_ms = 5000);
 [[noreturn]] void system_error(const std::string& action);
 }

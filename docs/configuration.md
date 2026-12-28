@@ -12,9 +12,22 @@
 
 三者默认指向 `https://2api.i6dc.com` 的 `deepseek-v4.1-flash`。审核配置独立，默认使用同一个上游模型。需要不同的审核模型时，增加一个 Profile 并修改 `roles.auditor.profile`。
 
-配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并（若项目配置与全局配置解析为同一文件，例如在 `$HOME` 下运行，则跳过重复的项目层合并）。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。全局配置可通过 `trusted_workspaces`（绝对路径数组，加载时规范化比对）声明可信项目根目录；**未列入全局 `trusted_workspaces` 的项目配置**禁止：修改 `trusted_workspaces`、增删 Profile、修改当前全局审核 Profile、覆盖 `base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs`/`append_v1`，以及改写 `roles.auditor` 或将 `roles.commander`/`roles.executor` 导向全局候选池之外或全局审核 Profile。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
+配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并（若项目配置与全局配置解析为同一文件，例如在 `$HOME` 下运行，则跳过重复的项目层合并）。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。全局配置可通过 `trusted_workspaces`（绝对路径数组，加载时规范化比对）声明可信项目根目录；**未列入全局 `trusted_workspaces` 的项目配置**禁止：修改 `trusted_workspaces`、增删 Profile、修改当前全局审核 Profile、覆盖 `provider`/`base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs`/`append_v1`，以及改写 `roles.auditor` 或将 `roles.commander`/`roles.executor` 导向全局候选池之外或全局审核 Profile。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
 
 可以用 `KILNCODE_HOME` 指定独立的状态目录。`KILNCODE_BASE_URL`（或别名 `KILN_BASE_URL`）、`KILNCODE_MODEL`（或 `KILN_MODEL`）和 `KILNCODE_PROTOCOL`（或 `KILN_PROTOCOL`）调整内置默认值。当 `KILNCODE_PROTOCOL=anthropic_messages` 时，`audit` Profile 会同步切为 `anthropic_messages`。自定义模型建议用独立 Profile，避免同时改动审核模型。支持 HTTPS，上游根地址可带 `/v1`，也可用 `endpoint_path` 覆盖请求路径或用 `append_v1: false` 关闭自动补 `/v1`。仅本机服务（或 `sprite_connector` 的 `*.internal` 内网网关）可以使用 HTTP。无鉴权的本机模型可省略 `api_key_env`。
+
+## 终端选择与临时覆盖
+
+输入 `/provider`，选择提供商、模型、推理强度，最后一步确认时一次性切换指挥官。每一步都可按名称筛选，↑↓ 移动，Esc 返回上一步，在第一步取消。`/model` 从模型开始，`/effort` 只调强度。只有一个档位或不传推理参数时，确认模型后直接完成。若选择期间网页已切换配置，旧菜单会提示重新选择。执行者继续使用 `/use executor` 与 `/effort executor`。
+
+| 启动参数 | 会话命令 | 生效规则 |
+| --- | --- | --- |
+| `--provider team` | `/provider team` | 限定指挥官的候选池。优先沿用该提供商下的当前配置，否则使用池内第一项 |
+| `-m flash` 或 `--model flash` | `/model flash` | 优先按 Profile 名匹配，其次按唯一上游模型名匹配。同名冲突须指定提供商或 Profile |
+| `-p flash`、`--profile flash` 或 `--commander flash` | `/use commander flash` | 精确选择 Profile。不可与 `-m` 同时使用 |
+| `--effort high` 或 `--commander-effort high` | `/effort high` | 必须是目标模型支持的档位 ID |
+
+同一网关的多个 Profile 可使用相同的 `provider` 名称分组。省略时使用 Profile 名。未获信任的项目不能改写提供商归属。`-c` 或 `--config` 可重复指定 `model`、`model_provider`、`model_reasoning_effort`，例如 `kilncode -c model=flash -c model_reasoning_effort=high`。这里只支持这三个键，配置文件继续使用 JSON。启动参数不会重写全局默认值，`resume` 可重新覆盖会话选择。
 
 ## 可扩展认证与接入方式（Provider Auth & Connectors）
 
@@ -179,3 +192,24 @@
 路径规则只约束带 `path` 参数的工具（`allowed_paths` 中单星号 `*` 仅匹配单层路径段，`**` 跨层匹配）。`shell_prefixes` 仅放行匹配前缀的简单命令，会对前缀后的参数做结构化安全校验：拒绝 Shell 元字符、管道、重定向、换行与引号，拦截已知高危选项（如 `-c`、`--exec`、`--upload-pack`/`--receive-pack` 含 `=` 形式、独立或紧贴的 `-o*`/`--output`、`find` 的 `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`/`-fprint*`、`git` 的 `-C`/`--git-dir`/`--work-tree`/`--no-index` 等），并校验类路径参数留在工作区内且不指向私有凭据文件（如 `.env*`、`..`、绝对路径或 `~`）。默认前缀表为空。TUI 用 `1` 放行本次、`2` 放行并保存规则、`3 原因` 拒绝（空行回车默认拒绝）。保存范围为本兵团和该操作的精确参数，插件还绑定整个插件目录的文件与清单指纹。规则在 `run/<代号>.whitelist.json`（含 `fsync` 落盘），停用兵团后可删除该文件撤销持久放行。
 
 `auto` 不是操作系统沙箱。项目配置、钩子、可执行插件和 Shell 均能用当前用户权限工作。只在可信目录启动，避免将密钥或私密数据放在命令、插件输出和战情板中。
+
+## 新增自定义 API 提供商
+
+在交互终端输入 `/provider`，选择「+ 新增 API 提供商」。依次填写名称、API 地址、模型 ID 和密钥环境变量名，选择协议。确认页默认选中「取消」，选中「保存」并按 Enter 才会写入全局配置。
+
+确认前可随时取消。初次添加不会猜测上游支持的推理档位，需指定档位时按本页示例补充 `reasoning` 表。
+
+以下命令为团队网关创建名为 `team` 的 Profile。请将地址与模型名换成网关提供的值，并在启动 KilnCode 的环境中设置 `TEAM_API_KEY`。
+
+```sh
+kilncode provider add team --base-url https://api.example.com/v1 \
+  --model team-model --api-key-env TEAM_API_KEY
+kilncode models
+kilncode --provider team
+```
+
+默认使用 Responses。要改用 Messages，在新增命令末尾加 `--protocol messages`。`--api-key-env` 只接受环境变量名，首字符须为英文字母或下划线，其余字符还可用数字。保存时不会连接上游，也不会保存该变量的值。地址支持 HTTPS 和本机 HTTP，不能包含用户名、密码、查询串或片段。
+
+新增命令在全局配置中添加同名提供商与 Profile，并追加到指挥官和执行者的候选池。当前会话、默认模型与审核配置保持原样。新进程可以选择它。若项目显式配置了候选池，项目数组仍会整体替换全局数组，请将新名称加入对应的项目候选池。
+
+若名称已被占用、全局配置损坏、写入后会超过 8 MiB 或 `config.json` 是符号链接，命令会退出并保留原文件。使用符号链接管理配置的用户仍可在链接指向的源文件中手动维护 Profile。

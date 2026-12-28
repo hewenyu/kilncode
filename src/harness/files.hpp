@@ -23,8 +23,8 @@ class Files {
     Files(fs::path root, fs::path home) : root_(std::move(root)), home_(std::move(home)) {}
     Fd open_dir(const fs::path& relative, bool create = false) const;
     std::string load(const fs::path& path, struct stat* out_stat = nullptr) const;
-    std::string load_raw(const fs::path& path, size_t cap = 64 * 1024 * 1024,
-                         struct stat* out_stat = nullptr) const;
+    void read_chunks(const fs::path& path, size_t cap, const TextSink& consume,
+                     struct stat* out_stat) const;
     // Throw before unlink. A returned error concerns only post-unlink directory sync.
     [[nodiscard]] std::error_code remove_checked(const fs::path& path, const std::string& before);
     fs::path checked(std::string_view name) const;

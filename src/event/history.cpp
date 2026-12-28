@@ -18,7 +18,7 @@ Json session_files(const Paths& paths) {
         if (!f.is_regular_file() || f.is_symlink() || f.path().extension() != ".jsonl") continue;
         try {
             uint64_t offset = 0;
-            auto headers = lines(f.path(), offset, 1);
+            auto headers = lines(f.path(), offset, 1, LineLock::Session);
             if (headers.empty()) continue;
             auto& row = headers[0];
             if (!row.contains("actor")) continue;
@@ -49,18 +49,19 @@ Json resolve(const Paths& p, const std::string& actor) {
         auto direct = p.sessions / (actor + ".jsonl");
         auto st = fs::symlink_status(direct, ec);
         if (!ec && fs::is_regular_file(st)) {
-            auto rows = lines(direct);
+            auto rows = lines(direct, LineLock::Session);
             if (!rows.empty() && rows[0].value("actor", "") == actor) return rows;
         }
     }
     auto files = session_files(p);
     for (const auto& file : files) {
-        if (file.at("actor") == actor) return lines(file.at("file").get<std::string>());
+        if (file.at("actor") == actor)
+            return lines(file.at("file").get<std::string>(), LineLock::Session);
     }
     if (actor == "last") {
         for (const auto& file : files) {
             if (file.at("actor") == file.at("corps_id"))
-                return lines(file.at("file").get<std::string>());
+                return lines(file.at("file").get<std::string>(), LineLock::Session);
         }
     }
     throw Error("session not found in this workspace: " + actor);
@@ -192,7 +193,7 @@ void gc_objects(const Paths& paths) {
                 continue;
             try {
                 uint64_t offset = 0;
-                auto head = lines(entry.path(), offset, 1);
+                auto head = lines(entry.path(), offset, 1, LineLock::Session);
                 if (!head.empty() && head[0].contains("payload") &&
                     head[0]["payload"].is_object()) {
                     auto sid = head[0]["payload"].value("session_id", std::string{});
@@ -309,6 +310,7 @@ int history(const Settings& cfg, const Options& opt) {
         return 0;
     }
     if (cmd == "journal") {
+        if (opt.repair) repair_journal(cfg.paths);
         auto rows = journal_view(cfg.paths, id, SIZE_MAX);
         if (opt.json)
             print(rows, true);
@@ -332,7 +334,6 @@ int history(const Settings& cfg, const Options& opt) {
         // Keep the selected session stable until all target files are checked and restored.
         auto names = lock_file(cfg.paths.home / "workspaces" / ".names.lock", LOCK_SH);
         Harness h(cfg, "operator");
-        h.turn_id = static_cast<uint64_t>(now_ms());
         std::cout << h.rollback(id, turn).content << "\n";
         return 0;
     }
@@ -379,7 +380,7 @@ int history(const Settings& cfg, const Options& opt) {
     }
     Json usage = Json::object(), tools = Json::object(), groups = Json::object();
     for (auto& file : files) {
-        auto events = lines(field(file, "file"));
+        auto events = lines(field(file, "file"), LineLock::Session);
         auto actor = field(file, "actor");
         std::string prompt;
         std::map<std::string, Json> calls;

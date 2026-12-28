@@ -106,6 +106,19 @@ kilncode ls --all
 kilncode resume dev
 ```
 
+### 在终端里操作
+
+输入 `/` 即可浏览命令，继续输入会逐字筛选。用 ↑↓ 选择、Tab 补全、Enter 确认、Esc 返回。`/provider` 依次选择提供商、模型和该模型支持的推理强度。`/model` 与 `/effort` 可直接进入相应步骤。底栏显示当前模型、推理强度、工作目录和估算的上下文余量。
+
+在空输入框按 `?`，或编辑时按 Ctrl+G 查看快捷键。关闭后保留草稿。Alt+Enter 换行。支持括号粘贴的终端会把长文本折叠成行数提示，提交时展开原文。
+
+```sh
+kilncode --provider flash -m flash --effort high
+kilncode -p flash-messages -c model_reasoning_effort=high
+```
+
+`/provider` 的新增入口和 `kilncode provider add` 都会保存一份全局配置，供下次启动时选用。只需提供密钥所在的**环境变量名**。协议与候选池设置见[配置指南](docs/configuration.md)。
+
 ## 多兵团协作与并发波次
 
 用三个终端分别启动，`-C` 后的路径换成本机项目目录（多个终端也可共用同一目录）：
@@ -174,7 +187,7 @@ kilncode forge "$HASH" check_project
 
 - 用 `kilncode journal dev` 核对当前会话的变更和补丁，`kilncode rollback dev` 撤销最近一轮尚未回滚的修改（也可指定 `dev/wave-01/unit-1` 与轮次号）。文件版本已变化或旧内容无法确认时会拒绝覆盖；撤销中断后可安全重试，只处理未完成路径。
 - `kilncode clean dev` 只清理离线会话，不会撤销上一代的文件；重新使用同名代号不会误撤历史改动。
-- 若内置编辑报告 `journal pending`，先修复状态目录写入问题，再运行 `kilncode journal --json` 核对磁盘内容并补记已完成修改，避免直接重试。
+- 若内置编辑报告 `journal pending`，先修复状态目录写入问题，再运行 `kilncode journal --repair --json` 核对磁盘内容并补记已完成修改，避免直接重试。
 - 内置编辑写前检查修改时间和 SHA-256；已有文件必须先读。给执行者分配 `files` 会限制其写入精确路径并移除 Shell。同一工作区内依赖扫描记账的 Shell 和可写插件排队执行，内置编辑仍可并行。
 - 若编辑报告 `post_file_edit` 失败且 `changed=true`，先核对已保存文件，只处理失败的后置步骤，不要重复写入。
 - 上游断流、超时、429 或 5xx 最多尝试五次，失败后保存现场并停机，不自动换模型；用 `kilncode resume dev` 续接，必要时显式指定 `--commander`。

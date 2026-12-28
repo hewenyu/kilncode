@@ -1,7 +1,6 @@
 #include "core/common.hpp"
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <ctime>
 #include <fcntl.h>
 #include <iomanip>
@@ -153,43 +152,6 @@ void write_all(int fd, std::string_view data) {
             pollfd pfd{fd, POLLOUT, 0};
             auto rc = ::poll(&pfd, 1, 50);
             if (rc < 0 && errno != EINTR) system_error("poll write");
-            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                errno = EPIPE;
-                system_error("write");
-            }
-            continue;
-        }
-        if (n == 0) {
-            errno = EIO;
-            system_error("write");
-        }
-        if (n < 0) system_error("write");
-        data.remove_prefix(static_cast<size_t>(n));
-    }
-}
-
-void write_all_bounded(int fd, std::string_view data, int timeout_ms) {
-    using Steady = std::chrono::steady_clock;
-    const auto deadline = Steady::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
-    while (!data.empty()) {
-        if (interrupted || terminating) throw Cancelled("interrupted");
-        auto n = ::write(fd, data.data(), data.size());
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (interrupted || terminating) throw Cancelled("interrupted");
-            auto left =
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Steady::now())
-                    .count();
-            if (left <= 0) {
-                errno = ETIMEDOUT;
-                system_error("write timeout");
-            }
-            pollfd pfd{fd, POLLOUT, 0};
-            auto rc = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(50, left)));
-            if (rc < 0) {
-                if (errno == EINTR) continue;
-                system_error("poll write");
-            }
             if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 errno = EPIPE;
                 system_error("write");

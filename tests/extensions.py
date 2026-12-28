@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import time
 import unittest
 
@@ -25,6 +26,43 @@ class Extensions(CLI):
             script.chmod(0o700)
         (directory / "plugin.json").write_text(json.dumps(manifest))
         return directory
+
+    def test_example_ctest_verdict_reaches_worker_report(self):
+        shutil.copytree(Path(__file__).resolve().parents[1] / "examples/plugins/ctest_summary",
+                        self.home / "plugins/ctest_summary")
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CTestTestfile.cmake").write_text(
+            'add_test(pass "/usr/bin/true")\nadd_test(fail "/usr/bin/false")\n')
+        for selector, passed in [("fail", False), ("absent", False), ("pass", True)]:
+            with self.subTest(selector=selector):
+                self.sequence(answer(call("spawn_unit", {"task": "verify"}, "sp")),
+                              answer(call("ctest_summary", {"regex": selector}, "ct")),
+                              answer(text="report"), answer(text="done"))
+                self.cli("--name", selector, "run", "verify")
+                event = next(e["payload"] for e in self.events(selector + "/wave-01/unit-1")
+                             if e["type"] == "tool_result")
+                report = next(e["payload"] for e in self.events(selector)
+                              if e["type"] == "subagent_result")
+                self.assertEqual(event["status"], "ok" if passed else "error")
+                verdict = json.loads(event["content"].splitlines()[-1])
+                self.assertEqual((verdict["passed"], verdict["exit"] == 0), (passed, passed))
+                self.assertEqual((report["ok"], bool(report["risks"])), (passed, not passed))
+
+    def test_escaped_json_preview_keeps_envelope_and_byte_budget(self):
+        for char in ("\\", '"', "\n", "中文"):
+            with self.subTest(char=char):
+                self.install("quoted", f'print(json.dumps({{"text": {char!r} * 15000}}))',
+                             harness={"mutates_files": False})
+                self.sequence(answer(call("quoted", {})), answer(text="done"))
+                self.cli("run", "preview")
+                content = outputs(self.api.requests[-1][2])[0]
+                self.assertLessEqual(len(content.encode()), 24 * 1024)
+                parsed = json.loads(content)
+                self.assertTrue(parsed["truncated"])
+                raw = json.dumps({"text": char * 15000}, ensure_ascii=False, separators=(",", ":"))
+                self.assertEqual(parsed["bytes"], len(raw.encode()))
+                self.assertTrue(parsed["preview"] and raw.startswith(parsed["preview"]))
 
     def test_hot_reload_local_priority_and_invalid_reload_is_atomic(self):
         w = self.window("reload")

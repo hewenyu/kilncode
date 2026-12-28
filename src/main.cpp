@@ -14,6 +14,8 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode resume 代号 [任务]               续接历史兵团
   kilncode ls | status [代号] [--all]       查看本工作区或跨项目态势
   kilncode models | plugins                查看可选模型、思考等级或插件
+  kilncode provider add 名称 --base-url URL --model 模型 --api-key-env 变量名
+                       [--protocol responses|messages]  新增全局 API 提供商
   kilncode ui [--port 端口]                启动仅本机可用的图形控制台
   kilncode send 代号 "内容" [--urgent]       向指挥官发送协作指令
   kilncode rpc 代号 '{"op":"snapshot"}'      向本机兵团发送控制请求
@@ -21,11 +23,13 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode context [代号] [--step N]        还原模型输入
   kilncode stats | scripts [关键词]          汇总调用或查看实际脚本
   kilncode candidates | forge 哈希 插件名     聚类重复命令或生成插件
-  kilncode journal [代号]                  查看文件变更和补丁
+  kilncode journal [代号] [--repair]       查看变更，显式修复待确认记录
   kilncode rollback 代号 [轮次]             仅在版本仍匹配时回滚
   kilncode clean [代号]                    清理本工作区已离线的历史兵团
 
   -C 目录      --name 代号      --mode full|auto      --max-steps N
+  -m, --model 模型名或配置名  -p, --profile 配置名  --provider 提供商  --effort 档位
+  -c, --config key=value     临时覆盖 model、model_provider、model_reasoning_effort
   --commander Profile    --commander-effort 档位
   --executor Profile     --executor-effort 档位
   --max-concurrent-units N       --headless      --json      --version
@@ -69,12 +73,13 @@ int cli(int argc, char** argv) {
     fs::path root = ".";
     std::string cli_permission, cli_commander, cli_executor, cli_commander_effort,
         cli_executor_effort;
+    std::string model, provider, base_url, key_env, protocol;
     bool literal = false, all = false, urgent = false, port_set = false, steps_set = false;
     int slots = 0;
     static const std::set<std::string> commands = {
         "status",  "ls",       "resume",  "run",   "swarm",   "models",     "ui",
         "plugins", "sessions", "show",    "stats", "scripts", "candidates", "forge",
-        "journal", "rollback", "context", "send",  "rpc",     "clean"};
+        "journal", "rollback", "context", "send",  "rpc",     "clean", "provider"};
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto value = [&]() -> std::string {
@@ -100,11 +105,34 @@ int cli(int argc, char** argv) {
         } else if (arg == "--name") {
             opt.id = value();
             check_id(opt.id);
-        } else if (arg == "--commander")
+        } else if (arg == "--commander" || arg == "--profile" || arg == "-p")
             cli_commander = value();
-        else if (arg == "--executor")
+        else if (arg == "--provider")
+            provider = value();
+        else if (arg == "-m" || arg == "--model")
+            model = value();
+        else if (arg == "--base-url")
+            base_url = value();
+        else if (arg == "--api-key-env")
+            key_env = value();
+        else if (arg == "--protocol")
+            protocol = value();
+        else if (arg == "-c" || arg == "--config") {
+            const auto setting = value();
+            const auto equals = setting.find('=');
+            if (equals == std::string::npos) throw Error("expected -c key=value");
+            const auto key = trim(setting.substr(0, equals));
+            auto val = trim(setting.substr(equals + 1));
+            if (val.size() >= 2 && (val.front() == '"' || val.front() == '\'') && val.back() == val.front())
+                val = val.substr(1, val.size() - 2);
+            if (val.empty()) throw Error("empty config override");
+            if (key == "model") model = val;
+            else if (key == "model_provider") provider = val;
+            else if (key == "model_reasoning_effort") cli_commander_effort = val;
+            else throw Error("unsupported override; use model, model_provider or model_reasoning_effort");
+        } else if (arg == "--executor")
             cli_executor = value();
-        else if (arg == "--commander-effort")
+        else if (arg == "--commander-effort" || arg == "--effort")
             cli_commander_effort = value();
         else if (arg == "--executor-effort")
             cli_executor_effort = value();
@@ -112,6 +140,8 @@ int cli(int argc, char** argv) {
             opt.headless = true;
         else if (arg == "--json")
             opt.json = true;
+        else if (arg == "--repair")
+            opt.repair = true;
         else if (arg == "--all")
             all = true;
         else if (arg == "--urgent")
@@ -127,7 +157,7 @@ int cli(int argc, char** argv) {
         } else if (arg == "--max-concurrent-units")
             slots = number(value(), 1, 32);
         else if (arg.starts_with('-'))
-            throw Error("unknown option: " + arg);
+            throw Error("unknown option: " + arg.substr(0, arg.find('=')));
         else if (opt.command.empty() && opt.args.empty() && commands.contains(arg))
             opt.command = arg;
         else
@@ -137,6 +167,7 @@ int cli(int argc, char** argv) {
     auto& a = opt.args;
     auto cmd = opt.command;
     const bool run_cmd = cmd.empty() || cmd == "run" || cmd == "swarm" || cmd == "resume";
+    if (opt.repair && cmd != "journal") throw Error("--repair requires journal");
     if (opt.step && cmd != "context") throw Error("--step requires context");
     if (all && cmd != "status" && cmd != "ls") throw Error("--all requires status or ls");
     if (urgent && cmd != "send") throw Error("--urgent requires send");
@@ -147,7 +178,23 @@ int cli(int argc, char** argv) {
     if (!cli_permission.empty() && !run_cmd) throw Error("--mode requires run, swarm, or resume");
     if (!opt.id.empty() && !run_cmd && cmd != "send")
         throw Error("--name requires run, swarm, or send");
-    if ((!cli_commander.empty() || !cli_executor.empty() || !cli_commander_effort.empty() ||
+    if (cmd == "provider") {
+        if (a.size() != 2 || a[0] != "add" || base_url.empty() || model.empty() ||
+            key_env.empty() || opt.json || !provider.empty() || !cli_commander.empty() ||
+            !cli_executor.empty() || !cli_commander_effort.empty() || !cli_executor_effort.empty())
+            throw Error("use provider add NAME --base-url URL --model MODEL --api-key-env ENV "
+                        "[--protocol responses|messages]");
+        add_provider(Paths(root), a[1], base_url, model, key_env,
+                     protocol.empty() ? "responses" : protocol);
+        std::cout << "已保存。下次启动时使用 --provider " << a[1] << " 选择。\n";
+        return 0;
+    }
+    if (!base_url.empty() || !key_env.empty() || !protocol.empty())
+        throw Error("--base-url, --api-key-env and --protocol require provider add");
+    if (!model.empty() && !cli_commander.empty())
+        throw Error("choose either --model or --profile/--commander");
+    if ((!model.empty() || !provider.empty() || !cli_commander.empty() ||
+         !cli_executor.empty() || !cli_commander_effort.empty() ||
          !cli_executor_effort.empty()) &&
         !run_cmd && cmd != "models")
         throw Error("model selection flags require run, swarm, resume, or models");
@@ -166,6 +213,7 @@ int cli(int argc, char** argv) {
             result = notify_peer(paths, a[0],
                                  {{"op", "send_msg"},
                                   {"from", opt.id.empty() ? "operator" : opt.id},
+                                  {"sender_kind", opt.id.empty() ? "operator" : "corps"},
                                   {"priority", urgent ? "urgent" : "normal"},
                                   {"content", join(a, 1)}},
                                  {});
@@ -202,6 +250,10 @@ int cli(int argc, char** argv) {
     const std::string effective_cli_mode =
         !cli_permission.empty() ? cli_permission : (saved_mode == "auto" ? "auto" : std::string{});
     Settings cfg(paths, effective_cli_mode);
+    if (!model.empty() || !provider.empty())
+        cli_commander = cfg.resolve_model("commander", provider,
+                                          cli_commander.empty() ? model : cli_commander,
+                                          !cli_commander.empty());
     fs::current_path(paths.root);
     if (cmd == "ui") return web(std::move(cfg), opt, program_path());
     for (const auto& [var, key] : cfg.secrets)

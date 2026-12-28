@@ -1,4 +1,5 @@
 """Ownership and commit boundaries for file changes made by the real CLI."""
+import fcntl
 import json
 import os
 import subprocess
@@ -129,8 +130,10 @@ class Rollback(CLI):
         self.assertIn("pending", result["content"])
         self.assertEqual(len(journal.read_bytes().splitlines()), 1)
         self.assertTrue(journal.with_name("file_journal.pending").is_file())
+        self.assertEqual([r["path"] for r in self.journal()], ["base"])
+        self.assertTrue(journal.with_name("file_journal.pending").is_file())
         for _ in range(2):
-            self.assertEqual([r["path"] for r in self.journal()], ["base", "late"])
+            self.assertEqual([r["path"] for r in self.journal("--repair")], ["base", "late"])
         self.cli("rollback", "dev")
         self.assertFalse((self.root / "late").exists())
         self.assertEqual((self.root / "base").read_text(), "base")
@@ -146,6 +149,8 @@ class Rollback(CLI):
         # Exit after the append, before the intent was removed.
         pending.write_text(intent)
         self.assertEqual(self.journal(), [row])
+        self.assertEqual(pending.read_text(), intent)
+        self.assertEqual(self.journal("--repair"), [row])
         self.assertFalse(pending.exists())
         # No committed row, and the user has since changed the file.
         journal.write_bytes(b"")
@@ -157,8 +162,45 @@ class Rollback(CLI):
         # Back at the pre-write state. No edit should be replayed.
         path.unlink()
         self.assertEqual(self.journal(), [])
+        self.assertEqual(pending.read_text(), intent)
+        self.assertEqual(self.journal("--repair"), [])
         self.assertFalse(path.exists())
         self.assertFalse(pending.exists())
+
+    def test_control_query_does_not_repair_a_pending_write(self):
+        w = self.window("dev")
+        self.sequence(create("x"), answer(text="written"))
+        w.send("write")
+        w.expect("written")
+        w.expect("dev ›")
+        row, = self.journal()
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        pending = journal.with_name("file_journal.pending")
+        journal.write_bytes(b"")
+        intent = json.dumps({"offset": 0, "change": row})
+        pending.write_text(intent)
+        self.assertEqual(self.rpc("dev", "changes")["changes"], [])
+        self.assertEqual(journal.read_bytes(), b"")
+        self.assertEqual(pending.read_text(), intent)
+        self.assertEqual(self.journal("--repair"), [row])
+        self.assertEqual(self.rpc("dev", "changes")["changes"], [row])
+        w.exit()
+
+    def test_read_only_queries_do_not_wait_for_inner_journal_lock(self):
+        self.sequence(create("x"), answer(text="done"))
+        self.cli("--name", "dev", "init")
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        w = self.window("viewer")
+        with journal.open() as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            query = subprocess.run([BIN, "journal", "--json"], cwd=self.root, env=self.env,
+                                   capture_output=True, text=True, timeout=2)
+            self.assertEqual(query.returncode, 1)
+            self.assertIn("busy", query.stderr)
+            self.assertTrue(self.rpc("viewer", "changes")["busy"])
+            self.assertTrue(self.rpc("viewer")["online"])
+        self.assertEqual(self.journal()[0]["path"], "x")
+        w.exit()
 
     def test_tui_undo_older_then_latest_default(self):
         self.check_tui_undo(explicit=False)
@@ -283,7 +325,7 @@ class Rollback(CLI):
         self.assertEqual(crlf2.read_bytes(), b"alpha\r\nmid\r\nbeta")
 
     def test_journal_view_nonblocking_and_pending_conflict_triage(self):
-        import fcntl, threading
+        import threading
         self.sequence(create("base.txt"), answer(text="done"))
         self.cli("--name", "dev", "init")
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
@@ -333,6 +375,67 @@ class Rollback(CLI):
             t.join(timeout=5)
         self.assertEqual(rpc_errors, [])
         self.assertEqual((self.root / "big.txt").read_text(), big_text)
+
+    def test_worker_undo_does_not_complete_parent_changes_on_same_path(self):
+        self.check_same_path_undo(explicit=True)
+
+    def test_worker_undo_cannot_advance_default_rollback_to_an_older_turn(self):
+        self.check_same_path_undo(explicit=False)
+
+    def check_same_path_undo(self, explicit):
+        path = self.root / "x"
+        path.write_text("A")
+
+        def edit(a, b):
+            return answer(call("read_file", {"path": "x"}, "r" + a),
+                          call("edit_file", {"path": "x", "old_str": a, "new_str": b}, "e" + a))
+
+        def wave(label):
+            return answer(call("spawn_unit", {"task": label, "files": ["x"]}, label))
+
+        self.sequence(create("older"), answer(text="first"), edit("A", "B"),
+                      wave("one"), edit("B", "C"), answer(text="first worker"),
+                      wave("two"), edit("C", "D"), answer(text="second worker"),
+                      answer(text="done"))
+        self.cli("--name", "chief", "first")
+        self.cli("resume", "chief", "second")
+        turn = str(self.journal("chief")[-1]["turn_id"])
+        self.assertEqual(path.read_text(), "D")
+        self.cli("rollback", "chief/wave-02/unit-1")
+        self.assertEqual(path.read_text(), "C")
+        self.cli("rollback", "chief", *([turn] if explicit else []))
+        self.assertEqual(path.read_text(), "A")
+        self.assertIn("already rolled back", self.cli("rollback", "chief", turn, code=1).stderr)
+        self.assertTrue((self.root / "older").exists())
+        self.cli("rollback", "chief")
+        self.assertFalse((self.root / "older").exists())
+
+    def test_existing_case_variants_use_the_same_identity_rule_for_dispatch_and_rollback(self):
+        names = ["Case.txt", "case.txt"]
+        for name in names:
+            (self.root / name).write_text(name)
+
+        def respond(body):
+            prompt = body["input"][0]["content"]
+            if outputs(body):
+                return answer(text="done")
+            if prompt in names:
+                return answer(call("read_file", {"path": prompt}, "read"),
+                              call("edit_file", {"path": prompt, "old_str": prompt,
+                                                 "new_str": "edited"}, "write"))
+            return answer(call("spawn_unit", {"units": [{"task": n, "files": [n]} for n in names]}))
+
+        self.api.respond = respond
+        if (self.root / names[0]).samefile(self.root / names[1]):
+            self.cli("--name", "chief", "swarm", "edit both", code=1)
+            self.assertIn("conflicting file ownership", outputs(self.api.requests[-1][2])[0])
+            self.assertEqual(self.journal(), [])
+        else:
+            self.cli("--name", "chief", "swarm", "edit both")
+            self.assertCountEqual([r["path"] for r in self.journal()], names)
+            self.cli("rollback", "chief")
+            for name in names:
+                self.assertEqual((self.root / name).read_text(), name)
 
     def test_hierarchical_wave_rollback_both_directions(self):
         # Direction 1: child rollback first, then parent rollback completes remaining sibling without CAS conflict.

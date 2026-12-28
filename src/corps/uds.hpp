@@ -15,6 +15,7 @@ enum class FrameStatus { Frame, WouldBlock, Eof, TooLarge };
 
 Json discover(const Paths& paths, bool all = true);
 Json find_corps(const Paths& paths, const std::string& id, bool for_resume = false);
+bool operator_message(const Json& message);
 std::string enqueue(const fs::path& run, const std::string& to, const Json& message);
 Json notify_peer(const Paths& paths, const std::string& to, const Json& message, const Pump& pump);
 Json rpc(const fs::path& path, const Json& request, int timeout = 2500, const Pump& pump = {});

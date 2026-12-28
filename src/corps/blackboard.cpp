@@ -1,5 +1,6 @@
 #include "corps/commander.hpp"
 #include <iostream>
+#include <sys/file.h>
 
 namespace kilncode {
 void Corps::gather_mail() {
@@ -16,7 +17,7 @@ void Corps::gather_mail() {
                       << one_line(row.value("content", ""), 380) << "\n";
             emit({{"type", "urgent"}, {"actor", opt_.id}, {"payload", row}});
         }
-        inbox_.push_back({std::move(row), end_offset, false});
+        inbox_.push_back({std::move(row), end_offset});
     }
     mail_read_ = offset;
 }
@@ -49,11 +50,41 @@ void Corps::sync_board() {
     refresh(false);
 }
 
+Result Corps::send_tool(const Json& a) {
+    auto to = a.value("to", "");
+    auto receipt = send(to, a.at("content"), a.value("priority", "normal"),
+                               a.value("kind", "instruction"));
+    auto until = Clock::now() + std::chrono::seconds(a.value("wait_seconds", 0));
+    while (receipt.at("online") == true && Clock::now() < until) {
+        check();
+        gather_mail();
+        for (const auto& item : inbox_)
+            if (item.row.at("from") == to && item.row.at("kind") == "reply" &&
+                item.row.value("in_reply_to", "") == receipt.value("id", "")) {
+                receipt["reply"] = item.row.at("content");
+                return {dump(receipt)};
+            }
+        nap(50, [this] { check(); });
+    }
+    return {dump(receipt)};
+}
+
+void Corps::remember_inline_reply(const Json& result) {
+    if (result.value("name", "") != "corps_send") return;
+    // The receipt already identifies the request in older logs too. Only a
+    // committed result containing the reply can stand in for a context note.
+    auto receipt = Json::parse(result.value("content", ""), nullptr, false);
+    if (receipt.contains("reply") && receipt.contains("to") && receipt.contains("id"))
+        inline_replies_.emplace(receipt.at("to"), receipt.at("id"));
+}
+
 Json Corps::send(const std::string& to, const std::string& text, const std::string& priority,
-                 const std::string& kind, const std::string& parent) {
+                 const std::string& kind, const std::string& parent, const std::string& target_session) {
     if (unit_.active()) throw Error("executor cannot send cross-corps instructions");
     Json outgoing = {{"op", "send_msg"},
                      {"from", opt_.id},
+                     {"sender_kind", "corps"},
+                     {"sender_session_id", opt_.session_id},
                      {"priority", priority},
                      {"content", cfg_.clean(text)},
                      {"kind", kind}};
@@ -64,7 +95,10 @@ Json Corps::send(const std::string& to, const std::string& text, const std::stri
         // Finishing a cancelled task must not pump its cancelled RPC. The peer
         // polls this same inbox while online, including while waiting for us.
         outgoing["in_reply_to"] = parent;
+        auto names = lock_file(cfg_.paths.home / "workspaces" / ".names.lock", LOCK_SH);
         auto peer = find_corps(cfg_.paths, to);
+        if (!target_session.empty() && peer.value("session_id", "") != target_session)
+            throw UnknownCorps("session changed before reply: " + to);
         auto run = fs::path(peer.at("socket").get<std::string>()).parent_path();
         bool dedup_hit = false;
         if (resume_reply_dedup_) {
@@ -98,7 +132,22 @@ Json Corps::send(const std::string& to, const std::string& text, const std::stri
     return receipt;
 }
 
-void Corps::reply_pending(const std::string& answer) {
+void Corps::commit_mail(const Json& row, uint64_t turn) {
+    mail_cursor_ = std::max(mail_cursor_, row.at("through").get<uint64_t>());
+    if (row.value("delivered_inline", false))
+        inline_replies_.erase({row.at("from"), row.at("in_reply_to")});
+    if (row.value("kind", "") != "instruction" || operator_message(row)) return;
+    auto& pending = meta_["reply_pending"];
+    for (const auto& reply : pending)
+        if (reply.at("id") == row.at("id")) return;
+    Json item = {{"id", row.at("id")}, {"to", row.at("from")}, {"turn_id", turn}};
+    if (row.contains("sender_session_id")) item["target_session_id"] = row.at("sender_session_id");
+    if (row.contains("decision"))
+        item["content"] = row.value("reply_content", "指令未获准。");
+    pending.push_back(std::move(item));
+}
+
+void Corps::reply_pending(std::optional<std::string> answer) {
     if (unit_.active()) return;
     if (!meta_.contains("reply_pending")) {
         resume_reply_dedup_ = false;
@@ -108,13 +157,19 @@ void Corps::reply_pending(const std::string& answer) {
     for (auto it = replies.begin(); it != replies.end();) {
         auto& reply = *it;
         if (!reply.contains("content")) {
+            // An immediate rejection must not answer other in-flight requests.
+            if (!answer) {
+                ++it;
+                continue;
+            }
             auto content = reply.at("turn_id") == meta_.value("turn_id", uint64_t{})
-                               ? (answer.empty() ? std::string("已处理") : answer)
+                               ? (answer->empty() ? std::string("已处理") : *answer)
                                : std::string("原协作任务已中断。");
             reply["content"] = clip(content, 8000);
         }
         try {
-            send(reply.at("to"), reply.at("content"), "normal", "reply", reply.at("id"));
+            send(reply.at("to"), reply.at("content"), "normal", "reply", reply.at("id"),
+                 reply.value("target_session_id", ""));
             it = replies.erase(it);
         } catch (const UnknownCorps& e) {
             std::cerr << "  回复目标不存在，已放弃  " << printable(cfg_.clean(e.what())) << "\n";
@@ -138,9 +193,11 @@ void Corps::receive(bool idle) {
     auto kind = row.value("kind", "note");
     auto from = row.value("from", "");
     auto content = cfg_.clean(row.value("content", ""));
+    const bool delivered_inline = kind == "reply" &&
+        inline_replies_.contains({from, row.value("in_reply_to", "")});
     std::cerr << "\n  \033[1;36m✉ @" << printable(from) << "\033[0m  " << printable(content)
               << "\n";
-    std::string text = (from == "operator" && kind == "instruction")
+    std::string text = (operator_message(row) && kind == "instruction")
                            ? content
                            : "From @" + from + " (" + kind + "): " + content;
     std::string answer;
@@ -155,7 +212,7 @@ void Corps::receive(bool idle) {
             ~Restore() { turn = previous; }
         } restore{files_.turn_id, files_.turn_id};
         files_.turn_id = operation;
-        if (!item.delivered_inline) {
+        if (!delivered_inline) {
             auto injected = tools_.hooks("on_corps_msg", row);
             if (!injected.empty()) text += "\n" + injected;
         }
@@ -184,27 +241,19 @@ void Corps::receive(bool idle) {
     row["operation_id"] = operation;
     row["through"] = through;
     if (start_turn) row["turn_id"] = log_->seq() + 2;
+    if (delivered_inline) row["delivered_inline"] = true;
+    if (!answer.empty()) row["reply_content"] = clip(answer, 8000);
     log_->append("corps_msg_in", row);
-    if (answer.empty() && kind == "instruction" && from != "operator") {
-        auto target = start_turn ? log_->seq() + 1 : turn_id_;
-        meta_["reply_pending"].push_back({{"id", row.at("id")}, {"to", from}, {"turn_id", target}});
+    if (start_turn) {
+        turn(text, false, false, &row);
+        return;
     }
-    // Publish the cursor only after the text is durable in the log. A new turn appends its
-    // user_input before publishing the first state snapshot.
-    if (answer.empty() && !start_turn && !item.delivered_inline)
-        log_->append("context_note", {{"source", "inbox"}, {"text", text}});
-    mail_cursor_ = through;
+    if (answer.empty() && !delivered_inline)
+        log_->append("context_note",
+                     {{"source", "inbox"}, {"text", text}, {"message_id", row.at("id")}});
+    commit_mail(row, turn_id_);
     inbox_.pop_front();
-    if (start_turn)
-        turn(text);
-    else
-        refresh(cancelled_idle_review || (idle && !answer.empty()));
-    if (!answer.empty() && kind == "instruction" && from != "operator") {
-        try {
-            send(from, clip(answer, 8000), "normal", "reply", row.at("id"));
-        } catch (const std::exception& e) {
-            std::cerr << "  回复未投递  " << printable(cfg_.clean(e.what())) << "\n";
-        }
-    }
+    if (!answer.empty()) reply_pending();
+    refresh(cancelled_idle_review || (idle && !answer.empty()));
 }
 } // namespace kilncode

@@ -50,6 +50,41 @@ class Console(CLI):
         self.assertNotIn(self.token, body)
         return json.loads(body) if path.startswith("/api") else body
 
+    def test_send_is_bound_to_the_displayed_session(self):
+        self.window("same")
+        api = "/api/corps/same"
+        row = self.rows("same")[0]
+        msg = {"op": "send_msg", "content": "draft"}
+        self.fetch(api, {**msg, "target_session_id": "older-session"}, 409)
+        self.assertEqual(len(self.api.requests), 0)
+        self.fetch(api, {**msg, "target_session_id": row["session_id"]})
+        self.wait(lambda: len(self.api.requests) == 1)
+
+    def test_recreated_name_rejects_stale_controls_and_routes(self):
+        self.cli("--name", "same", "old task")
+        previous = self.rows("same")[0]["session_id"]
+        self.cli("clean", "same")
+        self.window("same")
+        api = "/api/corps/same"
+        before = self.rpc("same")
+        self.assertNotEqual(previous, before["session_id"])
+        for op in [{"op": "control", "action": "pause"},
+                   {"op": "set_reasoning", "role": "commander", "reasoning_level": "max"},
+                   {"op": "switch_model", "role": "commander", "profile": "locked"}]:
+            with self.subTest(op=op):
+                stale = {**op, "target_session_id": previous}
+                self.assertIn("session changed", self.fetch(api, stale, 409)["error"])
+                # The receiver must also check if a replacement occurs after Web lookup.
+                result = self.cli("rpc", "same", json.dumps(stale), code=1)
+                self.assertIn("session changed", result.stderr)
+        after = self.rpc("same")
+        for key in ("status", "routing", "seq"):
+            self.assertEqual(before[key], after[key])
+        self.fetch(api, {"op": "control", "action": "pause",
+                         "target_session_id": before["session_id"]})
+        self.assertEqual(self.rpc("same")["status"], "paused")
+        self.fetch(api, {"op": "control", "action": "resume"})
+
     def test_embed_and_authenticate_every_control_request(self):
         self.assertIn("kilncode", self.fetch("/"))
         self.assertIn("resolve_approval", self.fetch("/app.js"))
@@ -86,6 +121,8 @@ class Console(CLI):
         w.send("write a file")
         msg = event("approval_requested")["payload"]
         w.expect("裁决 [1/2/3]")
+        self.fetch(api, {"op": "resolve_approval", "approval_id": msg["approval_id"],
+                         "decision": "allow_once", "target_session_id": "prior"}, 409)
         self.fetch(api, {"op": "resolve_approval", "approval_id": msg["approval_id"], "decision": "allow_once"})
         w.expect("approved from web")
         self.assertEqual(event("approval_resolved")["payload"]["decision"], "allow_once")
@@ -96,8 +133,10 @@ class Console(CLI):
         self.cli("--name", "ci", "first")
         path = "/api/corps/ci"
         self.assertEqual(self.fetch(path, {"op": "tail_turns"})["turns"][0]["task"], "first")
-        self.assertTrue(self.fetch(path, {"op": "resume"})["online"])
         self.addCleanup(self.close_headless)
+        self.fetch(path, {"op": "resume", "target_session_id": "prior"}, 409)
+        self.assertFalse(self.rows("ci")[0]["online"])
+        self.assertTrue(self.fetch(path, {"op": "resume"})["online"])
         self.fetch(path, {"op": "resume"}, 409)
         self.fetch(path, {"op": "control", "action": "pause"})
         self.fetch(path, {"op": "send_msg", "content": "second"})

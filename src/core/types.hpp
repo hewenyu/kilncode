@@ -37,7 +37,7 @@ struct ReasoningSchema {
 };
 
 struct ModelProfile {
-    std::string name, model, base_url;
+    std::string name, model, base_url, provider;
     AuthSpec auth;
     ProtocolKind protocol = ProtocolKind::OpenAIResponses;
     uint32_t context_limit = 200000;
@@ -66,6 +66,9 @@ struct Paths {
     fs::path socket(const std::string& id) const { return run / (id + ".sock"); }
 };
 
+void add_provider(const Paths& paths, const std::string& name, const std::string& url,
+                  const std::string& model, const std::string& key_env, const std::string& protocol);
+
 struct Settings {
     Paths paths;
     Json data;
@@ -78,7 +81,9 @@ struct Settings {
     PermissionMode permission = PermissionMode::Full;
     int slots = 4, unit_turns = 25, timeout = 300, attempts = 5, base_delay = 1000,
         max_delay = 16000;
-    explicit Settings(Paths p, std::string cli_permission = {});
+    explicit Settings(Paths p, std::string cli_permission = {}, bool global_only = false);
+    std::string resolve_model(const std::string& role, const std::string& provider,
+                              const std::string& model, bool exact = false) const;
     const ModelProfile& select(const std::string& role, const std::string& name) const;
     void assign(const std::string& role, const std::string& name, std::string effort = {});
     void choose(const std::string& role, const std::string& name, std::string effort = {});
@@ -95,9 +100,8 @@ struct Settings {
 };
 
 struct Options {
-    std::string id, session_id, commander, executor, commander_effort, executor_effort, permission,
-        prompt, command;
-    bool resume = false, headless = false, swarm = false, json = false;
+    std::string id, session_id, prompt, command;
+    bool resume = false, headless = false, swarm = false, json = false, repair = false;
     int steps = 32, port = 0, step = 0;
     std::vector<std::string> args;
 };
@@ -121,20 +125,30 @@ Json effort_options(const ModelProfile& profile);
 ModelProfile with_effort(ModelProfile profile, const std::string& effort);
 std::string env(const std::string& key, std::string fallback = {});
 std::string sha256(std::string_view text);
+std::string sha256_chunks(const std::function<void(const TextSink&)>& read);
 std::string short_label(std::string_view text);
 bool identifier(std::string_view id);
 void check_id(std::string_view id);
 std::string state_name(CorpsState state);
+constexpr size_t json_file_limit = 8 * 1024 * 1024;
 Json load_json(const fs::path& path, Json fallback = Json::object(), bool follow_symlink = false);
 void atomic_json(const fs::path& path, const Json& data, bool sync = false);
 uint64_t complete_lines_size(const fs::path& path);
 void preserve_line_tail(int fd, const fs::path& path, off_t offset);
 void append_line(const fs::path& path, const Json& row, bool sync = false);
 Fd lock_file(const fs::path& path, int mode, const Pump& pump = {});
+// Sessions have one writer holding LOCK_EX for its lifetime. Their readers
+// consume complete records up to the observed length, without a second flock.
+enum class LineLock { Shared, TryShared, Session };
+struct JournalBusy : Error {
+    using Error::Error;
+};
 std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,
-                                                          size_t limit = SIZE_MAX);
-Json lines(const fs::path& path, uint64_t& from, size_t limit = SIZE_MAX);
-Json lines(const fs::path& path);
+                                                          size_t limit = SIZE_MAX,
+                                                          LineLock lock = LineLock::Shared);
+Json lines(const fs::path& path, uint64_t& from, size_t limit = SIZE_MAX,
+           LineLock lock = LineLock::Shared);
+Json lines(const fs::path& path, LineLock lock = LineLock::Shared);
 std::string slurp(const fs::path& file, size_t cap = 1024 * 1024, bool follow_symlink = false);
 std::string next_id(const Paths& paths);
 std::string one_line(std::string_view value, size_t limit = 160);

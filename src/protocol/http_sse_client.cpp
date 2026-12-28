@@ -202,7 +202,6 @@ struct Stream {
     }
 
     void process_line(std::string_view line) {
-        sse_started = true;
         if (line.empty()) {
             dispatch();
         } else if (line.starts_with("event:")) {
@@ -243,11 +242,17 @@ struct Stream {
         }
         if (!sse_started) {
             auto first = buffer.find_first_not_of("\r\n\t ");
-            if (first != buffer.npos && buffer[first] == '{') {
+            if (first == buffer.npos) {
+                // Both formats allow leading blank lines. Decide only after seeing data.
+                buffer.clear();
+                return;
+            }
+            if (buffer[first] == '{') {
                 plain = true;
                 last_data_at = SteadyClock::now();
                 return;
             }
+            sse_started = true;
         }
         size_t start = 0;
         size_t search_from = scan_offset;
@@ -383,6 +388,11 @@ void drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc
     out_rc = msg->data.result;
 }
 } // namespace
+
+void validate_base_url(const std::string& url) {
+    ensure_curl_init();
+    validate_url(url, false);
+}
 
 Json http_get_json(const std::string& url,
                    const std::vector<std::pair<std::string, std::string>>& extra_headers,

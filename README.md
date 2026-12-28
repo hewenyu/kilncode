@@ -106,6 +106,19 @@ kilncode ls --all
 kilncode resume dev
 ```
 
+### Work in the terminal
+
+Type `/` to open the command list. Keep typing to filter, move with ↑ and ↓, complete with Tab, confirm with Enter and go back with Esc. Start with `/provider` to choose a provider, model and supported reasoning level. `/model` and `/effort` skip straight to the relevant step. The footer shows your model, effort, working directory and estimated context remaining.
+
+Press `?` on an empty prompt or Ctrl+G while editing to see shortcuts. Alt+Enter adds a line. Long bracketed pastes fold into a line count. Sending expands the original text.
+
+```sh
+kilncode --provider flash -m flash --effort high
+kilncode -p flash-messages -c model_reasoning_effort=high
+```
+
+The new-provider entry in `/provider` and `kilncode provider add` save a global profile for the next launch. Supply the environment variable **name** only. [Configuration and provider setup](docs/configuration.md) covers protocols and candidate lists.
+
 ## Multi-Corps & Parallel Waves
 
 Launch three terminals pointing at different (or the same) project directories:
@@ -174,7 +187,7 @@ kilncode forge "$HASH" check_project
 
 - Use `kilncode journal dev` to review diffs and `kilncode rollback dev` (or specify `dev/wave-01/unit-1` and a turn ID) to undo the latest unrolled turn. Rollback refuses to overwrite files whose version changed or whose pre-image cannot be verified; interrupted rollbacks can be safely retried to finish only remaining paths.
 - `kilncode clean dev` removes offline sessions without undoing files. Reusing a corps name never rolls back a prior generation.
-- If a managed edit reports `journal pending`, fix state-directory permissions and run `kilncode journal --json` to reconcile disk state against the pending record before retrying.
+- If a managed edit reports `journal pending`, fix state-directory permissions and run `kilncode journal --repair --json` to reconcile disk state against the pending record before retrying.
 - Built-in edits verify mtime and SHA-256 before writing. Assigning `files` to an executor restricts writes to those exact paths and removes the shell tool. Scan-tracked shell and writable plugins serialize per workspace while managed edits remain concurrent.
 - If `post_file_edit` fails with `changed=true`, inspect the already-saved file and handle only the failed hook step rather than repeating the write.
 - Retryable upstream failures (stream drop, timeout, 429, 5xx) attempt up to five times, then halt cleanly without silently switching models. Resume with `kilncode resume dev` (optionally overriding `--commander`).

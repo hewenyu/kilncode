@@ -110,6 +110,35 @@ void set_role_selection(Settings& self, const std::string& role, const std::stri
 }
 } // namespace
 
+std::string Settings::resolve_model(const std::string& role, const std::string& provider,
+                                    const std::string& model, bool exact) const {
+    if (exact) {
+        const auto& m = select(role, model);
+        if (!provider.empty() && m.provider != provider)
+            throw Error(model + " does not belong to provider " + provider);
+        return model;
+    }
+    const auto& current = role == "commander" ? commander : executor;
+    std::string matched;
+    bool ambiguous = false;
+    for (const auto& item : data.at("roles").at(role).at("candidates")) {
+        const auto& m = profiles.at(item.get<std::string>());
+        if (!provider.empty() && m.provider != provider) continue;
+        if (model.empty()) {
+            if (m.name == current) return current;
+            if (matched.empty()) matched = m.name;
+        } else if (model == m.name) {
+            return m.name;
+        } else if (model == m.model) {
+            ambiguous |= !matched.empty();
+            matched = m.name;
+        }
+    }
+    if (ambiguous) throw Error("ambiguous model name; select its profile or specify --provider");
+    if (matched.empty()) throw Error("no matching provider or model in " + role + " candidates");
+    return matched;
+}
+
 void Settings::assign(const std::string& role, const std::string& name, std::string effort) {
     set_role_selection(*this, role, name, std::move(effort), false);
 }
@@ -162,6 +191,7 @@ Json Settings::choices(const std::string& role) const {
             labels[level.id] = level.label;
         out.push_back({{"profile", id},
                        {"model", m.model},
+                       {"provider", m.provider},
                        {"protocol", m.origin()},
                        {"auth_kind", m.auth.kind},
                        {"auth_source", m.auth.display_source(
@@ -177,6 +207,7 @@ Json Settings::routing() const {
     for (auto role : {"commander", "executor", "auditor"}) {
         auto m = active(role);
         out[role] = {{"profile", m.name},
+                     {"provider", m.provider},
                      {"protocol", m.origin()},
                      {"model", m.model},
                      {"auth_kind", m.auth.kind},

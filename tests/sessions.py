@@ -15,6 +15,127 @@ class Sessions(CLI):
         super().setUp()
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
 
+    def test_session_read_lock_is_independent_of_corps_name(self):
+        for name in ("blackboard", "file_journal"):
+            with self.subTest(name=name):
+                w = self.window(name)
+                w.send("inspect")
+                w.expect("成功")
+                w.send("/show")
+                w.expect("session_meta", timeout=2)
+                w.send("/context")
+                w.expect('"instructions"')
+                w.send("/stats")
+                w.expect('"profiles"')
+                self.assertEqual(self.rpc(name)["corps_id"], name)
+                w.exit()
+
+    def test_recovered_wave_counts_all_omitted_changes_and_risks(self):
+        # Reuse the same real wave prefix with successively longer paths to exercise
+        # all three compaction stages without creating thousands of files on disk.
+        self.sequence(answer(call("spawn_unit", {"task": "inspect"}, "wave")),
+                      answer(text="finished"), answer(text="done"))
+        self.cli("--name", "lead", "swarm", "collect")
+        path = next(self.home.rglob("lead.jsonl"))
+        snapshot = next(self.home.rglob("lead.meta.json"))
+        rows = self.events("lead")
+        member = next(e for e in rows if e["type"] == "subagent_result")
+        cut = member["seq"]
+        meta = json.loads(snapshot.read_text())
+        meta.update(seq=cut, status="tool_running", unfinished=True, tool="spawn_unit")
+        for width, keep in ((1250, 16), (1800, 4), (6300, 0)):
+            with self.subTest(width=width):
+                member["payload"].update(changes=["a" * width + str(n) for n in range(20)],
+                                         risks=["warning" + str(n) for n in range(12)])
+                path.write_text("".join(json.dumps(e) + "\n" for e in rows[:cut]))
+                snapshot.write_text(json.dumps(meta))
+                self.sequence(answer(text="checked"))
+                self.cli("resume", "lead")
+                result = next(e["payload"] for e in self.events("lead") if e["type"] == "tool_result")
+                report, = json.loads(result["content"])["reports"]
+                self.assertEqual(len(report.get("changes", [])), keep)
+                for key, total in (("changes", 20), ("risks", 12)):
+                    if keep:
+                        self.assertEqual(len(report[key]) + report[key + "_omitted"], total)
+                    else:
+                        self.assertEqual(report[key + "_count"], total)
+
+    def test_no_room_for_tool_summary_rejects_oversized_request(self):
+        self.config({"profiles": {"pair": {"context_limit": 8192}}}, local=True)
+        self.cli("--name", "size", "probe")
+        setup = next(e["payload"] for e in self.events("size")
+                     if e["type"] == "session_meta" and e["payload"]["kind"] == "setup")
+        text = json.dumps(setup, ensure_ascii=False, separators=(",", ":"))
+        ascii_chars = sum(c.isascii() for c in text)
+        setup_tokens = (ascii_chars + 3) // 4 + len(text) - ascii_chars
+        (self.root / "large").write_text("a" * 16000)
+        for left in (1, 32, 48, 49):
+            with self.subTest(left=left):
+                # Include the two 16-token margins and the empty notes array.
+                task = "a b c d ".ljust(4 * (8192 - 33 - setup_tokens - left), "x")
+                self.api.requests.clear()
+                self.sequence(answer(call("read_file", {"path": "large"})), answer(text="wrong"))
+                result = self.cli("--name", f"n{left}", code=1, input=task)
+                self.assertIn("context", result.stderr)
+                self.assertEqual(len(self.api.requests), 1)
+                self.assertEqual(sum(e["type"] == "model_request" for e in self.events(f"n{left}")), 1)
+
+    def test_compaction_keeps_only_live_events_with_exact_historical_replay(self):
+        self.config({"profiles": {"pair": {"context_limit": 8192}}}, local=True)
+        (self.root / "large").write_text("line " * 2600)
+        self.sequence(*(answer(call("read_file", {"path": "large"}, "same")) for _ in range(8)),
+                      answer(text="first answer"), answer(text="second answer"))
+        self.cli("--name", "long", "first task")
+        w = self.window("long", resume=True)
+        w.send("second task")
+        w.expect("second answer")
+        self.wait(lambda: self.rows("long")[0]["status"] == "idle")
+        data = self.events("long")
+        boundary = max(e["seq"] for e in data if e["type"] == "compaction")
+        self.assertGreater(boundary, 20)
+        self.assertEqual([e["seq"] for e in data], list(range(1, len(data) + 1)))
+        self.assertEqual([t["task"] for t in self.rpc("long", "tail_turns")["turns"]],
+                         ["first task", "second task"])
+        for n, (_, _, body) in enumerate(self.api.requests, 1):
+            self.assertEqual(self.context("long", n), body)
+        self.assertEqual(sum(e["type"] == "session_meta" and e["payload"]["kind"] == "setup"
+                             for e in data), 1)
+        self.assertEqual(self.rpc("long")["context"].get("resident_events", len(data)),
+                         len(data) - boundary + 1)
+        self.assertEqual([t["task"] for t in self.rpc("long", "tail_turns", limit=1)["turns"]],
+                         ["second task"])
+
+    def test_interrupted_call_after_compaction_repairs_with_global_id(self):
+        self.config({"profiles": {"pair": {"context_limit": 8192}}}, local=True)
+        (self.root / "large").write_text("line " * 3600)
+        self.sequence(answer(call("read_file", {"path": "large"}, "first")),
+                      answer(call("read_file", {"path": "large"}, "second")),
+                      answer(call("read_file", {"path": "."}, "legacy/id")),
+                      answer(text="completed"))
+        self.cli("--name", "repair", "keep this goal")
+        log = next(self.home.rglob("repair.jsonl"))
+        snapshot = next(self.home.rglob("repair.meta.json"))
+        data = self.events("repair")
+        cut = next(e["seq"] for e in data if e["type"] == "tool_call"
+                   and e["payload"]["call_id"] == "legacy/id")
+        self.assertTrue(any(e["type"] == "compaction" for e in data[:cut]))
+        log.write_text("".join(json.dumps(e) + "\n" for e in data[:cut]))
+        meta = json.loads(snapshot.read_text())
+        meta.update(seq=cut, unfinished=True, status="tool_running")
+        snapshot.write_text(json.dumps(meta))
+        self.sequence(answer(text="resumed"))
+        self.cli("resume", "repair")
+        events = self.events("repair")
+        synthetic, = [e for e in events if e["payload"].get("synthetic")]
+        self.assertEqual((synthetic["seq"], synthetic["payload"]["status"]), (cut + 1, "unknown"))
+        body = self.api.requests[-1][2]
+        self.assertEqual(self.context("repair", 4), body)
+        pairs = [item["call_id"] for item in body["input"] if "call_id" in item]
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(pairs[0], pairs[1])
+        self.assertNotEqual(pairs[0], "legacy/id")
+        self.assertEqual(sum(e["type"] == "user_input" for e in events), 1)
+
     def test_committed_answer_beats_stale_thinking_snapshot(self):
         saved = {}
 

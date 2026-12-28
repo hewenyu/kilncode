@@ -56,6 +56,77 @@ class Waves(CLI):
             if boundary == "committed":
                 self.assertEqual(row, committed["payload"])
 
+    def test_irrelevant_tools_cannot_verify_a_failed_wave(self):
+        for name, arguments in (("blackboard_post", {"content": "update"}), ("corps_list", {})):
+            with self.subTest(name=name):
+                self.sequence(answer(call("spawn_unit", {"task": "work", "max_turns": 1}, "wave")),
+                              answer(call("read_file", {"path": "."}, "work")),
+                              answer(call(name, arguments, "unrelated")), answer(text="done"))
+                res = self.cli("--name", name, "swarm", "inspect", code=1)
+                self.assertIn("did not complete a successful wave", res.stderr)
+                self.assertNotIn("has completed successfully", self.api.requests[-1][2]["instructions"])
+                replies = [r["payload"] for r in self.events(name) if r["type"] == "assistant_output"]
+                self.assertFalse(replies[-1]["final"])
+
+    def test_wave_review_needs_a_file_or_check_output_not_a_directory_or_silent_command(self):
+        (self.root / "listing").mkdir()
+        cases = [("read_file", {"path": "."}, 1), ("read_file", {"path": "listing"}, 1),
+                 ("shell", {"command": "true"}, 1),
+                 ("shell", {"command": "test -d listing && echo verified"}, 0)]
+        for index, (tool, arguments, expected) in enumerate(cases):
+            with self.subTest(tool=tool, arguments=arguments):
+                arguments["verify_wave"] = "wave-01"
+                self.sequence(answer(call("spawn_unit", {"task": "work", "max_turns": 1}, "wave")),
+                              answer(call("read_file", {"path": "."}, "work")),
+                              answer(call(tool, arguments, "inspect")), answer(text="reviewed"))
+                name = "review" + str(index)
+                self.cli("--name", name, "swarm", "inspect", code=expected)
+                outputs = [e["payload"] for e in self.events(name) if e["type"] == "assistant_output"]
+                self.assertEqual(outputs[-1]["final"], expected == 0)
+
+    def test_all_failed_wave_needs_a_successful_check_for_the_right_wave_on_resume(self):
+        (self.root / "evidence").write_text("verified")
+        for index, target in enumerate((None, "wave-02", "wave-01")):
+            with self.subTest(target=target):
+                name = f"allfailed{index}"
+                args = {"path": "evidence"}
+                if target:
+                    args["verify_wave"] = target
+                self.sequence(answer(call("spawn_unit", {"task": "work", "max_turns": 1}, "wave")),
+                              answer(call("read_file", {"path": "."}, "work")),
+                              *[(503, {"error": "retry"})] * 5,
+                              answer(call("read_file", args, "inspect")), answer(text="reviewed"))
+                self.cli("--name", name, "swarm", "inspect", code=3)
+                self.cli("resume", name, code=0 if target == "wave-01" else 1)
+                self.assertNotIn("has completed successfully", self.api.requests[-1][2]["instructions"])
+                if target == "wave-01":
+                    self.assertIn("failed", self.api.requests[-1][2]["instructions"])
+
+    def test_rebuild_latest_members_even_if_snapshot_already_saw_last_result(self):
+        for completed in (1, 2):
+            with self.subTest(completed=completed):
+                name = f"lead{completed}"
+                self.sequence(answer(call("spawn_unit", {"units": [{"task": "a"}, {"task": "b"}]}, "w")),
+                              answer(text="first"), answer(text="second"), answer(text="done"))
+                self.cli("--name", name, "swarm", "inspect")
+                log = next(self.home.glob(f"workspaces/*/sessions/{name}.jsonl"))
+                snapshot = log.parent.parent / f"run/{name}.meta.json"
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                reports = [e for e in events if e["type"] == "subagent_result"][:completed]
+                cut = reports[-1]["seq"]
+                log.write_text("".join(json.dumps(e) + "\n" for e in events[:cut]))
+                meta = json.loads(snapshot.read_text())
+                meta.update(seq=cut, status="tool_running", tool="spawn_unit", unfinished=True,
+                            summary="", last_units=[], active_units=[])
+                snapshot.write_text(json.dumps(meta))
+                self.sequence(answer(text="reviewed"))
+                self.cli("resume", name, code=1 if completed == 1 else 0)
+                units = self.rows(name)[0]["last_units"]
+                self.assertEqual(len(units), 2)
+                self.assertCountEqual([u["actor"] for u in units if u["status"] == "done"],
+                                      [r["payload"]["actor"] for r in reports])
+                self.assertEqual(sum(u["status"] == "missing" for u in units), 2 - completed)
+
     def test_complete_reports_survive_interrupted_wave_commit(self):
         self.resume_at("complete")
 
