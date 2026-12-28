@@ -18,7 +18,7 @@
 | 账本与回滚 | `/journal [代号]`、`/rollback [轮次]` | `kilncode journal [代号]`、`kilncode rollback 代号 [轮次]` |
 | 插件与清理 | `/forge 哈希 插件名`、`/clean [代号]` | `kilncode forge 哈希 插件名`、`kilncode clean [代号]` |
 
-`/status`、`/corps` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信绑定原任务。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
+`/status`、`/corps` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信按原消息编号写入收件箱，即使发件人的控制连接暂时不可用也能投递。写入失败时保留待发内容，在续接时重试。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
 
 ## 本机接口
 
@@ -35,6 +35,8 @@ kilncode rpc ci '{"op":"control","action":"resume"}'
 ```
 
 - `snapshot` 含 `routing`、`candidates`、`context`、`territory`、`active_units`、`last_units`、`changes` 和 `pending_approvals`。非法档位的 UDS 错误对象包含 `available_levels`。
+- 同一 `session_id` 内按 `revision` 比较快照新旧。每次刷新都会递增，即使日志序号和毫秒时间戳都未变化。控制台用列表确认代号对应的会话，丢弃较旧的状态和上一会话迟到的推送。
+- `text_delta.attempt` 从 1 开始。收到指挥官的 `upstream_retry` 后丢弃本次显示的草稿，再从下一次尝试接收片段。
 - `control` 支持 `pause`、`resume`、`abort_tool`。`shutdown` 只适用于后台兵团。已关闭的兵团需要 `kilncode resume <代号>`。关闭后仍可以 `send` 投递离线消息。
 - `send_msg` 含 `from`、`content`、`priority` 和可选 `kind`。优先级为 `normal` 或 `urgent`。默认 `instruction` 会进入收件方的审核与任务循环，`note` 仅提供上下文，`reply` 用 `in_reply_to` 关联原始请求。发送方名称用于协作寻址，同一系统用户下的进程彼此信任。
 - `approval_requested` 的 `payload` 包含 `approval_id`、执行者、参数、目标和审核原因。取最新快照中的编号发 `{"op":"resolve_approval","approval_id":"…","decision":"reject","note":"请缩小范围"}`。裁决可为 `allow_once`、`allow_and_whitelist`、`reject`。第一份有效裁决生效，重复提交返回错误。
@@ -56,4 +58,4 @@ with socket.socket(socket.AF_UNIX) as client:
 
 运行 `kilncode ui`，或指定 `--port 8321`。服务只监听 IPv4 环回地址，随机生成访问凭据。网址片段不会发给 HTTP 服务，页面读取后将其移入当前标签页的会话存储并清除网址片段。请使用启动时的完整链接。
 
-控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。所有 API 请求要带 `X-Kiln-Token`。网页还支持 `journal`、`board`、`resume`，以及对历史兵团的 `tail_turns`。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。
+控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。所有 API 请求要带 `X-Kiln-Token`。网页还支持 `journal`、`board`、`resume`，以及对历史兵团的 `tail_turns`。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程。通过 `-C` 从其他目录启动时，后台进程继承解析后的绝对状态目录。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。
