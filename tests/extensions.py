@@ -219,5 +219,21 @@ print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn"
         self.check_post_edit_failure("json.load(sys.stdin); import time; time.sleep(20)")
 
 
+    def test_post_edit_hook_abort_preserves_commit(self):
+        self.install("format", 'json.load(sys.stdin); open("../started", "w").close(); import time; time.sleep(30)',
+                     kind="hook", hook_point="post_file_edit")
+        self.sequence(answer(call("edit_file", {"path": "draft", "new_str": "saved"})))
+        w = self.window("dev")
+        w.send("write")
+        self.wait(lambda: (self.base / "started").exists())
+        self.rpc("dev", "control", action="abort_tool")
+        w.expect("interrupted")
+        w.expect("dev ›")
+        result, = [e["payload"] for e in self.events("dev") if e["type"] == "tool_result"]
+        self.assertEqual((self.root / "draft").read_text(), "saved")
+        self.assertTrue(result.get("changed"), result)
+        self.assertIn("interrupted", result["hook_error"])
+        self.assertEqual(len(self.api.requests), 1)
+
 if __name__ == "__main__":
     unittest.main()

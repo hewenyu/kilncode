@@ -12,12 +12,15 @@ class Protocols(CLI):
                       stream({"type": "response.output_text.delta", "delta": "discard/"},
                              {"type": "response.output_item.done", "item": call(
                                  "edit_file", {"path": "discard", "new_str": "no"})}),
+                      completed(call("edit_file", {"path": "kept", "new_str": "yes"}),
+                                text="in progress"),
                       completed(text="final"))
         result = self.cli("--name", "pipe", "compose")
         self.assertFalse((self.root / "discard").exists())
+        self.assertEqual((self.root / "kept").read_text(), "yes")
         self.assertEqual(result.stdout, "final\n")
         self.assertEqual([e["payload"]["text"] for e in self.events("pipe")
-                          if e["type"] == "assistant_output"], ["final"])
+                          if e["type"] == "assistant_output"], ["in progress", "final"])
 
     def test_subscriber_can_discard_wrong_attempt(self):
         w = self.window("live")
@@ -84,6 +87,7 @@ class Protocols(CLI):
 
         self.api.get_respond = interrupt
         w.send("abort")
+        w.expect("kilncode: interrupted")
         w.expect("cancel ›")
         w.exit()
         self.assertEqual(len(self.api.requests), 2)
