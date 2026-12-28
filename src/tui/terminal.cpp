@@ -959,8 +959,10 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         auto caret = cursor_;
         if (pasting && !paste.empty() && !overflow) {
             preview = text;
-            preview.insert(cursor_, paste);
-            caret += paste.size();
+            // Avoid laying out the entire unfinished block on every network poll.
+            const std::string_view label = paste.size() > 256 ? "[粘贴中…]" : std::string_view(paste);
+            preview.insert(cursor_, label);
+            caret += label.size();
             view = preview;
         }
         if (login_argument(view)) view = "/login ***";
@@ -1058,7 +1060,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     };
 
     bool dirty = true;
-    int budget = 2048; // Never starve the network pump behind a large paste.
+    int budget = 8192; // Never starve the network pump behind a large paste.
     std::chrono::steady_clock::time_point next_tick{};
     for (;;) {
         if (terminating || (running && interrupted)) return Input::Exit;

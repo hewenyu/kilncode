@@ -161,6 +161,19 @@ class Terminal(CLI):
         self.assertEqual(self.tasks(), ["first"] + ["next-" + str(i) for i in range(8)])
         self.type("\025")
 
+    def test_live_paste_shows_a_bounded_preview_before_the_terminator(self):
+        release = self.begin_busy()
+        block = "line\n" * 1600
+        self.type("\033[200~" + block)
+        self.w.expect("[粘贴中…]", timeout=3)
+        self.type("\033[201~")
+        self.w.expect("[粘贴 1601 行]")
+        release.set()
+        self.w.expect("reply-1")
+        self.w.expect("term › [粘贴 1601 行]")
+        self.assertEqual(self.tasks(), ["first"])
+        self.type("\025")
+
     def test_rejected_paste_cannot_queue_a_partial_draft(self):
         release = self.begin_busy()
         self.type("仅草稿\033[200~" + "x" * (128 * 1024) + "\033[201~\t")
