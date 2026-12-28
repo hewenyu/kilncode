@@ -108,7 +108,7 @@ struct Settings {
     std::string catalog_key(const ModelProfile& profile) const;
     void save_default(const std::string& profile, const std::string& effort,
                       const std::string& role = "commander");
-    void set_context(uint32_t limit, double ratio, bool persist);
+    void set_context(const std::string& name, uint32_t limit, double ratio, bool persist);
     void update_provider_key(const ModelProfile& profile, const std::string& key, bool remember_key);
     Json worker_route(const std::string& name) const;
     void restore_worker_route(const std::string& name, const Json& route);
