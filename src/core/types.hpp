@@ -110,6 +110,8 @@ struct Settings {
                       const std::string& role = "commander");
     void set_context(uint32_t limit, double ratio, bool persist);
     void update_provider_key(const ModelProfile& profile, const std::string& key, bool remember_key);
+    Json worker_route(const std::string& name) const;
+    void restore_worker_route(const std::string& name, const Json& route);
     bool project_pins(const std::string& role) const { return project_candidates_.contains(role); }
     TransportOptions wire(const ModelProfile& profile, const Pump& pump = {}) const;
     std::string clean(std::string text) const;

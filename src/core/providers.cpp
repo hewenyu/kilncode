@@ -28,6 +28,17 @@ std::string key_slot(const std::string& name, const std::string& url) {
     return "KILNCODE_LOCAL_" + sha256(name + "\n" + url).substr(0, 24);
 }
 
+// Compare the effective destination without adding private endpoint data to the worker frame.
+std::string worker_target(const ModelProfile& m) {
+    return sha256(dump(Json::array({m.name, m.provider, m.origin(), m.base_url, m.model,
+                                    m.auth.endpoint_path, m.auth.append_v1})));
+}
+
+void validate_window(uint32_t limit, double ratio) {
+    if (limit < 64 || limit > 16000000 || !std::isfinite(ratio) || ratio <= 0 || ratio > 1)
+        throw Error("上下文窗口或压缩比例超出范围。");
+}
+
 void bind_key(Json& profile, const std::string& slot) {
     profile["api_key_env"] = slot;
     if (profile.contains("auth")) {
@@ -275,8 +286,7 @@ void Settings::save_default(const std::string& profile, const std::string& effor
 }
 
 void Settings::set_context(uint32_t limit, double ratio, bool persist) {
-    if (limit < 64 || limit > 16000000 || !std::isfinite(ratio) || ratio <= 0 || ratio > 1)
-        throw Error("上下文窗口或压缩比例超出范围。");
+    validate_window(limit, ratio);
     auto& profile = profiles.at(commander);
     if (persist) {
         UserConfig file(paths);
@@ -318,5 +328,37 @@ void Settings::update_provider_key(const ModelProfile& profile, const std::strin
     staged.rebuild_secret_values();
     if (remember) file.commit();
     *this = std::move(staged);
+}
+
+Json Settings::worker_route(const std::string& name) const {
+    const auto& m = profiles.at(name);
+    const auto source = key_sources_.find(name);
+    return {{"target", worker_target(m)},
+            {"session_key", source != key_sources_.end() && source->second == "session"},
+            {"context_limit", m.context_limit},
+            {"compact_ratio", m.compact_ratio}};
+}
+
+void Settings::restore_worker_route(const std::string& name, const Json& route) {
+    auto it = profiles.find(name);
+    if (it == profiles.end() || route.at("target") != worker_target(it->second))
+        throw Error("执行模型配置已变更，请重新打开会话。");
+    auto& m = it->second;
+    const auto limit = route.at("context_limit").get<uint32_t>();
+    const auto ratio = route.at("compact_ratio").get<double>();
+    validate_window(limit, ratio);
+    m.context_limit = limit;
+    m.compact_ratio = ratio;
+
+    // The existing secrets frame carries the key. A freshly loaded environment-based
+    // or anonymous profile still needs its in-memory binding to that slot restored.
+    if (route.at("session_key").get<bool>()) {
+        const auto slot = key_slot(name, m.base_url);
+        if (!secrets.contains(slot) || secrets.at(slot).empty()) throw Error("缺少本次会话密钥。");
+        auto& def = data["profiles"][name];
+        bind_key(def, slot);
+        m.auth = AuthSpec::parse(name, def);
+        key_sources_[name] = "session";
+    }
 }
 } // namespace kilncode

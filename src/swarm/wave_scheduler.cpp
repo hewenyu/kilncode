@@ -439,6 +439,7 @@ int run_wave_worker(int fd) {
         child.timeout = u.value("timeout", cfg.timeout);
         child.channel = fd;
 
+        cfg.restore_worker_route(child.profile, u.at("route"));
         cfg.assign("commander", commander, commander_effort);
         cfg.assign("executor", child.profile, child.effort);
 
@@ -767,6 +768,7 @@ void WaveScheduler::spawn_wave_jobs(WaveContext& ctx) {
         Json unit_json = {{"name", u.name},
                           {"actor", u.actor},
                           {"profile", u.profile},
+                          {"route", cfg.worker_route(u.profile)},
                           {"effort", u.effort},
                           {"task", u.task},
                           {"system", u.system},
