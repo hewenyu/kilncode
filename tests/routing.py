@@ -60,6 +60,13 @@ class Routing(CLI):
         win.expect("Enter 确认")
         win.send("设为默认" if default else "")
 
+    def feedback(self, win, model, role="主力模型", default=False):
+        message = win.expect("下次请求生效")
+        scope = "已设为默认" if default else "仅本次会话"
+        self.assertIn(f"{role} {model} · {scope}", message)
+        self.assertNotIn("commander  ", message)
+        self.assertNotIn("executor  ", message)
+
     @staticmethod
     def key_menu(win):
         win.send("/provider")
@@ -86,7 +93,7 @@ class Routing(CLI):
         win.expect("选择推理强度")
         win.send("max")
         self.scope(win)
-        win.expect("pair (max)")
+        self.feedback(win, "two · max")
         self.assertEqual(self.api.requests, [])
         win.send("first request")
         win.expect("成功")
@@ -171,7 +178,7 @@ class Routing(CLI):
         win.expect("无推理档位", timeout=2)
         win.send("locked")
         self.scope(win)
-        win.expect("locked (high)")
+        self.feedback(win, "one · high")
         self.assertFalse(self.api.requests)
 
     def test_replacing_key_uses_new_value_and_still_redacts_previous_one(self):
@@ -222,14 +229,12 @@ class Routing(CLI):
         self.assertIn("推理预算 8500", win.expect("Enter 确认"))
         win.send("deep")
         self.scope(win)
-        win.expect("budget (deep)")
-        win.expect("仅本次会话")
+        self.feedback(win, "thinking · deep")
         win.send("/effort")
         win.expect("选择推理强度")
         win.send("off")
         self.scope(win)
-        win.expect("budget (off)")
-        win.expect("仅本次会话")
+        self.feedback(win, "thinking · off")
         self.assertFalse(self.api.requests)
 
     def test_provider_key_rechecks_selection_before_accepting_a_key(self):
@@ -267,11 +272,11 @@ class Routing(CLI):
         win.expect("选择推理强度")
         win.send("max")
         self.scope(win, default=True)
-        win.expect("已设为默认")
+        self.feedback(win, "two · max", "执行模型", default=True)
         self.model_menu(win)
         win.send("fast")
         self.scope(win)
-        win.expect("fast (-)")
+        self.feedback(win, "none")
         routes = self.rpc("roles")["routing"]
         self.assertEqual(routes["commander"]["profile"], "fast")
         self.assertEqual(routes["executor"]["reasoning_level"], "max")
@@ -281,6 +286,72 @@ class Routing(CLI):
         self.assertEqual((saved["commander"]["profile"], saved["commander"]["reasoning_level"]),
                          ("pair", "high"))
         self.assertEqual(saved["auditor"]["profile"], "judge")
+        self.assertFalse(self.api.requests)
+
+    def test_role_startup_effort_is_distinct_from_the_model_preset_and_live_choice(self):
+        self.data["roles"]["commander"]["default_reasoning"] = "max"
+        self.config(self.data)
+        win = self.window("defaults", "--model", "fast")
+        self.model_menu(win)
+        models = win.expect("Enter 确认")
+        self.assertIn("启动默认", next(row for row in models.splitlines() if "pair" in row))
+        self.assertIn("fast (当前)", models)
+        win.send("pair")
+        win.expect("选择推理强度")
+        levels = win.expect("Enter 确认")
+        self.assertIn("› 上限", levels)
+        self.assertIn("启动默认", levels)
+        self.assertIn("模型预设", levels)
+        self.assertNotIn("(当前)", levels)
+        win.send("")
+        self.scope(win)
+        self.feedback(win, "two · max")
+        self.assertEqual(self.rpc("defaults")["routing"]["commander"]["reasoning_level"], "max")
+        win.send("/model pair high")
+        win.expect("pair (high)")
+        win.send("/effort")
+        win.expect("选择推理强度")
+        levels = win.expect("Enter 确认")
+        self.assertIn("› high (当前)", levels)
+        self.assertIn("启动默认", next(row for row in levels.splitlines() if "上限" in row))
+        os.write(win.master, b"\003")
+        win.expect("defaults ›")
+        self.assertFalse(self.api.requests)
+
+    def test_back_to_model_keeps_focus_on_pending_choice_without_moving_current_marker(self):
+        win = self.window("modelback")
+        self.model_menu(win)
+        win.send("budget")
+        win.expect("选择推理强度")
+        os.write(win.master, b"\033")
+        win.expect("选择模型")
+        rows = win.expect("Enter 确认")
+        self.assertIn("› thinking · budget", rows)
+        self.assertIn("pair (当前)", rows)
+        win.send("")
+        win.expect("选择推理强度 · thinking")
+        os.write(win.master, b"\003")
+        win.expect("modelback ›")
+        self.assertEqual(self.rpc("modelback")["routing"]["commander"]["profile"], "pair")
+        self.assertFalse(self.api.requests)
+
+    def test_back_to_effort_keeps_pending_level_distinct_from_current(self):
+        win = self.window("effortback")
+        self.model_menu(win)
+        win.send("pair")
+        win.expect("选择推理强度")
+        win.send("max")
+        win.expect("应用范围")
+        os.write(win.master, b"\033")
+        win.expect("选择推理强度")
+        rows = win.expect("Enter 确认")
+        self.assertIn("› 上限", rows)
+        self.assertIn("high (当前)", rows)
+        self.assertEqual(self.rpc("effortback")["routing"]["commander"]["reasoning_level"], "high")
+        win.send("")
+        self.scope(win)
+        self.feedback(win, "two · max")
+        self.assertEqual(self.rpc("effortback")["routing"]["commander"]["reasoning_level"], "max")
         self.assertFalse(self.api.requests)
 
     def test_scope_allows_backtracking_before_persisting_main_selection(self):
@@ -298,6 +369,14 @@ class Routing(CLI):
         win.expect("已设为默认")
         self.assertEqual(json.loads(self.cli("models").stdout)["routing"]["commander"]["reasoning_level"],
                          "max")
+        win.send("/model fast")
+        win.expect("fast (-)")
+        self.model_menu(win)
+        win.send("pair")
+        win.expect("选择推理强度")
+        self.assertIn("› 上限", win.expect("Enter 确认"))
+        os.write(win.master, b"\003")
+        win.expect("default ›")
         self.assertFalse(self.api.requests)
 
     def test_human_context_units_are_consistent_in_menus_and_status(self):
@@ -314,22 +393,53 @@ class Routing(CLI):
         win.expect("units ›")
         win.send("/status")
         win.expect("/1M")
-        win.expect("units ›")
+        self.assertIn("压缩阈值 80%（约 800K）", win.expect("units ›"))
         win.send("/window")
-        win.expect("上下文窗口")
+        win.expect("上下文窗口 · 主力模型 · two")
         win.send("512K")
         win.expect("自动压缩比例 · 上下文 512K")
+        self.assertIn("80%（约 409.6K）", win.expect("Enter 确认"))
         win.send("80%")
         win.expect("应用范围")
         self.assertIn("512K", win.expect("Enter 确认"))
         win.send("")
-        win.expect("512K · 压缩 80% · 仅本次会话")
+        win.expect("512K · 压缩阈值 80%（约 409.6K） · 仅本次会话")
         self.assertEqual(self.rpc("units")["context"]["limit"], 512000)
 
-    def test_manual_context_accepts_displayed_units_and_fractional_ratios(self):
-        win = self.window("manual")
+    def test_backtracking_preserves_custom_live_window_and_pending_presets(self):
+        self.data["profiles"]["pair"]["compact_ratio"] = .75
+        self.config(self.data)
+        win = self.window("windowback")
         win.send("/window")
         win.expect("上下文窗口")
+        win.send("512K")
+        win.expect("自动压缩比例")
+        os.write(win.master, b"\033")
+        win.expect("上下文窗口")
+        sizes = win.expect("Enter 确认")
+        self.assertIn("› 512K", sizes)
+        self.assertIn("200K (当前)", sizes)
+        win.send("")
+        win.expect("自动压缩比例")
+        win.send("90%")
+        win.expect("应用范围")
+        os.write(win.master, b"\033")
+        win.expect("自动压缩比例")
+        ratios = win.expect("Enter 确认")
+        self.assertIn("› 90%（约 460.8K）", ratios)
+        self.assertIn("75%（约 384K） (当前)", ratios)
+        os.write(win.master, b"\003")
+        win.expect("windowback ›")
+        live = self.rpc("windowback")["context"]
+        self.assertEqual((live["limit"], live["compact_ratio"]), (200000, .75))
+        self.assertFalse(self.api.requests)
+
+    def test_manual_context_accepts_displayed_units_and_fractional_ratios(self):
+        self.data["roles"]["executor"]["default"] = "pair"
+        self.config(self.data)
+        win = self.window("manual")
+        win.send("/window")
+        win.expect("上下文窗口 · 主力与执行共用 · two")
         win.send("自定义")
         win.expect("输入上下文窗口")
         win.send("2M")
@@ -338,9 +448,11 @@ class Routing(CLI):
         win.expect("输入压缩比例")
         win.send("0.65")
         self.scope(win)
-        win.expect("2M · 压缩 65% · 仅本次会话")
-        context = self.rpc("manual")["context"]
+        win.expect("2M · 压缩阈值 65%（约 1.3M） · 仅本次会话")
+        snapshot = self.rpc("manual")
+        context = snapshot["context"]
         self.assertEqual((context["limit"], context["compact_ratio"]), (2000000, .65))
+        self.assertEqual(snapshot["routing"]["executor"]["context_limit"], 2000000)
 
     def test_context_presets_and_custom_threshold_validate_and_persist(self):
         win = self.window("limits")
@@ -353,7 +465,7 @@ class Routing(CLI):
         win.expect("自动压缩比例")
         win.send("70%")
         self.scope(win)
-        win.expect("压缩 70% · 仅本次会话")
+        win.expect("压缩阈值 70%（约 358.4K） · 仅本次会话")
         self.assertEqual(self.rpc("limits")["routing"]["commander"]["context_limit"], 512000)
         self.assertEqual(json.loads(self.cli("models").stdout)["routing"]["commander"]["context_limit"],
                          200000)
@@ -397,11 +509,17 @@ class Routing(CLI):
         win.send("")
         self.provider_limits(win)
 
-    @staticmethod
-    def provider_limits(win):
+    def provider_limits(self, win):
         win.expect("上下文窗口")
+        sizes = win.expect("Enter 确认")
+        self.assertIn("此提供商的所有模型", sizes)
+        self.assertIn("› 128K", sizes)
+        self.assertNotIn("(当前)", sizes)
         win.send("256K")
         win.expect("自动压缩比例")
+        ratios = win.expect("Enter 确认")
+        self.assertIn("› 80%（约 204.8K）", ratios)
+        self.assertNotIn("(当前)", ratios)
         win.send("80%")
         return win.expect("确认提供商")
 
@@ -452,12 +570,16 @@ class Routing(CLI):
         win.expect("选择推理强度")
         win.send("low")
         summary = self.provider_limits(win)
-        self.assertIn("256K", summary)
+        self.assertIn("256K · 压缩阈值 80%（约 204.8K）", summary)
         self.assertNotIn("256000", summary)
         file = self.home / "config.yaml"
         self.assertNotIn(key, file.read_text())
         win.send("")
         win.expect("已保存")
+        outcome = win.expect("fresh ›")
+        self.assertIn("主力 left · high", outcome)
+        self.assertIn("执行 right · low", outcome)
+        self.assertIn("已设为默认", outcome)
         self.assertEqual(file.stat().st_mode & 0o777, 0o600)
         self.assertIn(key, file.read_text())
         for routes in [self.rpc("fresh")["routing"], json.loads(self.cli("models").stdout)["routing"]]:
@@ -483,7 +605,7 @@ class Routing(CLI):
         win.expect("选择推理强度")
         win.send("medium")
         self.scope(win)
-        win.expect("仅本次会话")
+        self.feedback(win, "right · medium")
         win.expect("fresh ›")
         win.send("second request")
         win.expect("成功")
@@ -640,7 +762,8 @@ class Routing(CLI):
 
     def test_direct_commands_no_requests_and_fixed_or_empty_levels(self):
         win = self.window("menu")
-        for cmd, expected in [("/effort max", "pair (max)"), ("/model one", "locked (high)"),
+        for cmd, expected in [("/use commander pair high", "pair (high)"),
+                              ("/effort max", "pair (max)"), ("/model one", "locked (high)"),
                               ("/provider second", "fast (-)"), ("/model pair high", "pair (high)")]:
             win.send(cmd)
             win.expect(expected, timeout=2)
@@ -648,7 +771,7 @@ class Routing(CLI):
         win.expect("选择推理强度")
         win.send("\033[B")
         self.scope(win)
-        win.expect("pair (max)")
+        self.feedback(win, "two · max")
         self.assertEqual(self.rpc("menu")["routing"]["executor"]["profile"], "fast")
         self.assertEqual(self.api.requests, [])
 

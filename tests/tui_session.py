@@ -100,6 +100,14 @@ class TuiSession(CLI):
         self.assertNotIn("不要重放的被拒绝任务", payload)
         self.assertEqual(self.context("reject", 3)["input"], self.api.requests[-1][2]["input"])
 
+    def test_resume_command_gets_a_separate_copyable_line(self):
+        win = Window(self.env, self.root, "small", dimensions=(10, 36))
+        self.addCleanup(win.exit)
+        win.expect("small ›")
+        win.send("exit")
+        win.expect("\r\n  kilncode resume small\r\n", timeout=2)
+        self.assertEqual(win.p.wait(timeout=2), 0)
+
     def test_narrow_welcome_preserves_model_and_full_access_warning(self):
         w = Window(dict(self.env, NO_COLOR="1"), self.root, "slim", dimensions=(20, 36))
         self.addCleanup(w.exit)

@@ -2,7 +2,7 @@
 import json
 import os
 import unittest
-from support import CLI, KEY
+from support import CLI, KEY, Window
 
 
 class Catalog(CLI):
@@ -23,6 +23,20 @@ roles:
         self.api.get_respond = lambda *_: (200, {"data": [
             {"id": "model-1"}, {"id": "model-2"}, {"id": "model-2"}, {"id": "model-3"}]})
 
+    def test_custom_provider_name_and_threshold_recap_fit_a_narrow_window(self):
+        self.file.write_text('providers: {custom: {base_url: "https://example.com"}}')
+        win = Window(self.env, self.root, "first", dimensions=(10, 36))
+        self.addCleanup(win.exit)
+        for prompt, value in [("Enter 开始配置", ""), ("Base URL", self.env["KILNCODE_BASE_URL"]),
+                              ("输入 API 密钥", KEY), ("选择模型", "model-1"), ("选择推理强度", "high"),
+                              ("执行模型", ""), ("上下文窗口", "256K"), ("自动压缩比例", "80%")]:
+            win.expect(prompt)
+            win.send(value)
+        self.assertIn("256K · 压缩阈值 80%（约 204.8K）", win.expect("确认提供商"))
+        win.send("")
+        win.expect("已保存并使用 custom-2")
+        self.assertIn("https://example.com", self.file.read_text())
+
     def models(self):
         win = self.window("library")
         win.send("/provider")
@@ -31,6 +45,7 @@ roles:
         win.expect("选择模型")
         win.expect("刷新模型列表", timeout=1)
         self.assertEqual(self.api.requests, [])
+        self.addCleanup(lambda: os.write(win.master, b"\003") if win.p.poll() is None else None)
         return win
 
     def test_refresh_confirms_only_new_models_and_keeps_role_defaults(self):
@@ -84,6 +99,38 @@ roles:
         self.cli("--model", "private/new", "try")
         self.assertEqual(self.api.requests[0][2]["model"], "private/new")
         self.assertEqual(self.api.requests[0][1]["Authorization"], "Bearer " + KEY)
+
+    def test_session_key_follows_new_models_but_never_replaces_saved_key(self):
+        win = self.window("temp")
+        temporary = "mock-session-catalog"
+        win.send("/provider")
+        for prompt, value in [("选择 API 提供商", "更新"),
+                              ("输入 API 密钥", temporary), ("密钥保存方式", "仅本次"),
+                              ("本次会话已设置", "/provider"), ("选择 API 提供商", "lab"),
+                              ("选择模型", "刷新"), ("发现 2 个新模型", ""),
+                              ("已添加 2 个模型", "model-2"), ("选择推理强度", "low"),
+                              ("仅本次会话", ""), ("temp ›", "hello")]:
+            self.assertNotIn(temporary, win.expect(prompt))
+            win.send(value)
+        win.expect("成功")
+        self.assertEqual([r[1]["Authorization"] for r in self.api.requests],
+                         ["Bearer " + temporary] * 2)
+        self.assertEqual(self.api.requests[-1][2]["model"], "model-2")
+        self.assertEqual(self.file.read_text().count(KEY), 1)
+        self.assertNotIn(temporary, self.file.read_text())
+        self.cli("--model", "model-2", "next")
+        self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer " + KEY)
+
+    def test_changed_connection_rejects_a_pending_addition(self):
+        win = self.models()
+        win.send("刷新")
+        win.expect("发现 2 个新模型")
+        changed = self.file.read_text().replace("/gateway/v1", "/replacement/v1")
+        self.file.write_text(changed)
+        win.send("")
+        win.expect("全局配置与当前模型不同")
+        self.assertEqual(self.file.read_text(), changed)
+        self.assertEqual(len(self.api.requests), 1)
 
     def test_failed_refresh_preserves_catalog_with_manual_path(self):
         win = self.models()

@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from support import BIN, CLI, Handler, answer, call, stream
 
@@ -326,6 +327,100 @@ class TerminalExit(CLI):
                           if e["type"] == "user_input"], ["work"])
         os.write(w.master, b"\003\003")
         self.assertEqual(w.p.wait(timeout=2), 0)
+
+    def test_resize_during_a_blocked_write_does_not_disable_future_redraws(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
+        p = subprocess.Popen([BIN, "--name", "slow"], stdin=slave, stdout=slave, stderr=slave,
+                             cwd=self.root, env=self.env, start_new_session=True)
+        self.addCleanup(p.wait, timeout=2)
+        self.addCleanup(p.kill)
+
+        def expect(text):
+            data = bytearray()
+            deadline = time.monotonic() + 4
+            while text.encode() not in data and time.monotonic() < deadline:
+                if select.select([master], [], [], .1)[0]:
+                    data.extend(os.read(master, 65536))
+            self.assertIn(text.encode(), data[-1024:])
+
+        expect("slow ›")
+        os.write(master, b"test")
+        expect("slow › test")
+        # Use a separate file description to fill the PTY without changing
+        # the CLI's normal blocking stderr. Resize before draining again.
+        writer = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        self.addCleanup(os.close, writer)
+        for _ in range(256):
+            try:
+                if not os.write(writer, b"." * 4096):
+                    break
+            except BlockingIOError:
+                break
+        for _ in range(4):
+            p.send_signal(signal.SIGWINCH)
+            time.sleep(.06)
+        os.write(master, b"y")
+        expect("slow › testy")
+        os.write(master, b"\003\003")
+        self.assertEqual(p.wait(timeout=2), 0)
+
+    def test_suspending_the_cli_pid_or_group_restores_tty_before_the_shell_runs(self):
+        # A separate shell group keeps the CLI's job non-orphaned. Inspect
+        # termios at WIFSTOPPED, before returning the foreground to the job.
+        shell = self.base / "test-shell"
+        shell.write_text("""#!/usr/bin/env python3
+import fcntl, os, signal, sys, termios
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+old = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+os.tcsetpgrp(0, os.getpgrp())
+saved = termios.tcgetattr(0)
+pid = os.fork()
+if not pid:
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpgrp())
+    signal.signal(signal.SIGTTOU, old)
+    os.execv(os.environ["TEST_CLI"], [os.environ["TEST_CLI"], *sys.argv[1:]])
+_, status = os.waitpid(pid, os.WUNTRACED)
+if not os.WIFSTOPPED(status):
+    sys.exit("job did not stop")
+os.tcsetpgrp(0, os.getpgrp())
+if sys.platform == "darwin":
+    fcntl.ioctl(0, termios.FIONREAD, bytes(4))
+print("shell restored", termios.tcgetattr(0) == saved, flush=True)
+os.tcsetpgrp(0, pid)
+resume = os.kill if sys.argv[-1] == "jobpid" else os.killpg
+resume(pid, signal.SIGCONT)
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+""")
+        shell.chmod(0o700)
+        self.env["TEST_CLI"] = BIN
+        for name in ("jobpid", "jobgroup"):
+            with self.subTest(name=name):
+                with patch("support.BIN", str(shell)):
+                    w = self.window(name)
+                pid = self.rpc(name)["pid"]
+                self.assertGreater(pid, 1)
+                self.assertNotEqual(pid, w.p.pid)
+                try:
+                    os.write(w.master, b"draft")
+                    w.expect(name + " › draft")
+                    if name == "jobpid":
+                        os.kill(pid, signal.SIGTSTP)
+                    else:
+                        os.write(w.master, b"\032")
+                    w.expect("shell restored True", timeout=3)
+                    w.expect(name + " › draft", timeout=3)
+                    os.write(w.master, b"\003\003")
+                    self.assertEqual(w.p.wait(timeout=3), 0)
+                finally:
+                    if w.p.poll() is None:
+                        try:
+                            os.killpg(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
 
     def test_foreground_ctrl_c_interrupts_turn_then_exits_and_restores_tty(self):
         # Window uses a detached PTY. Also exercise a real foreground group with
