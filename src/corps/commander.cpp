@@ -517,6 +517,15 @@ int Corps::run() {
     std::unique_ptr<Terminal> terminal;
     if (interactive_) {
         terminal = std::make_unique<Terminal>(opt_.id);
+        terminal->set_status([this] {
+            const auto& m = cfg_.profiles.at(cfg_.commander);
+            auto used = std::min<uint64_t>(log_->tokens(), m.context_limit);
+            auto percent = 100 * (m.context_limit - used) / m.context_limit;
+            auto folder = cfg_.paths.root.filename().string();
+            return printable(m.model) + (cfg_.commander_effort.empty() ? "" : " · " + cfg_.commander_effort) +
+                   "  │  " + printable(folder.empty() ? "/" : folder) + "  │  上下文剩余 " +
+                   std::to_string(percent) + "%  │  ? 快捷键";
+        });
         render_status(meta_, true);
     }
     std::cerr << "  @" << opt_.id << "  " << cfg_.mode();

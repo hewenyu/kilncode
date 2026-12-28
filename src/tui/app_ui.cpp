@@ -5,6 +5,7 @@
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/dom/node.hpp>
 #include <ftxui/screen/screen.hpp>
+#include <ftxui/screen/string.hpp>
 #include <iostream>
 #include <memory>
 #include <poll.h>
@@ -67,7 +68,7 @@ void leave_alt_screen_guard() {
 int width() {
     winsize size{};
     ioctl(STDERR_FILENO, TIOCGWINSZ, &size);
-    return std::clamp(size.ws_col ? int(size.ws_col) - 1 : 96, 30, 130);
+    return std::clamp(size.ws_col ? int(size.ws_col) - 1 : 79, 1, 130);
 }
 void draw_frame(Element e) {
     auto screen = Screen::Create(Dimension::Fixed(width()), Dimension::Fit(e));
@@ -130,27 +131,28 @@ void render_status(const Json& meta, bool welcome) {
     std::string model = "CMD: " + printable(route(routes.at("commander")));
     std::string executor = "EXEC: " + printable(route(routes.at("executor")));
     std::string usage = "CTX: " + dump(context.at("used")) + "/" + dump(context.at("limit"));
-    if (std::getenv("NO_COLOR")) {
-        std::cerr << title << " | " << model << " | " << executor << " | " << usage << " | " << mode
-                  << "\n";
-        return;
+    const bool color = !std::getenv("NO_COLOR");
+    if (welcome) {
+        if (color) std::cerr << "\033[38;5;109m";
+        std::cerr << "kilncode " KILNCODE_VERSION;
+        if (color) std::cerr << "\033[0m";
+        std::cerr << "  " << printable(one_line(meta.value("root", ""), 88)) << "\n";
     }
-    Elements rows;
-    if (welcome)
-        rows.push_back(hbox({text(" ◆ kilncode " KILNCODE_VERSION "  ") | bold | color(accent),
-                             text(printable(one_line(meta.value("root", ""), 88))) | dim}));
-    rows.push_back(hbox({text(" " + title) | bold | color(teal), filler(),
-                         text(usage + "   " + mode + " ") | color(accent)}));
-    if (int(model.size() + executor.size()) + 9 < width())
-        rows.push_back(hbox({text(" " + model), text("  │  ") | dim, text(executor)}));
-    else {
-        rows.push_back(text(" " + model));
-        rows.push_back(text(" " + executor));
+    if (color) std::cerr << "\033[2m";
+    int used = 0;
+    int cols = width();
+    for (const auto& part : {title, model, executor, usage, mode}) {
+        int cells = ftxui::string_width(part);
+        if (used && used + 5 + cells > cols) {
+            std::cerr << "\n";
+            used = 0;
+        }
+        if (used) std::cerr << "  │  ";
+        std::cerr << part;
+        used += (used ? 5 : 0) + cells;
     }
-    if (welcome)
-        rows.push_back(text(" /help  帮助   /corps  兵团   /swarm  蜂群   /effort  思考等级") |
-                       dim);
-    draw_frame(vbox(std::move(rows)) | borderRounded);
+    if (color) std::cerr << "\033[0m";
+    std::cerr << "\n";
 }
 
 ApprovalConsoleHooks terminal_approval_hooks(bool headless) {

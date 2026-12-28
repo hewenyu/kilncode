@@ -6,6 +6,8 @@
 
 | 操作 | TUI | CLI |
 | --- | --- | --- |
+| 选择提供商、模型与强度 | `/provider`、`/model`、`/effort` | `kilncode --provider flash -m flash --effort high` |
+| 查询可用配置 | `/models` | `kilncode models` |
 | 查看本项目 | `/corps` | `kilncode ls` |
 | 查看所有项目 | `/corps --all` | `kilncode status --all --json` |
 | 检查指定兵团 | `/status ci` | `kilncode status ci` |
@@ -19,6 +21,10 @@
 | 插件与清理 | `/forge 哈希 插件名`、`/clean [代号]` | `kilncode forge 哈希 插件名`、`kilncode clean [代号]` |
 
 `/status`、`/corps` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信按原消息编号写入收件箱，即使发件人的控制连接暂时不可用也能投递。写入失败时保留待发内容，在续接时重试。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
+
+输入 `/` 可以浏览命令，逐字输入筛选，Tab 补全，Esc 收起。对清理、退出、回滚或尚需填参数的命令，按前缀确认只会补全。空行按 `?` 或编辑中按 Ctrl+G 可以打开快捷键。支持 Alt+Enter 换行，能发送对应键序列的终端也可用 Shift+Enter。长文本仅在终端发送括号粘贴标记时折叠。底栏估算上下文余量，窗口太窄时逐项省略。
+
+`journal` 默认只读，遇到正在写入的账本会告知忙碌。确认状态目录可写后，用 `kilncode journal --repair` 补记。网页发消息和切换草稿时使用会话 ID，可防止兵团清理后重用代号时把旧草稿发送给新会话。
 
 ## 本机接口
 
@@ -58,4 +64,4 @@ with socket.socket(socket.AF_UNIX) as client:
 
 运行 `kilncode ui`，或指定 `--port 8321`。服务只监听 IPv4 环回地址，随机生成访问凭据。网址片段不会发给 HTTP 服务，页面读取后将其移入当前标签页的会话存储并清除网址片段。请使用启动时的完整链接。
 
-控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。服务校验唯一 `Host`、`Origin`、`Sec-Fetch-Site`（仅接受缺省、`same-origin` 或 `none`），所有 API 请求使用常量时间比对 `X-Kiln-Token`。`/api/events` 同时最多允许 16 条并发 SSE 流（超出返回 HTTP `429`），多标签页通过 Web Locks 与 `BroadcastChannel` 共享单条连接以免耗尽浏览器连接或服务端线程。网页还支持 `journal`（按兵团真实工作区路径解析，兼容 `-C` 与相对 `KILNCODE_HOME`，待确认冲突时仍只读返回已提交记录）、`board`、`resume`，以及对历史兵团的 `tail_turns`（`limit` 限 `1..50`）。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程，并将标准错误重定向至 `run/<代号>.stderr.log`（随 `kilncode clean` 一并清理）以便排查启动失败；启动超时会终止并回收子进程组。通过 `-C` 从其他目录启动时，后台进程继承解析后的绝对状态目录。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。单次 CLI 调用也支持显式 `run` 子命令与 `--max-steps N` 步数上限（退出码 `0` 正常、`1` 错误、`3` 五次重试后停机、`130` 中断）。
+控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。服务校验唯一 `Host`、`Origin`、`Sec-Fetch-Site`（仅接受缺省、`same-origin` 或 `none`），所有 API 请求使用常量时间比对 `X-Kiln-Token`。`/api/events` 同时最多允许 16 条并发 SSE 流（超出返回 HTTP `429`），多标签页通过 Web Locks 与 `BroadcastChannel` 共享单条连接以免耗尽浏览器连接或服务端线程。网页还支持 `journal`（按兵团真实工作区路径解析，兼容 `-C` 与相对 `KILNCODE_HOME`，待确认冲突时仍只读返回已提交记录）、`board`、`resume`，以及对历史兵团的 `tail_turns`（`limit` 限 `1..50`）。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程，并将标准错误重定向至 `run/<代号>.stderr.log`（随 `kilncode clean` 一并清理）以便排查启动失败；启动超时会终止并回收子进程组。通过 `-C` 从其他目录启动时，后台进程继承解析后的绝对状态目录。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。单次 CLI 调用也支持显式 `run` 子命令与 `--max-steps N` 步数上限（退出码 `0` 正常、`1` 错误、`3` 五次尝试后停机、`130` 中断）。

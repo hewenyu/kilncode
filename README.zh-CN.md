@@ -106,6 +106,19 @@ kilncode ls --all
 kilncode resume dev
 ```
 
+### 在终端里操作
+
+输入 `/` 即可浏览命令，继续输入会逐字筛选。用 ↑↓ 选择、Tab 补全、Enter 确认、Esc 返回。`/provider` 依次选择提供商、模型和该模型支持的推理强度。`/model` 与 `/effort` 可直接进入相应步骤。底栏显示当前模型、推理强度、工作目录和估算的上下文余量。
+
+在空输入框按 `?`，或编辑时按 Ctrl+G 查看快捷键。关闭后保留草稿。Alt+Enter 换行。支持括号粘贴的终端会把长文本折叠成行数提示，提交时展开原文。
+
+```sh
+kilncode --provider flash -m flash --effort high
+kilncode -p flash-messages -c model_reasoning_effort=high
+```
+
+`/provider` 的新增入口和 `kilncode provider add` 都会保存一份全局配置，供下次启动时选用。只需提供密钥所在的**环境变量名**。协议与候选池设置见[配置指南](docs/configuration.md)。
+
 ## 多兵团协作与并发波次
 
 用三个终端分别启动，`-C` 后的路径换成本机项目目录（多个终端也可共用同一目录）：

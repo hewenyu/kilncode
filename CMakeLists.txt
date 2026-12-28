@@ -99,7 +99,7 @@ FetchContent_MakeAvailable(httplib)
 
 add_executable(kilncode
     src/main.cpp
-    src/core/common.cpp src/core/config.cpp src/core/effort.cpp src/core/workspace.cpp
+    src/core/common.cpp src/core/config.cpp src/core/providers.cpp src/core/effort.cpp src/core/workspace.cpp
     src/event/jsonl_store.cpp src/event/compactor.cpp src/event/history.cpp
     src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/protocol/retry_policy.cpp
     src/harness/files.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
@@ -130,7 +130,7 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contracts.py")
-    foreach(suite kernel collaboration swarm extensions web rollback scans sessions protocols wave_recovery)
+    foreach(suite kernel collaboration swarm extensions web rollback scans sessions protocols wave_recovery routing terminal providers)
         add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)

@@ -134,7 +134,7 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
         if (id == global_auditor)
             throw Error("workspace config cannot override auditor profile");
         for (const char* field :
-             {"base_url", "endpoint_path", "auth", "api_key_env", "api_key_envs", "append_v1"}) {
+             {"provider", "base_url", "endpoint_path", "auth", "api_key_env", "api_key_envs", "append_v1"}) {
             if (p.contains(field))
                 throw Error("workspace config cannot override provider endpoints or auth; configure ~/.kilncode/config.json");
         }
@@ -179,7 +179,8 @@ void merge_config(Json& data, const fs::path& file, bool follow_symlink, bool un
 }
 } // namespace
 
-Settings::Settings(Paths p, std::string cli_permission) : paths(std::move(p)), data(defaults()) {
+Settings::Settings(Paths p, std::string cli_permission, bool global_only)
+    : paths(std::move(p)), data(defaults()) {
     const bool has_env_base_url = !env_alias("KILNCODE_BASE_URL", "KILN_BASE_URL", "").empty();
     std::map<std::string, std::string> embedded_default_urls;
     for (const auto& [name, m] : data.at("profiles").items()) {
@@ -189,7 +190,7 @@ Settings::Settings(Paths p, std::string cli_permission) : paths(std::move(p)), d
     std::set<std::string> explicit_endpoint_or_auth;
     const fs::path global_cfg_path = paths.home / "config.json";
     const fs::path local_cfg_path = paths.root / ".kilncode/config.json";
-    merge_config(data, global_cfg_path, true, false, {}, &explicit_endpoint_or_auth);
+    merge_config(data, global_cfg_path, !global_only, false, {}, &explicit_endpoint_or_auth);
     if (!data.contains("corps_defaults") || !data.at("corps_defaults").is_object())
         throw Error("corps_defaults must be an object");
     if (!data.contains("roles") || !data.at("roles").is_object())
@@ -202,17 +203,17 @@ Settings::Settings(Paths p, std::string cli_permission) : paths(std::move(p)), d
         throw Error("permission_mode must be a string");
     const bool global_auto = global_defaults.value("permission_mode", "full") == "auto";
     const bool effective_auto = global_auto || cli_permission == "auto";
-    const bool trusted = is_trusted_workspace(data, paths.root);
     const auto& global_auditor_cfg = data.at("roles").at("auditor");
     if (!global_auditor_cfg.contains("profile") || !global_auditor_cfg.at("profile").is_string())
         throw Error("roles.auditor.profile must be a string");
     const std::string global_auditor = global_auditor_cfg.at("profile").get<std::string>();
-    std::error_code eq_ec;
-    const bool same_config_file =
-        fs::equivalent(local_cfg_path, global_cfg_path, eq_ec) && !eq_ec;
-    if (!same_config_file) {
-        merge_config(data, local_cfg_path, false, !trusted, global_auditor,
-                     trusted ? &explicit_endpoint_or_auth : nullptr);
+    if (!global_only) {
+        std::error_code eq_ec;
+        if (!fs::equivalent(local_cfg_path, global_cfg_path, eq_ec) || eq_ec) {
+            const bool trusted = is_trusted_workspace(data, paths.root);
+            merge_config(data, local_cfg_path, false, !trusted, global_auditor,
+                         trusted ? &explicit_endpoint_or_auth : nullptr);
+        }
     }
     if (!data.contains("corps_defaults") || !data.at("corps_defaults").is_object())
         throw Error("corps_defaults must be an object");
@@ -268,6 +269,11 @@ Settings::Settings(Paths p, std::string cli_permission) : paths(std::move(p)), d
         m.base_url = d.contains("base_url") && d.at("base_url").is_string()
                          ? d.at("base_url").get<std::string>()
                          : std::string{};
+        // A provider groups existing routes. Never infer its label from a private URL.
+        if (d.contains("provider") && !d.at("provider").is_string())
+            throw Error(name + ": provider must be a string");
+        m.provider = d.value("provider", name);
+        if (!identifier(m.provider)) throw Error(name + ": invalid provider ID");
         m.auth = AuthSpec::parse(name, d);
         bool needs_base_url = (m.auth.kind != "sprite_connector");
         if (m.model.empty() || (needs_base_url && m.base_url.empty()))

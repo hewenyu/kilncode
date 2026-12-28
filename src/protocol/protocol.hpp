@@ -4,6 +4,7 @@
 namespace kilncode {
 struct Settings;
 struct ModelProfile;
+void validate_base_url(const std::string& url);
 Json request_body(const Events& events, size_t request_index);
 Json complete(const TransportOptions& config, const Json& body, const TextSink& output);
 void post(const TransportOptions& config, const Json& body,

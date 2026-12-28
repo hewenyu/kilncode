@@ -49,7 +49,7 @@ class Corps {
     void transition(CorpsState state);
     void emit(const Json& event);
     Json control(const Json& req);
-    Json switch_route(const Json& req);
+    Json switch_route(const Json& req, bool announce = true);
     void record_change(const Json& change);
     void reconcile_turn(const Json& events);
     void commit_mail(const Json& row, uint64_t turn);
@@ -63,6 +63,7 @@ class Corps {
     bool decide(const std::string& id, const std::string& decision, const std::string& note);
     Json turn(std::string user, bool swarm = false, bool continuing = false,
               const Json* inbound = nullptr);
+    void pick_route(const std::string& command);
     bool command(const std::string& line);
     void halt(const std::string& reason);
     void finish();

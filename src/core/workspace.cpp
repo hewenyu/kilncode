@@ -311,7 +311,7 @@ Json load_json(const fs::path& file, Json fallback, bool follow_symlink) {
         errno = saved_errno;
         system_error("read " + file.string());
     }
-    auto data = Json::parse(read_regular_fd(fd.get(), file, 8 * 1024 * 1024), nullptr, false);
+    auto data = Json::parse(read_regular_fd(fd.get(), file, json_file_limit), nullptr, false);
     if (!data.is_object()) throw Error("invalid JSON object in " + file.string());
     return data;
 }

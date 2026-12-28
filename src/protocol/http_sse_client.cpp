@@ -389,6 +389,11 @@ void drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc
 }
 } // namespace
 
+void validate_base_url(const std::string& url) {
+    ensure_curl_init();
+    validate_url(url, false);
+}
+
 Json http_get_json(const std::string& url,
                    const std::vector<std::pair<std::string, std::string>>& extra_headers,
                    bool allow_internal_http, const std::vector<std::string>& secret_values,

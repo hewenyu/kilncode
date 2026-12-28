@@ -1,4 +1,5 @@
 #include "corps/commander.hpp"
+#include "tui/terminal.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iostream>
@@ -6,6 +7,44 @@
 #include <sstream>
 
 namespace kilncode {
+const std::vector<MenuItem>& slash_commands() {
+    static const std::vector<MenuItem> items = {
+        {"/model", "/model [模型] [强度]", "选择模型和推理强度"},
+        {"/provider", "/provider [提供商]", "选择 API 提供商"},
+        {"/effort", "/effort [强度]", "调整推理强度"},
+        {"/status", "/status [代号]", "查看会话状态"},
+        {"/swarm", "/swarm <目标>", "并行派工"},
+        {"/compact", "/compact", "压缩上下文"},
+        {"/help", "/help", "查看命令与用法"},
+        {"/models", "/models", "查看所有候选模型"},
+        {"/use", "/use <角色> <配置> [强度]", "切换指挥官或执行者模型"},
+        {"/corps", "/corps [--all]", "列出兵团和战情板"},
+        {"/msg", "/msg <代号> <留言>", "发送留言"},
+        {"/urgent", "/urgent <代号> <指令>", "紧急协作"},
+        {"/inbox", "/inbox", "查看收件箱"},
+        {"/post", "/post <消息>", "向战情板发布消息"},
+        {"/board", "/board", "查看战情板"},
+        {"/claim", "/claim <路径…>", "声明防区"},
+        {"/plugins", "/plugins", "列出插件"},
+        {"/reload", "/reload", "重新加载插件"},
+        {"/context", "/context [步骤]", "查看模型输入"},
+        {"/show", "/show", "查阅会话历史"},
+        {"/journal", "/journal [代号]", "只读查看文件变更"},
+        {"/stats", "/stats", "查看使用情况"},
+        {"/scripts", "/scripts [关键词]", "查看历史脚本"},
+        {"/candidates", "/candidates", "发现重复的操作"},
+        {"/forge", "/forge <哈希> <名称>", "生成插件"},
+        {"/pause", "/pause [代号]", "暂停执行"},
+        {"/resume", "/resume [代号]", "解除暂停"},
+        {"/abort", "/abort <代号>", "中止当前操作"},
+        {"/rollback", "/rollback [轮次]", "撤销文件改动"},
+        {"/clean", "/clean [代号]", "清理已离线的历史"},
+        {"/exit", "/exit", "退出会话"},
+        {"/quit", "/quit", "退出会话"},
+    };
+    return items;
+}
+
 namespace {
 void write_worker_frame(int fd, std::string_view data) {
     if (fd < 0) return;
@@ -118,7 +157,7 @@ void Corps::close_pending(const std::string& actor) {
         actor, *log_, [this](const Json& ev) { emit(ev); }, [this] { refresh(); });
 }
 
-Json Corps::switch_route(const Json& req) {
+Json Corps::switch_route(const Json& req, bool announce) {
     auto role = req.at("role").get<std::string>();
     if (role != "commander" && role != "executor")
         throw Error("role must be commander or executor");
@@ -144,10 +183,10 @@ Json Corps::switch_route(const Json& req) {
                     {"reasoning_level", after.level()},
                     {"adjusted", adjusted}};
     log_->append("model_switch", payload, nullptr, &after);
-    std::cerr << "\n  " << role << "  " << after.name << " (" << after.reasoning_level.value_or("-")
-              << ")" << (adjusted ? "  已自动对齐新模型的思考等级" : "") << "\n";
+    if (announce)
+        std::cerr << "\n  " << role << "  " << after.name << " (" << after.reasoning_level.value_or("-")
+                  << ")" << (adjusted ? "  已自动对齐新模型的思考等级" : "") << "\n";
     refresh();
-    if (interactive_) render_status(meta_);
     payload["routing"] = meta_.at("routing");
     return payload;
 }
@@ -163,7 +202,7 @@ Json Corps::control(const Json& req) {
             return {{"busy", true}, {"changes", Json::array()}};
         }
     }
-    if (op == "switch_model" || op == "set_reasoning") return switch_route(req);
+    if (op == "switch_model" || op == "set_reasoning") return switch_route(req, false);
     if (op == "resolve_approval") {
         auto id = req.at("approval_id").get<std::string>();
         if (!decide(id, req.at("decision"), cfg_.clean(req.value("note", ""))))
@@ -289,30 +328,151 @@ T parse_positive_uint(const std::string& arg, const std::string& error_msg) {
     if (ec != std::errc{} || ptr != arg.data() + arg.size() || value < 1) throw Error(error_msg);
     return value;
 }
+
+void prompt_provider(const Paths& paths, const Pump& tick) {
+    const auto name = read_field("提供商名称", tick);
+    if (name.empty()) return;
+    if (!identifier(name)) throw Error("invalid provider name");
+    const auto address = read_field("API 地址（Base URL）", tick);
+    if (address.empty()) return;
+    const auto model = read_field("模型 ID", tick);
+    if (model.empty()) return;
+    const auto env = read_field("密钥环境变量名（只填变量名，请勿粘贴密钥）", tick);
+    if (env.empty()) return;
+    const std::vector<MenuItem> protocols = {{"responses", "OpenAI Responses", ""},
+                                             {"messages", "Anthropic Messages", ""}};
+    int pos = pick_option("选择 API 协议", protocols, 0, tick, false);
+    if (pos < 0) return;
+    const auto& protocol = protocols[pos];
+    if (pick_option("保存到全局配置 · " + name + " · " + model + " · " + protocol.value,
+                    {{"cancel", "取消", ""}, {"save", "保存", "下次启动时生效"}}, 0, tick, false) != 1)
+        return;
+    add_provider(paths, name, address, model, env, protocol.value);
+    std::cerr << "  已保存。下次启动时使用 --provider " << name << " 选择。\n";
+}
 } // namespace
+
+void Corps::pick_route(const std::string& command) {
+    // Resolve the whole choice locally. Esc and concurrent UDS changes cannot apply half a route.
+    const auto before = cfg_.active("commander");
+    const auto candidates = cfg_.choices("commander");
+    auto tick = [this] {
+        pulse();
+        if (stop_ || terminating) throw Cancelled("interrupted");
+    };
+    auto pick = [&](const std::string& title, const std::vector<MenuItem>& rows,
+                    const std::string& current, bool mark_current = true) -> int {
+        const auto pos = std::find_if(rows.begin(), rows.end(),
+                                     [&](const auto& row) { return row.value == current; });
+        return pick_option(title, rows, static_cast<size_t>(pos - rows.begin()), tick, mark_current);
+    };
+    enum class Step { Provider, Model, Effort };
+    auto first = command == "/provider" ? Step::Provider
+                 : command == "/model" ? Step::Model : Step::Effort;
+    auto step = first;
+    std::string provider, name = before.name, level;
+    for (;;) {
+        std::vector<MenuItem> rows;
+        if (step == Step::Provider) {
+            std::set<std::string> seen;
+            for (const auto& item : candidates) {
+                auto id = item.at("provider").get<std::string>();
+                if (seen.insert(id).second)
+                    rows.push_back({id, id, item.value("protocol", "") + " · " +
+                                            item.value("auth_source", "")});
+            }
+            rows.push_back({"", "+ 新增 API 提供商", "保存至全局配置"});
+            int choice = pick("选择 API 提供商", rows, before.provider);
+            if (choice < 0) return;
+            provider = rows[choice].value;
+            if (provider.empty()) return prompt_provider(cfg_.paths, tick);
+            step = Step::Model;
+        } else if (step == Step::Model) {
+            for (const auto& item : candidates) {
+                if (!provider.empty() && item.at("provider") != provider) continue;
+                auto id = item.at("profile").get<std::string>();
+                rows.push_back({id, id + " · " + item.value("model", ""),
+                                item.value("provider", "") + " · " + item.value("protocol", "")});
+            }
+            int choice = pick("选择模型" + (provider.empty() ? "" : " · " + provider), rows, before.name);
+            if (choice == -2 || (choice < 0 && step == first)) return;
+            if (choice < 0) {
+                step = Step::Provider;
+                continue;
+            }
+            name = rows[choice].value;
+            step = Step::Effort;
+        } else {
+            const auto& m = cfg_.select("commander", name);
+            const auto& levels = m.reasoning.levels;
+            if (levels.size() < 2) {
+                if (first == Step::Effort) {
+                    show_levels(cfg_, "commander");
+                    return;
+                }
+                if (!levels.empty()) level = levels.front().id;
+            } else {
+                for (const auto& e : levels)
+                    rows.push_back({e.id, e.label == e.id ? e.id : e.label + " · " + e.id,
+                                    e.id == m.reasoning.default_level ? "默认" : ""});
+                auto highlighted = name == before.name ? before.reasoning_level.value_or("")
+                                                       : m.reasoning.default_level;
+                int choice = pick("选择推理强度 · " + m.model, rows, highlighted, name == before.name);
+                if (choice == -2 || (choice < 0 && first == Step::Effort)) return;
+                if (choice < 0) {
+                    step = Step::Model;
+                    continue;
+                }
+                level = rows[choice].value;
+            }
+            break;
+        }
+    }
+    if (cfg_.commander != before.name || cfg_.commander_effort != before.reasoning_level.value_or(""))
+        throw Error("选择期间模型或推理强度已变更，请重新选择。");
+    if (name == before.name && level == cfg_.commander_effort) return;
+    Json req = {{"op", "switch_model"}, {"role", "commander"}, {"profile", name}};
+    if (!level.empty()) req["reasoning_level"] = level;
+    switch_route(req);
+}
 
 bool Corps::command(const std::string& line) {
     if (!line.starts_with('/') && !line.starts_with('@')) return false;
     std::istringstream input(line);
     auto cmd = next_word(input);
     if (cmd == "/help") {
-        std::cerr << R"(  /models                            查看模型池与合法档位
-  /use commander|executor 模型 [档位]   热切换，不影响进行中的请求
-  /effort commander|executor [档位]    查看或调整思考等级
-  /compact   /reload   /plugins       压缩上下文与重载插件
-  /corps [--all]   /status 代号        项目兵团与跨项目状态
-  /swarm 目标                         并行派工
-  @代号 指令   /urgent 代号 指令        普通或紧急协作
-  /msg 代号 留言   /inbox              留言与收件箱
-  /claim 路径…    /post 消息   /board  防区与战情板
-  /pause [代号]   /resume [代号]       暂停或恢复
-  /abort 代号                          中止对方当前操作
-  /stats   /scripts [关键词]  /show    复盘
-  /context [步骤]   /candidates        模型输入与重复脚本
-  /journal [代号]   /rollback [轮次]   变更账本与回滚
-  /forge 哈希 插件名  /clean [代号]    生成插件与清理离线历史
-  /quit   /exit                       退出
-)";
+        for (const auto& item : slash_commands())
+            std::cerr << "  " << item.label << "    " << item.description << "\n";
+        std::cerr << "  @代号 指令    普通协作\n"
+                     "  /effort commander|executor [强度]    查看或调整对应角色\n";
+    } else if (cmd == "/model" || cmd == "/provider" || cmd == "/effort") {
+        auto value = next_word(input);
+        if (value.empty()) {
+            pick_route(cmd);
+            return true;
+        }
+        std::string role = "commander";
+        Json req = {{"op", "switch_model"}};
+        if (cmd == "/effort") {
+            if (value == "commander" || value == "executor") {
+                role = value;
+                value = next_word(input);
+                if (value.empty()) {
+                    show_levels(cfg_, role);
+                    return true;
+                }
+            }
+            req["op"] = "set_reasoning";
+            req["reasoning_level"] = value;
+        } else {
+            const auto provider = cmd == "/provider" ? value : "";
+            const auto model = cmd == "/provider" ? next_word(input) : value;
+            req["profile"] = cfg_.resolve_model(role, provider, model);
+            if (auto effort = next_word(input); !effort.empty()) req["reasoning_level"] = effort;
+        }
+        if (!next_word(input).empty()) throw Error("unexpected routing argument");
+        req["role"] = role;
+        switch_route(req);
     } else if (cmd == "/models") {
         for (auto role : {"commander", "executor"}) {
             std::cerr << role << "\n";
@@ -321,22 +481,12 @@ bool Corps::command(const std::string& line) {
                           << printable(item.value("model", "")) << "  "
                           << printable(dump(item.at("levels"))) << "\n";
         }
-    } else if (cmd == "/effort" || cmd == "/use") {
-        auto role = next_word(input);
-        if (cmd == "/effort" && role.empty()) {
-            show_levels(cfg_, "commander");
-            show_levels(cfg_, "executor");
-            return true;
-        }
-        Json req = {{"op", cmd == "/use" ? "switch_model" : "set_reasoning"}, {"role", role}};
-        if (cmd == "/use") req["profile"] = next_word(input);
-        auto level = next_word(input);
-        if (!level.empty()) req["reasoning_level"] = level;
+    } else if (cmd == "/use") {
+        const auto role = next_word(input);
+        Json req = {{"op", "switch_model"}, {"role", role}, {"profile", next_word(input)}};
+        if (auto level = next_word(input); !level.empty()) req["reasoning_level"] = level;
         if (!next_word(input).empty()) throw Error("unexpected routing argument");
-        if (cmd == "/effort" && level.empty())
-            show_levels(cfg_, role);
-        else
-            switch_route(req);
+        switch_route(req);
     } else if (cmd == "/compact") {
         std::cerr << (log_->compact(true) ? "已追加压缩锚点。" : "还没有可压缩的对话。") << "\n";
         refresh();
