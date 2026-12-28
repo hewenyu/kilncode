@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(kilncode VERSION 1.0.0 LANGUAGES CXX)
+project(kilncode VERSION 1.0.0 LANGUAGES C CXX)
 set(KILNCODE_VERSION "${PROJECT_VERSION}" CACHE STRING "Version embedded in kilncode")
 
 if(NOT UNIX)
@@ -97,9 +97,22 @@ FetchContent_Declare(httplib
     SOURCE_SUBDIR header-only)
 FetchContent_MakeAvailable(httplib)
 
+FetchContent_Declare(libyaml
+    URL https://codeload.github.com/yaml/libyaml/tar.gz/refs/tags/0.2.5
+    URL_HASH SHA256=fa240dbf262be053f3898006d502d514936c818e422afdcf33921c63bed9bf2e
+    SOURCE_SUBDIR header-only)
+FetchContent_MakeAvailable(libyaml)
+add_library(kiln_yaml STATIC)
+foreach(unit api reader scanner parser loader writer emitter dumper)
+    target_sources(kiln_yaml PRIVATE "${libyaml_SOURCE_DIR}/src/${unit}.c")
+endforeach()
+target_compile_definitions(kiln_yaml PRIVATE YAML_VERSION_STRING="0.2.5"
+    YAML_VERSION_MAJOR=0 YAML_VERSION_MINOR=2 YAML_VERSION_PATCH=5 YAML_DECLARE_STATIC)
+target_include_directories(kiln_yaml PUBLIC "${libyaml_SOURCE_DIR}/include")
+
 add_executable(kilncode
     src/main.cpp
-    src/core/common.cpp src/core/config.cpp src/core/providers.cpp src/core/effort.cpp src/core/workspace.cpp
+    src/core/common.cpp src/core/yaml_config.cpp src/core/config.cpp src/core/providers.cpp src/core/effort.cpp src/core/workspace.cpp
     src/event/jsonl_store.cpp src/event/compactor.cpp src/event/history.cpp
     src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/protocol/retry_policy.cpp
     src/harness/files.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
@@ -118,7 +131,7 @@ target_compile_features(kilncode PRIVATE cxx_std_20)
 target_compile_definitions(kilncode PRIVATE KILNCODE_VERSION="${KILNCODE_VERSION}")
 target_include_directories(kilncode PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(kilncode SYSTEM PRIVATE "${JSON_INCLUDE_DIR}" "${httplib_SOURCE_DIR}")
-target_link_libraries(kilncode PRIVATE CURL::libcurl ftxui::dom Threads::Threads)
+target_link_libraries(kilncode PRIVATE kiln_yaml CURL::libcurl ftxui::dom Threads::Threads)
 if(NOT APPLE)
     target_link_libraries(kilncode PRIVATE OpenSSL::Crypto)
 endif()
@@ -130,7 +143,7 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contracts.py")
-    foreach(suite kernel collaboration swarm extensions web rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers)
+    foreach(suite kernel collaboration swarm extensions web rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding)
         add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)

@@ -317,13 +317,17 @@ Json load_json(const fs::path& file, Json fallback, bool follow_symlink) {
 }
 
 void atomic_json(const fs::path& path, const Json& value, bool sync) {
+    atomic_text(path, dump(value) + "\n", sync);
+}
+
+void atomic_text(const fs::path& path, const std::string& text, bool sync) {
     static std::atomic<uint64_t> seq{0};
     const auto tmp = path.string() + "." + std::to_string(getpid()) + "." +
                      std::to_string(++seq) + ".tmp";
     Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (!fd) system_error("write " + tmp);
     try {
-        write_all(fd.get(), dump(value) + "\n");
+        write_all(fd.get(), text);
         if (sync) {
             while (fsync(fd.get()) < 0) {
                 if (errno == EINTR) continue;

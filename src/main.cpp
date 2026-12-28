@@ -34,7 +34,7 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   --executor Profile     --executor-effort 档位
   --max-concurrent-units N       --headless      --json      --version
 
-配置从 ~/.kilncode/config.json 与项目 .kilncode/config.json 加载。
+配置从 ~/.kilncode/config.yaml 与项目 .kilncode/config.yaml 加载。
 默认 full 模式自动执行命令和写入，没有系统沙箱。仅在可信项目中使用。
 )";
 int number(std::string_view s, int min, int max) {
@@ -250,6 +250,8 @@ int cli(int argc, char** argv) {
     const std::string effective_cli_mode =
         !cli_permission.empty() ? cli_permission : (saved_mode == "auto" ? "auto" : std::string{});
     Settings cfg(paths, effective_cli_mode);
+    if (!cfg.configured() && (!cli_commander_effort.empty() || !cli_executor_effort.empty()))
+        throw Error("仅支持为已配置的模型设置推理强度，请先运行 kilncode 并用 /provider 配置。");
     if (!model.empty() || !provider.empty())
         cli_commander = cfg.resolve_model("commander", provider,
                                           cli_commander.empty() ? model : cli_commander,
@@ -315,6 +317,11 @@ int cli(int argc, char** argv) {
     if (!cmd.empty() && cmd != "run" && cmd != "swarm" && cmd != "resume") return history(cfg, opt);
     if (opt.json) throw Error("--json is for offline queries, not model turns");
     opt.prompt = join(a);
+    if (!cfg.configured() && (!opt.prompt.empty() || opt.headless || !isatty(STDIN_FILENO))) {
+        const auto* key = std::getenv("KILNCODE_API_KEY");
+        std::string detail = key && !*key ? "missing KILNCODE_API_KEY · " : "";
+        throw Error(detail + "尚未配置提供商，请运行 kilncode 并用 /provider 配置自定义服务。");
+    }
     if (a.empty() && !isatty(STDIN_FILENO) && !opt.headless && !opt.resume) {
         constexpr size_t kMaxPrompt = 128 * 1024;
         std::string raw;
