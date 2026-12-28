@@ -2,7 +2,7 @@
 import json
 import os
 import unittest
-from support import CLI, KEY, Window, answer, call, outputs
+from support import CLI, KEY, Window, answer, call
 
 
 class Catalog(CLI):
@@ -135,15 +135,9 @@ roles:
         return win
 
     def run_worker(self, win):
-        def reply(body):
-            if "messages" in body:
-                return {"type": "message", "stop_reason": "end_turn",
-                        "content": [{"type": "text", "text": "worker checked"}]}
-            if "spawn_unit" in {tool["name"] for tool in body["tools"]} and not outputs(body):
-                return answer(call("spawn_unit", {"task": "check worker settings"}))
-            return answer(text="worker checked")
         self.api.requests.clear()
-        self.api.respond = reply
+        done = answer(text="worker checked")
+        self.sequence(answer(call("spawn_unit", {"task": "check worker settings"})), done, done)
         win.send("/swarm check")
         win.expect("spawn_unit")
         win.expect(win.name + " ›")
