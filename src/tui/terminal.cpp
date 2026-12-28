@@ -11,7 +11,6 @@
 
 namespace kilncode {
 namespace {
-volatile std::sig_atomic_t g_suspended = 0;
 volatile std::sig_atomic_t g_resumed = 0;
 termios g_saved_term{};
 volatile std::sig_atomic_t g_raw_active = 0;
@@ -23,7 +22,6 @@ void handle_sigtstp(int) {
         auto n = ::write(STDERR_FILENO, kLeave, sizeof(kLeave) - 1);
         (void)n;
     }
-    g_suspended = 1;
     signal(SIGTSTP, SIG_DFL);
     raise(SIGTSTP);
 }
@@ -56,7 +54,6 @@ class RawInput {
         if (tcgetattr(STDIN_FILENO, &saved_) != 0) system_error("read terminal settings");
         g_saved_term = saved_;
         g_raw_active = 1;
-        g_suspended = 0;
         g_resumed = 0;
         struct sigaction st{}, sc{};
         st.sa_handler = handle_sigtstp;
@@ -161,8 +158,10 @@ void Terminal::draw() const {
 Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
     RawInput raw;
     bool paste = false;
+    bool paste_cr = false;
     auto reset = [&] {
         paste = false;
+        paste_cr = false;
         buffer_.clear();
         draft_.clear();
         cursor_ = 0;
@@ -172,7 +171,6 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
     for (;;) {
         if (g_resumed) {
             g_resumed = 0;
-            g_suspended = 0;
             raw.install_tstp();
             raw.apply_raw();
             draw();
@@ -194,19 +192,42 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
         if (ready < 0) system_error("terminal poll");
         if (!ready) continue;
         char ch;
-        if (::read(STDIN_FILENO, &ch, 1) != 1 || (ch == 4 && buffer_.empty())) {
+        if (::read(STDIN_FILENO, &ch, 1) != 1 || (!paste && ch == 4 && buffer_.empty())) {
             std::cerr << "\r\033[2K\n";
             return Input::Exit;
+        }
+        if (paste) {
+            if (ch == 27) {
+                paste_cr = false;
+                auto seq = escape_sequence();
+                if (seq == "[201~") paste = false;
+            } else if (ch == '\r') {
+                paste_cr = true;
+                if (buffer_.size() < 128 * 1024) buffer_.insert(cursor_++, 1, '\n');
+            } else if (ch == '\n') {
+                if (!paste_cr && buffer_.size() < 128 * 1024) buffer_.insert(cursor_++, 1, '\n');
+                paste_cr = false;
+            } else {
+                paste_cr = false;
+                if ((static_cast<unsigned char>(ch) >= 32 || ch == '\t') &&
+                    buffer_.size() < 128 * 1024) {
+                    buffer_.insert(cursor_++, 1, ch);
+                }
+            }
+            if (!paste && poll(&fd, 1, 0) == 0) draw();
+            continue;
         }
         if (ch == 27) {
             auto seq = escape_sequence();
             if (seq == "\n") {
                 if (buffer_.size() < 128 * 1024) buffer_.insert(cursor_++, 1, '\n');
-            } else if (seq == "[200~")
+            } else if (seq == "[200~") {
                 paste = true;
-            else if (seq == "[201~")
+                paste_cr = false;
+            } else if (seq == "[201~") {
                 paste = false;
-            else if (seq.starts_with("[<") || (seq.size() == 2 && seq[0] == 'O' && seq[1] >= 'P' &&
+                paste_cr = false;
+            } else if (seq.starts_with("[<") || (seq.size() == 2 && seq[0] == 'O' && seq[1] >= 'P' &&
                                                seq[1] <= 'S')) {
                 // Ignore SGR mouse and function keys cleanly.
             } else if (seq == "[D")
@@ -231,7 +252,7 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
                     cursor_ = buffer_.size();
                 }
             }
-        } else if ((ch == '\n' || ch == '\r') && !paste) {
+        } else if (ch == '\n' || ch == '\r') {
             if (cursor_ == buffer_.size() && !buffer_.empty() && buffer_.back() == '\\') {
                 buffer_.back() = '\n';
             } else {
@@ -265,11 +286,11 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
                 --p;
             buffer_.erase(p, cursor_ - p);
             cursor_ = p;
-        } else if ((static_cast<unsigned char>(ch) >= 32 || ch == '\t' || (paste && ch == '\n')) &&
+        } else if ((static_cast<unsigned char>(ch) >= 32 || ch == '\t') &&
                    buffer_.size() < 128 * 1024) {
             buffer_.insert(cursor_++, 1, ch);
         }
-        if (!paste && poll(&fd, 1, 0) == 0) draw();
+        if (poll(&fd, 1, 0) == 0) draw();
     }
 }
 } // namespace kilncode

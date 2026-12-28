@@ -71,3 +71,30 @@ jobs:
           node "$checks/verify-md-links.mjs"
           node "$checks/verify-governance-tree.mjs" --base "$BASE"
           node tools/verify-v1.mjs "$BASE"
+
+  asan-ubsan:
+    name: kilncode / linux-asan-ubsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: kilncode
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kilncode
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libssl-dev nlohmann-json3-dev
+      - name: Build with ASan and UBSan
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-asan --parallel 2
+      - name: Test under ASan and UBSan
+        run: ctest --test-dir build-asan --no-tests=error --output-on-failure -j 3
+

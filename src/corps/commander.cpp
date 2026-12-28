@@ -261,7 +261,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing) {
                 output = true;
             }
             if (!unit_.active())
-                emit({{"type", "text_delta"}, {"actor", actor_},
+                emit({{"type", "text_delta"}, {"actor", actor_}, {"turn_id", turn_id_},
                       {"attempt", attempt}, {"text", std::string(part)}});
         };
         auto retry = [&](const Json& data) {
@@ -448,8 +448,14 @@ int Corps::run() {
                 if (state == Input::Exit) break;
                 if (state == Input::Mail || input.empty()) continue;
                 if (input == "/quit" || input == "/exit") break;
-                if (input.starts_with("/swarm ")) {
-                    input = trim(input.substr(7));
+                if (input == "/swarm" || (input.starts_with("/swarm") &&
+                                          std::isspace(static_cast<unsigned char>(input[6])))) {
+                    auto goal = trim(input.substr(6));
+                    if (goal.empty()) {
+                        std::cerr << "kilncode: swarm requires a goal\n";
+                        continue;
+                    }
+                    input = goal;
                     swarm = true;
                 } else {
                     try {
