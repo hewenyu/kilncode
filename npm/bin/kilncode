@@ -1,0 +1,10 @@
+#!/bin/sh
+# Resolve npm's symlink without relying on GNU readlink or a particular prefix.
+loader='require(require("node:fs").realpathSync(process.argv[1]) + ".js")'
+if [ -t 0 ]; then
+  # The terminal and single-PID callers must signal the same process. Forwarding
+  # a foreground group interrupt from a second process can cancel twice.
+  binary=$(node -e "process.stdout.write($loader.resolveBinary())" -- "$0") || exit $?
+  exec "$binary" "$@"
+fi
+exec node -e "$loader.launch()" -- "$0" "$@"

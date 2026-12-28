@@ -27,9 +27,11 @@ try {
 }
 
 mkdirSync(join(outDir, "bin"), { recursive: true });
-const binDst = join(outDir, "bin", "kilncode.js");
-copyFileSync(join(repoRoot, "npm", "bin", "kilncode.js"), binDst);
-chmodSync(binDst, 0o755);
+for (const name of ["kilncode", "kilncode.js"]) {
+  const binDst = join(outDir, "bin", name);
+  copyFileSync(join(repoRoot, "npm", "bin", name), binDst);
+  chmodSync(binDst, 0o755);
+}
 copyFileSync(join(repoRoot, "README.md"), join(outDir, "README.md"));
 copyFileSync(join(repoRoot, "README.zh-CN.md"), join(outDir, "README.zh-CN.md"));
 copyFileSync(join(repoRoot, "THIRD_PARTY.md"), join(outDir, "THIRD_PARTY.md"));
@@ -39,7 +41,7 @@ const manifest = {
   version,
   description: "Terminal coding agent with multi-corps coordination and parallel waves",
   bin: {
-    kilncode: "bin/kilncode.js",
+    kilncode: "bin/kilncode",
   },
   engines: {
     node: ">=18",
