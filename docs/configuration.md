@@ -1,43 +1,88 @@
 # 模型、思考档位、认证与权限
 
-## 选择模型
+## 第一次使用
 
-直接运行 `kilncode models`，可以同时看到两个角色当前的模型、思考档位、认证类型（`auth_kind` / `auth_source`）和各自的候选池。内置模型优先读取 `KILNCODE_API_KEY`（若显式置空 `KILNCODE_API_KEY=""` 则直接报错，不会静默回退）。仅当用户通过 `KILNCODE_BASE_URL` / `KILN_BASE_URL` 或全局 `~/.kilncode/config.json` 显式配置了端点或认证时，未设置 `KILNCODE_API_KEY` 才会回退读取 `ANTHROPIC_AUTH_TOKEN`；面向内置默认地址 `https://2api.i6dc.com` 且未显式配置端点时，不会将环境中的 `ANTHROPIC_AUTH_TOKEN` 自动发往默认代理。
+运行 `kilncode`，在空输入框按 Enter，或输入 `/provider`。首次启动没有预设网站和模型。`kilncode models` 返回空路由和两个空候选池。旧版配置文件留在原处，不会自动导入。
 
-| 配置名 | 协议 | 用途 | 内置档位 |
-| --- | --- | --- | --- |
-| `flash` | OpenAI Responses | 指挥官、执行者的默认项 | `off low high max`，默认 `high` |
-| `flash-messages` | Anthropic Messages | 在任一候选池中手动选择 | `off low high max`，默认 `high` |
-| `audit` | OpenAI Responses | 独立无工具审核请求 | 不附加思考参数 |
+1. 填写自定义服务的 Base URL，使用 HTTPS 或本机 HTTP。地址可包含网关前缀和末尾的 `/v1`，不要带 `/responses`、账号、查询参数或密钥。
+2. 在隐藏输入框粘贴密钥。本机免认证服务可以直接回车。向导现在会向该地址的 `/v1/models` 发送一次 GET。已有 `/v1` 时不会重复添加。提供密钥时使用 Bearer 请求头。此步骤不发送工作区内容。返回 401 或 403 可重填密钥或手填模型 ID，服务未提供列表时也可手填。
+3. 选主力模型与推理强度，再决定执行模型是否使用相同设置。选择「单独选择」可分别设置执行模型和强度。主力处理当前对话，执行模型用于派工。两者之后可以分别修改。
+4. 选择窗口和自动压缩比例，最后核对地址、两个模型和凭据保存方式。默认协议是 OpenAI Responses，可切换到 Anthropic Messages。仅当选择「保存并使用」或「仅本次密钥」时创建配置。退出向导不会发出推理请求。
 
-三者默认指向 `https://2api.i6dc.com` 的 `deepseek-v4.1-flash`。审核配置独立，默认使用同一个上游模型。需要不同的审核模型时，增加一个 Profile 并修改 `roles.auditor.profile`。
+「保存并使用」会在本机用户文件中明文保存 API 密钥，新写入的文件权限为 `0600`，同一系统账号运行的程序仍可读取它。不要将文件提交到仓库。选择「仅本次密钥」时，仅服务与模型设置落盘，下次使用 `/provider` 更新密钥。需要环境变量管理时，设置 `api_key_env` 代替 `api_key`。不需要登录。
 
-配置按[内置默认值](../config/defaults.json)、用户 `~/.kilncode/config.json`（支持 dotfiles 符号链接）、项目 `.kilncode/config.json` 的顺序合并（若项目配置与全局配置解析为同一文件，例如在 `$HOME` 下运行，则跳过重复的项目层合并）。对象按字段覆盖，数组整体替换，`null` 删除继承的字段。全局配置可通过 `trusted_workspaces`（绝对路径数组，加载时规范化比对）声明可信项目根目录；**未列入全局 `trusted_workspaces` 的项目配置**禁止：修改 `trusted_workspaces`、增删 Profile、修改当前全局审核 Profile、覆盖 `provider`/`base_url`/`endpoint_path`/`auth`/`api_key_env`/`api_key_envs`/`append_v1`，以及改写 `roles.auditor` 或将 `roles.commander`/`roles.executor` 导向全局候选池之外或全局审核 Profile。每个模型的 `reasoning` 能力表整体替换。更换模型名或协议时会清除原能力表。
+## 可编辑的 YAML
 
-可以用 `KILNCODE_HOME` 指定独立的状态目录。`KILNCODE_BASE_URL`（或别名 `KILN_BASE_URL`）、`KILNCODE_MODEL`（或 `KILN_MODEL`）和 `KILNCODE_PROTOCOL`（或 `KILN_PROTOCOL`）调整内置默认值。当 `KILNCODE_PROTOCOL=anthropic_messages` 时，`audit` Profile 会同步切为 `anthropic_messages`。自定义模型建议用独立 Profile，避免同时改动审核模型。支持 HTTPS，上游根地址可带 `/v1`，也可用 `endpoint_path` 覆盖请求路径或用 `append_v1: false` 关闭自动补 `/v1`。仅本机服务（或 `sprite_connector` 的 `*.internal` 内网网关）可以使用 HTTP。无鉴权的本机模型可省略 `api_key_env`。
+用户文件为 `~/.kilncode/config.yaml`。设置 `KILNCODE_HOME` 可改变状态目录。示例中的地址、模型 ID 和密钥须自行替换。
+
+```yaml
+providers:
+  team:
+    base_url: "https://api.example.com/v1"
+    protocol: responses
+    api_key: "replace-with-your-key"
+profiles:
+  lead:
+    provider: team
+    model: "example/main"
+    context_limit: 256000
+    compact_ratio: 0.8
+  worker:
+    provider: team
+    model: "example/small"
+    context_limit: 128000
+    compact_ratio: 0.7
+roles:
+  commander:
+    default: lead
+    default_reasoning: high
+  executor:
+    default: worker
+    default_reasoning: low
+  auditor:
+    profile: lead
+```
+
+同一服务下的模型共用地址和认证。省略 `candidates` 时，候选池由模型配置生成。限制候选池时可在角色下写 `candidates: [lead, worker]`。审核走独立的无工具调用，初次创建时使用主力配置。之后可以单独指定审核配置。
+
+`/window` 修改当前主力配置的上下文窗口及压缩比例。菜单中的 128K、256K、512K、1M 分别对应 128000、256000、512000、1000000 个 token。可自定义 64 至 16000000 的整数窗口。比例可选 70%、80%、90% 或输入大于 0 且不超过 100 的百分比。在文件中使用 0 到 1 之间的小数，例如 `0.8`。压缩在回合边界或准备请求时检查，工具、系统指令及预留输出也会占用空间。
+
+底栏的缓存命中率来自最近一次成功请求中上游报告的 token 数。Responses 使用缓存读取量除以总输入，Messages 的分母包含普通输入、缓存写入与缓存读取。缺少统计时显示 `--`。上下文余量与缓存率是不同指标。
+
+YAML 使用一个映射文档，支持嵌套、列表和注释。模型名、密钥或标识符可能被解释为数字或布尔值时请加引号。重复键、别名、合并键和多文档会被拒绝。交互保存会重新排版，不保留手写注释。用户文件支持读取符号链接，向导不会覆盖符号链接。写入使用独占锁和原子替换，配置文件最大 8 MiB。
+
+[内置策略](../config/defaults.json)、用户文件、项目的 `.kilncode/config.yaml` 依次生效。项目文件不能设置 `providers` 或写入明文凭据。未经信任的项目只能在全局候选范围内收窄模型选择，不能重定向服务或替换审核配置。通过用户文件中的 `trusted_workspaces` 指定可信目录的绝对路径。保存在全局的本机密钥仍与服务地址绑定。
 
 ## 终端选择与临时覆盖
 
-未设置密钥时，空输入框下方提供连接菜单。直接输入 `/login` 也能打开隐藏输入框。先检查将接收请求的提供商和地址，使用自建网关时请先用 `/provider` 选对端点。单独提交 `/login` 后再粘贴密钥，避免将它写入命令参数、任务或配置。此操作仅设置当前进程中指挥官所选 Profile 的临时凭据，优先于该 Profile 的环境变量，直到替换或退出。切换到其他 Profile、发起蜂群或审核时不会复用它。续接会话需重新配置或预先设置环境变量。
+输入 `/model`，选择主力或执行角色、模型、推理强度，最后选择「仅本次会话」或「设为默认」。固定档或未声明档位的模型跳过强度选择。Esc 返回，Ctrl+C 取消。已有会话恢复其记录的路由，新的启动参数可覆盖这次选择。切换只影响下一次推理。
 
-该输入框只支持 API Key 认证。保存不会发起验证请求，首次提交任务时才访问端点。缺少密钥时，终端在记录用户任务前提示补充凭据。按 ↑ 或 Ctrl+R 可重新编辑未发送的内容。一次性 CLI 请求仍按原规则报错。
-
-交互任务的首次请求收到 HTTP 401 或 403 时，用 `/login` 更换凭据，或用 `/provider` 选择正确的端点，再按 Ctrl+R 取回任务。被拒绝的输入仍可在本地历史中查看，不会自动带进之后的模型请求或压缩摘要。如果这一轮已经执行工具，系统会保留原始目标和工具结果。
-
-输入 `/provider`，选择提供商、模型、推理强度，最后一步确认时一次性切换指挥官。每一步都可按名称筛选，↑↓ 移动，Esc 返回上一步，在第一步取消。`/model` 从模型开始，`/effort` 只调强度。只有一个档位或不传推理参数时，确认模型后直接完成。若选择期间网页已切换配置，旧菜单会提示重新选择。执行者继续使用 `/use executor` 与 `/effort executor`。
-
-| 启动参数 | 会话命令 | 生效规则 |
+| 启动参数 | 会话命令 | 作用 |
 | --- | --- | --- |
-| `--provider team` | `/provider team` | 限定指挥官的候选池。优先沿用该提供商下的当前配置，否则使用池内第一项 |
-| `-m flash` 或 `--model flash` | `/model flash` | 优先按 Profile 名匹配，其次按唯一上游模型名匹配。同名冲突须指定提供商或 Profile |
-| `-p flash`、`--profile flash` 或 `--commander flash` | `/use commander flash` | 精确选择 Profile。不可与 `-m` 同时使用 |
-| `--effort high` 或 `--commander-effort high` | `/effort high` | 必须是目标模型支持的档位 ID |
+| `--provider team` | `/provider team` | 限定提供商，优先沿用当前模型 |
+| `-m lead` 或 `--model lead` | `/model lead` | 优先按配置名匹配，其次按唯一上游模型名匹配 |
+| `-p lead`、`--profile lead` 或 `--commander lead` | `/use commander lead` | 精确选择主力配置 |
+| `--effort high` 或 `--commander-effort high` | `/effort high` | 设置主力推理强度 |
+| `--executor worker --executor-effort low` | `/use executor worker low` | 指定执行配置和强度 |
 
-同一网关的多个 Profile 可使用相同的 `provider` 名称分组。省略时使用 Profile 名。未获信任的项目不能改写提供商归属。`-c` 或 `--config` 可重复指定 `model`、`model_provider`、`model_reasoning_effort`，例如 `kilncode -c model=flash -c model_reasoning_effort=high`。这里只支持这三个键，配置文件继续使用 JSON。启动参数不会重写全局默认值，`resume` 可重新覆盖会话选择。
+也可使用 `-c model=lead -c model_provider=team -c model_reasoning_effort=high` 覆盖本次启动。发生认证拒绝时用 `/provider` 更新密钥，再按 Ctrl+R 找回任务。
+
+## 新增自定义 API 提供商
+
+在 `/provider` 中选择新增，或使用以下命令直接指定服务和模型。请先在运行环境中设置 `TEAM_API_KEY`。命令行只传变量名，避免将密钥写进 shell 历史。
+
+```sh
+kilncode provider add team --base-url https://api.example.com/v1 \
+  --model team-model --api-key-env TEAM_API_KEY
+kilncode models
+kilncode --provider team
+```
+
+命令行支持 `--protocol responses` 或 `--protocol messages`。首次添加会初始化两个角色和审核配置。后续添加保留全局默认模型，交互向导在当前会话切换；项目已明确限制候选池时，保留项目选择。
 
 ## 可扩展认证与接入方式（Provider Auth & Connectors）
 
-所有 Profile 通过统一的 `auth` 契约接入（禁止在配置文件中内联明文 `api_key`、`token` 或 `access_token`）。内核已在 `src/protocol/auth.hpp` 提供 `register_auth_provider(kind, resolver)` 注册接口，方便后续继续接入 OAuth、IAM 或企业凭证代理。
+以下片段展示高级模型配置，可以按需加入用户 YAML 的 `profiles` 并在 `roles` 中引用。这里用 JSON 流式语法表示嵌套映射。自定义认证请求头等敏感值用环境变量提供。
 
 ### 1. 手动填写 URL + API Key / 自定义请求头 / 查询参数（`kind: "api_key"`）
 
@@ -46,8 +91,8 @@
   "profiles": {
     "custom-openai": {
       "protocol": "openai_responses",
-      "model": "deepseek-v4.1-flash",
-      "base_url": "https://2api.i6dc.com",
+      "model": "team-model",
+      "base_url": "https://api.example.com",
       "api_key_env": "ANTHROPIC_AUTH_TOKEN",
       "max_output_tokens": 16384,
       "auth": {
@@ -121,45 +166,20 @@
 
 ## 只给出上游实际接受的选项
 
-网关的模型目录可能只返回模型名。kilncode 按用户确认的 Profile 发送请求，既不枚举全局档位，也不靠逐档试错来猜上游能力。内置表依据 [DeepSeek 思考模式文档](https://api-docs.deepseek.com/guides/thinking_mode)编写。网关接受参数只说明请求成功，服务端实际分配多少推理预算仍由上游决定。
+模型列表通常只包含 ID。向导为 Responses 提供 `auto`、`low`、`medium`、`high` 四档。默认 `auto` 不附加推理参数，适用于能力未知的服务。Messages 默认不附加推理参数。可在任一配置下显式设置 `reasoning` 表来限制选项或映射上游参数。
 
-下面的配置将 Responses 限制为 `high/max`，Messages 锁定 `high`，另新增一个完全不附加思考参数的 `plain` Profile 并显式指定 `roles.auditor`。由于示例新增了 Profile 并配置了审核角色，请将其放入全局 `~/.kilncode/config.json` 试用；若需放入项目 `.kilncode/config.json`，请先在全局 `~/.kilncode/config.json` 的 `trusted_workspaces` 数组中加入该项目的绝对根路径。
-
-```json
-{
-  "profiles": {
-    "flash": {
-      "reasoning": {
-        "default": "high",
-        "levels": [
-          {"id": "high", "label": "高", "wire": {"reasoning": {"effort": "high"}}},
-          {"id": "max", "label": "最高", "wire": {"reasoning": {"effort": "xhigh"}}}
-        ]
-      }
-    },
-    "flash-messages": {
-      "reasoning": {
-        "default": "high",
-        "levels": [
-          {"id": "high", "label": "高", "wire": {"thinking": {"type": "enabled"}, "output_config": {"effort": "high"}}}
-        ]
-      }
-    },
-    "plain": {
-      "protocol": "openai_responses",
-      "model": "deepseek-v4.1-flash",
-      "base_url": "https://2api.i6dc.com/v1",
-      "api_key_env": "KILNCODE_API_KEY",
-      "context_limit": 131072,
-      "compact_ratio": 0.8
-    }
-  },
-  "roles": {
-    "commander": {"default": "flash", "default_reasoning": "max", "candidates": ["flash", "flash-messages", "plain"]},
-    "executor": {"default": "plain", "default_reasoning": null, "candidates": ["plain", "flash-messages"]},
-    "auditor": {"profile": "audit"}
-  }
-}
+```yaml
+profiles:
+  lead:
+    provider: team
+    model: "example/main"
+    reasoning:
+      default: high
+      levels:
+        - id: high
+          wire: {reasoning: {effort: high}}
+        - id: max
+          wire: {reasoning: {effort: xhigh}}
 ```
 
 - `id` 是 CLI、TUI 和控制面使用的值，可以是上游自定义档位。`label` 只用于显示。`wire` 是合并到请求体里的 JSON 片段。比如上游只接收 `xhigh` 时，本地的 `max` 可以映射为 `{"reasoning":{"effort":"xhigh"}}`。
@@ -168,7 +188,7 @@
 - Responses 始终发送 `store: false`。如需指定 `include`，请使用字符串数组。程序按原顺序去重，并在开启推理时补齐 `reasoning.encrypted_content`。
 - Messages 的 `thinking` 为 `enabled` 或 `adaptive` 时会剥离 `temperature`、`top_p`、`top_k`。`enabled` 且设置了 `budget_tokens` 时，最终 `max_tokens` 至少为思考预算加 `4096`（可通过 `extra.min_output_tokens` 调整这部分预留）。若当前用户轮次内已存在缺少 `thinking` / `redacted_thinking` 块的助手 `tool_use` 记录（例如中途跨协议或切换思考开关继续同一轮），本轮请求会自动降级关闭本次请求的 `thinking` 与 `output_config`，避免上游因格式不匹配报错；同轮次内伴随 `tool_result` 注入的 `context_note` 文本不会误判为新用户轮次。
 - 角色候选池是硬边界。优先级从高到低依次为单次派工、派工模板、运行中手动选择、启动参数、配置默认项。指挥官调整下一次推理，执行者调整下一波派工。已发出的请求继续按原配置解码。
-- `/effort commander` 列出档位，`/effort commander low` 只改档位。`/use commander flash max` 同时改两项。切模型不填档位时保留相同 ID，否则使用目标模型默认值。配置不合法会在本机报错。
+- `/effort commander` 列出档位，`/effort commander low` 只改档位。`/use commander lead max` 同时改两项。切模型不填档位时保留相同 ID，否则使用目标模型默认值。配置不合法会在本机报错。
 
 ## 兵团权限
 
@@ -198,24 +218,3 @@
 路径规则只约束带 `path` 参数的工具（`allowed_paths` 中单星号 `*` 仅匹配单层路径段，`**` 跨层匹配）。`shell_prefixes` 仅放行匹配前缀的简单命令，会对前缀后的参数做结构化安全校验：拒绝 Shell 元字符、管道、重定向、换行与引号，拦截已知高危选项（如 `-c`、`--exec`、`--upload-pack`/`--receive-pack` 含 `=` 形式、独立或紧贴的 `-o*`/`--output`、`find` 的 `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`/`-fprint*`、`git` 的 `-C`/`--git-dir`/`--work-tree`/`--no-index` 等），并校验类路径参数留在工作区内且不指向私有凭据文件（如 `.env*`、`..`、绝对路径或 `~`）。默认前缀表为空。TUI 用 `1` 放行本次、`2` 放行并保存规则、`3 原因` 拒绝（空行回车默认拒绝）。保存范围为本兵团和该操作的精确参数，插件还绑定整个插件目录的文件与清单指纹。规则在 `run/<代号>.whitelist.json`（含 `fsync` 落盘），停用兵团后可删除该文件撤销持久放行。
 
 `auto` 不是操作系统沙箱。项目配置、钩子、可执行插件和 Shell 均能用当前用户权限工作。只在可信目录启动，避免将密钥或私密数据放在命令、插件输出和战情板中。
-
-## 新增自定义 API 提供商
-
-在交互终端输入 `/provider`，选择「+ 新增 API 提供商」。依次填写名称、API 地址、模型 ID 和密钥环境变量名，选择协议。填写时按 Enter 或 Tab 前进，按 Esc 或 Shift+Tab 返回上一步。必填项留空时保留已填内容，确认页可选「返回修改」。默认选中「取消」。选择「保存」会写入全局配置并保留当前模型，选择「保存并使用」还会切换本次会话的指挥官。
-
-确认前可随时取消。初次添加不会猜测上游支持的推理档位，需指定档位时按本页示例补充 `reasoning` 表。
-
-以下命令为团队网关创建名为 `team` 的 Profile。请将地址与模型名换成网关提供的值，并在启动 KilnCode 的环境中设置 `TEAM_API_KEY`。
-
-```sh
-kilncode provider add team --base-url https://api.example.com/v1 \
-  --model team-model --api-key-env TEAM_API_KEY
-kilncode models
-kilncode --provider team
-```
-
-默认使用 Responses。要改用 Messages，在新增命令末尾加 `--protocol messages`。`--api-key-env` 只接受环境变量名，首字符须为英文字母或下划线，其余字符还可用数字。保存时不会连接上游，也不会保存该变量的值。地址支持 HTTPS 和本机 HTTP，不能包含用户名、密码、查询串或片段。
-
-新增命令在全局配置中添加同名提供商与 Profile，并追加到指挥官和执行者的候选池。默认模型与审核配置保持原样。在交互终端中创建的提供商可以立即选择。其他运行中的进程仍需重新启动。项目显式配置的候选池优先，项目限定指挥官候选池时不会提供「保存并使用」，请将新名称加入对应项目候选池并重新启动。
-
-若名称已被占用、全局配置损坏、写入后会超过 8 MiB 或 `config.json` 是符号链接，命令会退出并保留原文件。使用符号链接管理配置的用户仍可在链接指向的源文件中手动维护 Profile。

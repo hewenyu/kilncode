@@ -1,10 +1,133 @@
 #include "corps/commander.hpp"
 #include <algorithm>
+#include <fcntl.h>
 #include <iostream>
 #include <poll.h>
+#include <pthread.h>
+#include <semaphore>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <thread>
 
 namespace kilncode {
+// Fork once, before taking any session locks or starting libcurl. The child owns
+// the entire session (including a live HTTP transfer). Only the small waiter
+// has to exit to give the shell its prompt back.
+class Foreground {
+    Fd link_;
+    std::thread watch_;
+    std::binary_semaphore synced_{0};
+    struct sigaction interrupt_{}, user_{};
+
+    static char receive(int fd) {
+        char c;
+        ssize_t n;
+        do n = read(fd, &c, 1); while (n < 0 && errno == EINTR);
+        return n == 1 ? c : 0;
+    }
+    static void send(int fd, char c) {
+        while (write(fd, &c, 1) < 0 && errno == EINTR) {}
+    }
+    [[noreturn]] static void wait_for(pid_t child, int fd, const sigset_t& mask) {
+        static volatile std::sig_atomic_t target;
+        target = child;
+        struct sigaction relay{};
+        sigemptyset(&relay.sa_mask);
+        relay.sa_handler = [](int sig) {
+            int saved = errno;
+            if (target > 0) kill(target, sig == SIGINT ? SIGUSR1 : sig);
+            errno = saved;
+        };
+        for (auto sig : {SIGINT, SIGTERM, SIGHUP, SIGWINCH, SIGCONT})
+            sigaction(sig, &relay, nullptr);
+        pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+        char request;
+        while ((request = receive(fd)) == 'S') send(fd, 'S');
+        target = 0;
+        if (request) send(fd, 'A');
+        if (request == 'B') _exit(0);
+        int status;
+        while (waitpid(child, &status, 0) < 0)
+            if (errno != EINTR) _exit(1);
+        _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+    }
+    void release(char request) {
+        send(link_.get(), request);
+        watch_.join();
+        link_ = Fd();
+    }
+
+  public:
+    explicit Foreground(const Options& opt) {
+        if (opt.headless || !opt.prompt.empty() || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
+            return;
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return;
+        Fd parent(pair[0]), child(pair[1]);
+        if (fcntl(child.get(), F_SETFD, FD_CLOEXEC) < 0) return;
+        // Block relayed signals until both handlers are installed. The
+        // watchdog inherits this mask and never consumes UI signals.
+        sigset_t blocked, mask;
+        sigemptyset(&blocked);
+        for (auto sig : {SIGINT, SIGUSR1, SIGTERM, SIGHUP, SIGWINCH, SIGCONT, SIGTSTP})
+            sigaddset(&blocked, sig);
+        if (pthread_sigmask(SIG_BLOCK, &blocked, &mask) != 0) return;
+        pid_t pid = fork();
+        if (pid < 0) {
+            pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+            return; // Foreground execution still works.
+        }
+        if (pid > 0) {
+            child = Fd();
+            wait_for(pid, parent.get(), mask);
+        }
+        parent = Fd();
+        link_ = std::move(child);
+        // A process-group SIGINT reaches both processes. Only the waiter
+        // relays it. A caught (not ignored) signal resets on tool exec.
+        struct sigaction skip{};
+        sigemptyset(&skip.sa_mask);
+        skip.sa_handler = [](int) {};
+        sigaction(SIGINT, &skip, &interrupt_);
+        sigaction(SIGUSR1, &interrupt_, &user_);
+        // Unexpected EOF means the visible CLI was killed. Never leave an
+        // unrequested worker running tools after its owner has disappeared.
+        watch_ = std::thread([this] {
+            char reply;
+            while ((reply = receive(link_.get())) == 'S') synced_.release();
+            if (reply != 'A') _exit(1);
+        });
+        pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+    }
+    ~Foreground() {
+        if (link_) release('Q');
+    }
+    pid_t pid() const { return link_ ? getppid() : getpid(); }
+    // A signal already sent to the public PID may still be pending there
+    // when the HTTP response arrives. Drain it before committing the result.
+    void sync_signals() {
+        if (!link_) return;
+        send(link_.get(), 'S');
+        synced_.acquire();
+    }
+    void detach(const std::string& id) {
+        if (!link_) throw Error("未能创建后台进程");
+        Fd sink(open("/dev/null", O_RDWR | O_CLOEXEC));
+        if (!sink) system_error("open /dev/null");
+        if (setsid() < 0) system_error("detach terminal");
+        std::cerr << "  后台运行中 · kilncode status " << id
+                  << " · 完成后运行 kilncode resume " << id << "\n" << std::flush;
+        for (int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+            while (dup2(sink.get(), fd) < 0)
+                if (errno != EINTR) _exit(1);
+        }
+        release('B');
+        sigaction(SIGINT, &interrupt_, nullptr);
+        sigaction(SIGUSR1, &user_, nullptr);
+    }
+};
+
 namespace {
 // Only a rejection of the first request can exclude an interactive input.
 // A later failure must preserve the goal of any already executed tools.
@@ -147,8 +270,9 @@ void Corps::reconcile_turn(const Json& events) {
     if (restore_members) restore_wave(meta, events);
 }
 
-Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
+Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit, Foreground* foreground)
     : cfg_(std::move(cfg)), opt_(std::move(opt)), unit_(std::move(unit)),
+      foreground_(foreground),
       role_(unit_.active() ? RoleKind::Executor : RoleKind::Commander),
       actor_(unit_.active() ? unit_.actor : opt_.id), ownership_(std::move(ownership)),
       files_(cfg_, actor_, opt_.session_id), plugins_(cfg_, unit_.channel),
@@ -183,7 +307,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
         for (const auto& file : meta_.value("changes", Json::array()))
             changes_.insert(file.get<std::string>());
         meta_.update(
-            {{"pid", getpid()},
+            {{"pid", foreground_ ? foreground_->pid() : getpid()},
              {"online", true},
              {"corps_id", opt_.id},
              {"session_id", opt_.session_id},
@@ -246,6 +370,7 @@ void Corps::finish_wave() {
 }
 
 Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbound) {
+    if (!cfg_.configured()) throw Error("请先用 /provider 配置模型。");
     if (paused_) throw Error("paused; use /resume first");
     if (user.size() > 128 * 1024) throw Error("task exceeds 128 KiB");
     busy_ = true;
@@ -384,7 +509,26 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         auto used = cfg_.active(role_);
         auto body = log_->request();
         const bool live = interactive_ && !opt_.swarm && isatty(STDOUT_FILENO);
-        Terminal::Request waiting(live ? &*terminal_ : nullptr);
+        Terminal::Request waiting(live ? &*terminal_ : nullptr, [this](TaskAction action) {
+            if (action == TaskAction::Exit) {
+                stop_ = true;
+                return;
+            }
+            if (!foreground_) throw Error("没有可分离的终端");
+            meta_["headless"] = true;
+            meta_["pid"] = getpid();
+            try {
+                refresh();
+                foreground_->detach(opt_.id);
+            } catch (...) {
+                meta_["headless"] = false;
+                meta_["pid"] = foreground_->pid();
+                refresh();
+                throw;
+            }
+            interactive_ = false;
+            opt_.headless = true; // Keep RPC approvals and shutdown available.
+        });
         int attempt = 1;
         bool output = false;
         auto delta = [&](std::string_view part) {
@@ -396,7 +540,15 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                 emit({{"type", "text_delta"}, {"actor", actor_}, {"turn_id", turn_id_},
                       {"attempt", attempt}, {"text", std::string(part)}});
         };
+        auto before_commit = [&] {
+            if (!live) return;
+            if (foreground_) foreground_->sync_signals();
+            // No more keyboard reads here. Enter after the last response
+            // packet belongs to the next prompt, not the busy editor.
+            check();
+        };
         auto retry = [&](const Json& data) {
+            before_commit();
             waiting.flush();
             log_->append("upstream_retry", data, nullptr, &used);
             ++attempt;
@@ -417,6 +569,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             if (interactive_ && !step && !continuing && !inbound) throw RejectedInput(e.what());
             throw;
         }
+        before_commit();
         waiting.finish();
         auto msg = reply.value("text", "");
         auto& calls = reply.at("calls");
@@ -429,6 +582,19 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                       {"final", calls.empty() && !swarm_rejected}},
                      reply.value("provider_opaque", Json(nullptr)), &used);
         response = log_->seq();
+        if (interactive_) {
+            cache_profile_ = used.name;
+            cache_rate_.clear();
+            // Use the journal's normalized totals. Messages counts cache reads
+            // separately, while Responses includes them in input_tokens.
+            const auto& usage = log_->events().back().at("token_usage");
+            const auto total = usage.at("input").get<int64_t>();
+            const auto hits = usage.at("cached").get<int64_t>();
+            const auto& raw = reply.at("usage");
+            if (total > 0 && hits <= total && raw.contains("input_tokens") &&
+                raw.contains("cache_read_input_tokens") && raw["cache_read_input_tokens"] >= 0)
+                cache_rate_ = std::to_string((hits * 100 + total / 2) / total) + "%";
+        }
         if (calls.empty()) {
             if (swarm_rejected)
                 throw Error(outcome_ == WaveOutcome::Incomplete ? "incomplete wave; verify missing reports"
@@ -544,17 +710,28 @@ int Corps::run() {
     }
     if (interactive_) {
         terminal_.emplace(opt_.id);
+        terminal_->set_mentions(cfg_.paths.root, [this] {
+            std::vector<std::string> peers;
+            for (const auto& row : discover(cfg_.paths, true))
+                if (row.value("online", false) && row.at("corps_id") != opt_.id)
+                    peers.push_back(row.at("corps_id").get<std::string>());
+            return peers;
+        });
+        terminal_->set_route([this] { return dump(cfg_.routing()) + cfg_.mode(); });
         terminal_->set_status([this] {
+            if (!cfg_.configured()) return std::string("/ 帮助  │  ? 快捷键");
             const auto& m = cfg_.profiles.at(cfg_.commander);
             auto used = std::min<uint64_t>(log_->tokens(), m.context_limit);
             auto percent = 100 * (m.context_limit - used) / m.context_limit;
             auto folder = cfg_.paths.root.filename().string();
             return printable(m.model) + (cfg_.commander_effort.empty() ? "" : " · " + cfg_.commander_effort) +
                    "  │  " + printable(folder.empty() ? "/" : folder) + "  │  上下文剩余 " +
-                   std::to_string(percent) + "%  │  ? 快捷键";
+                   std::to_string(percent) + "%  │  缓存 " +
+                   (cache_profile_ == m.name && !cache_rate_.empty() ? cache_rate_ : "--") +
+                   "  │  ? 快捷键";
         });
         terminal_->set_onboarding([this] {
-            return !cfg_.missing_key(cfg_.profiles.at(cfg_.commander)).empty();
+            return !cfg_.configured() || !cfg_.missing_key(cfg_.profiles.at(cfg_.commander)).empty();
         });
         render_welcome(meta_);
     } else {
@@ -567,7 +744,8 @@ int Corps::run() {
     bool retry = opt_.resume && meta_.value("unfinished", false);
     int code = 0;
     for (;;) {
-        if (terminating || stop_) break;
+        // A detached interactive session serves the current turn only.
+        if (terminating || stop_ || (terminal_ && !interactive_)) break;
         turn_started_ = false;
         try {
             interrupted = 0;
@@ -595,7 +773,8 @@ int Corps::run() {
             }
             if (input.empty() && !continuing) {
                 pulse();
-                if (!paused_ && !inbox_.empty()) {
+                if (terminal_ && (paused_ || !inbox_.empty())) terminal_->pause_queue();
+                if (cfg_.configured() && !paused_ && !inbox_.empty()) {
                     receive(true);
                     if (!interactive_ && !opt_.headless && inbox_.empty()) break;
                     continue;
@@ -606,42 +785,53 @@ int Corps::run() {
                     continue;
                 }
                 if (!interactive_) break;
-                auto state = terminal_->next(input, [this] {
-                    pulse();
-                    return terminating || stop_ || (!paused_ && !inbox_.empty());
-                });
-                if (state == Input::Exit) break;
-                if (state == Input::Mail || input.empty()) continue;
-                if (input == "/quit" || input == "/exit" || input == "quit" ||
-                    input == "exit" || input == "quit()" || input == "exit()")
-                    break;
-                if (input == "/swarm" || (input.starts_with("/swarm") &&
-                                          std::isspace(static_cast<unsigned char>(input[6])))) {
-                    auto goal = trim(input.substr(6));
-                    if (goal.empty()) {
-                        std::cerr << "kilncode: swarm requires a goal\n";
-                        continue;
+                if (!cfg_.configured() || !cfg_.missing_key(cfg_.active(role_)).empty())
+                    terminal_->pause_queue();
+                if (!terminal_->take_queued(input)) {
+                    auto state = terminal_->next(input, [this] {
+                        pulse();
+                        return terminating || stop_ || (cfg_.configured() && !paused_ && !inbox_.empty());
+                    });
+                    if (state == Input::Exit) break;
+                    if (state == Input::Mail || input.empty()) continue;
+                    if (input == "/quit" || input == "/exit" || input == "quit" ||
+                        input == "exit" || input == "quit()" || input == "exit()")
+                        break;
+                    if (input == "/swarm" || (input.starts_with("/swarm") &&
+                                              std::isspace(static_cast<unsigned char>(input[6])))) {
+                        auto goal = trim(input.substr(6));
+                        if (goal.empty()) {
+                            std::cerr << "kilncode: swarm requires a goal\n";
+                            continue;
+                        }
+                        input = goal;
+                        swarm = true;
+                    } else {
+                        try {
+                            if (command(input)) continue;
+                        } catch (const std::exception& e) {
+                            std::cerr << "kilncode: " << printable(cfg_.clean(e.what())) << "\n";
+                            continue;
+                        }
                     }
-                    input = goal;
-                    swarm = true;
-                } else {
-                    try {
-                        if (command(input)) continue;
-                    } catch (const std::exception& e) {
-                        std::cerr << "kilncode: " << printable(cfg_.clean(e.what())) << "\n";
-                        continue;
-                    }
+                }
+                if (!cfg_.configured()) {
+                    std::cerr << "  尚未发送 · 按 Enter 配置提供商，↑ 找回输入\n";
+                    continue;
                 }
                 // A local setup failure must not consume context or create a resumable turn.
                 auto missing = cfg_.missing_key(cfg_.profiles.at(cfg_.commander));
                 if (!missing.empty()) {
                     std::cerr << "  尚未发送 · 未设置 " << one_line(missing)
-                              << "\n  /login 配置密钥 · /provider 切换提供商 · ↑ 找回输入\n";
+                              << "\n  /provider 配置密钥或切换提供商 · ↑ 找回输入\n";
                     continue;
                 }
             }
             auto result = turn(input, swarm, continuing);
-            if (!result.at("ok").get<bool>() && !interactive_) code = 1;
+            if (!result.at("ok").get<bool>()) {
+                if (terminal_) terminal_->pause_queue();
+                if (!interactive_) code = 1;
+            }
             if (!interactive_ && !opt_.headless) break;
             if (interactive_) std::cerr << "\n";
         } catch (const Halted& e) {
@@ -649,15 +839,16 @@ int Corps::run() {
             code = 3;
             break;
         } catch (const std::exception& e) {
+            if (terminal_) terminal_->pause_queue();
             auto message = cfg_.clean(e.what());
             bool cancelled = interrupted || terminating;
             if (interactive_ && cancelled && !terminating && message == "interrupted")
-                std::cerr << "  已中止 · 可以继续编辑下一条消息\n";
+                std::cerr << (stop_ ? "  任务已中止\n" : "  已中止 · 可以继续编辑下一条消息\n");
             else
                 std::cerr << "kilncode: " << printable(message) << "\n";
             const bool rejected = dynamic_cast<const RejectedInput*>(&e);
             if (rejected)
-                std::cerr << "  访问被拒绝 · /login 更新密钥，或 /provider 更换提供商。"
+                std::cerr << "  访问被拒绝 · /provider 更新密钥或更换提供商。"
                              "用 Ctrl+R 找回任务后再发送。\n";
             if (turn_started_) {
                 close_pending(actor_);
@@ -691,6 +882,7 @@ int Corps::run() {
 }
 
 int start(Settings cfg, Options options) {
+    Foreground foreground(options);
     cfg.paths.init();
     auto guard = lock_file(cfg.paths.home / "workspaces" / ".names.lock", LOCK_EX);
     if (options.id.empty()) options.id = next_id(cfg.paths);
@@ -709,7 +901,7 @@ int start(Settings cfg, Options options) {
         poll(nullptr, 0, 15);
     }
     if (!ownership) throw Error("corps already online: " + options.id);
-    Corps leader(std::move(cfg), std::move(options), std::move(ownership));
+    Corps leader(std::move(cfg), std::move(options), std::move(ownership), {}, &foreground);
     guard = Fd();
     return leader.run();
 }

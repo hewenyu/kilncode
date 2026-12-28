@@ -1,68 +1,289 @@
 #include "core/types.hpp"
 #include "protocol/protocol.hpp"
-#include <cstdlib>
+#include <algorithm>
+#include <cmath>
 #include <sys/file.h>
 
 namespace kilncode {
-void Settings::append_provider(const std::string& name, const Json& profile) {
-    for (const auto& [id, existing] : profiles)
-        if (id == name || existing.provider == name)
-            throw Error("provider already exists: " + name);
-    // Parse only the just-confirmed profile. Never reload unrelated settings or
-    // extend a candidate list explicitly supplied by the workspace.
-    load_profiles(Json{{name, profile}});
-    data["profiles"][name] = profile;
-    for (const auto* role : {"commander", "executor"})
-        if (!project_pins(role)) data["roles"][role]["candidates"].push_back(name);
+bool valid_provider_model(const std::string& id) {
+    return !id.empty() && id.size() <= 512 && trim(id) == id && printable(id) == id &&
+           id.find_first_of("\r\n\t") == id.npos;
+}
+
+void validate_provider_key(const std::string& key) {
+    if (key.size() < 4 || std::any_of(key.begin(), key.end(),
+                                     [](unsigned char c) { return c <= 0x20 || c >= 0x7f; }))
+        throw Error("API 密钥至少 4 位，请使用不含空白的可打印 ASCII 字符。");
+}
+
+namespace {
+Json response_levels() {
+    Json levels = Json::array({Json{{"id", "auto"}, {"wire", Json::object()}}});
+    for (auto id : {"low", "medium", "high"})
+        levels.push_back({{"id", id}, {"wire", {{"reasoning", {{"effort", id}}}}}});
+    return {{"default", "auto"}, {"levels", std::move(levels)}};
+}
+
+std::string key_slot(const std::string& name, const std::string& url) {
+    return "KILNCODE_LOCAL_" + sha256(name + "\n" + url).substr(0, 24);
+}
+
+void bind_key(Json& profile, const std::string& slot) {
+    profile["api_key_env"] = slot;
+    if (profile.contains("auth")) {
+        auto& auth = profile.at("auth");
+        auth["kind"] = "api_key";
+        auth.erase("api_key_envs");
+        if (auth.value("scheme", "") == "none") auth.erase("scheme");
+    }
+}
+
+// Serialize changes to the user file only. Never persist the effective merged
+// settings, which can include arbitrary project policy or session-only keys.
+struct UserConfig {
+    Fd lock;
+    fs::path file;
+    Json yaml;
+    explicit UserConfig(const Paths& paths) : file(paths.home / "config.yaml") {
+        paths.init();
+        lock = lock_file(paths.home / "workspaces" / ".names.lock", LOCK_EX);
+        yaml = load_yaml(file);
+    }
+    void check_target(const Paths& paths, const ModelProfile& profile) const {
+        Settings current(paths, {}, true);
+        auto it = current.profiles.find(profile.name);
+        if (it == current.profiles.end() || it->second.provider != profile.provider ||
+            it->second.base_url != profile.base_url || it->second.model != profile.model ||
+            it->second.protocol != profile.protocol)
+            throw Error("全局配置与当前模型不同，请重新打开配置。");
+    }
+    void commit() const { save_yaml(file, yaml); }
+};
+
+void set_default(Json& roles, const std::string& role, const std::string& id, const std::string& effort) {
+    auto& item = roles[role];
+    item["default"] = id;
+    if (effort.empty()) item.erase("default_reasoning");
+    else item["default_reasoning"] = effort;
+}
+} // namespace
+
+std::vector<std::string> discover_models(const std::string& url, const std::string& key,
+                                         const Pump& tick) {
+    validate_base_url(url);
+    auto path = api_key_endpoint(url, ProtocolKind::OpenAIResponses, {});
+    path.replace(path.rfind('/'), std::string::npos, "/models");
+    std::vector<std::pair<std::string, std::string>> headers;
+    if (!key.empty()) {
+        validate_provider_key(key);
+        headers.emplace_back("Authorization", "Bearer " + key);
+    }
+    const auto reply = http_get_json(path, headers, false, {key}, tick);
+    const auto& items = reply.contains("data") ? reply.at("data") :
+                        reply.contains("models") ? reply.at("models") : reply;
+    std::set<std::string> seen;
+    std::vector<std::string> ids;
+    if (items.is_array()) {
+        for (const auto& item : items) {
+            const auto& value = item.contains("id") ? item.at("id") : item;
+            if (!value.is_string()) continue;
+            auto id = value.get<std::string>();
+            if (valid_provider_model(id) && (key.empty() || id.find(key) == id.npos) && seen.insert(id).second)
+                ids.push_back(id);
+            if (ids.size() == 1024) break;
+        }
+    }
+    return ids;
+}
+
+void Settings::expand_providers(Json& layer) {
+    Json providers = layer.value("providers", Json::object());
+    if (!providers.is_object()) throw Error("providers must be a mapping");
+    layer.erase("providers");
+    if (!layer.contains("profiles") || !layer["profiles"].is_object()) return;
+    for (auto& [id, profile] : layer.at("profiles").items()) {
+        if (!profile.is_object()) continue;
+        auto name = profile.value("provider", "");
+        const bool custom = providers.contains(name);
+        auto& source = custom ? providers.at(name) : profile;
+        if (custom) {
+            if (!source.is_object() || profile.contains("base_url") || profile.contains("api_key"))
+                throw Error("configure base_url and api_key once under providers." + name);
+            const auto url = source.value("base_url", "");
+            validate_base_url(url);
+            const auto protocol = source.value("protocol", "responses");
+            if (protocol != "responses" && protocol != "messages")
+                throw Error("provider protocol must be responses or messages");
+            profile["base_url"] = url;
+            profile["protocol"] = protocol == "messages" ? "anthropic_messages" : "openai_responses";
+            if (protocol == "responses" && !profile.contains("reasoning"))
+                profile["reasoning"] = response_levels();
+            if (!profile.contains("context_limit")) profile["context_limit"] = 128000;
+            if (source.contains("api_key_env")) profile["api_key_env"] = source.at("api_key_env");
+        }
+        if (source.contains("api_key") || source.value("require_key", false)) {
+            if (source.contains("api_key_env")) throw Error("choose api_key or api_key_env");
+            const auto key = source.value("api_key", "");
+            if (!key.empty()) validate_provider_key(key);
+            const auto slot = key_slot(id, profile.value("base_url", ""));
+            secrets[slot] = key;
+            key_sources_[id] = key.empty() ? "未设置" : "config.yaml";
+            profile.erase("api_key");
+            bind_key(profile, slot);
+        }
+    }
+}
+
+std::string Settings::save_provider(const ProviderSetup& setup) {
+    UserConfig file(paths);
+    Settings global(paths, {}, true);
+    std::set<std::string> taken;
+    for (const auto* scope : {this, &global})
+        for (const auto& [id, m] : scope->profiles) {
+            taken.insert(m.provider);
+            taken.insert(id);
+        }
+    auto name = setup.name;
+    if (name.empty()) {
+        name = "custom";
+        for (int n = 2; taken.contains(name); ++n) name = "custom-" + std::to_string(n);
+    }
+    if (!identifier(name) || taken.contains(name) || file.yaml["providers"].contains(name))
+        throw Error("invalid or duplicate provider name");
+    Json provider = {{"base_url", setup.base_url}, {"protocol", setup.protocol}};
+    if (!setup.key_env.empty()) provider["api_key_env"] = setup.key_env;
+    if (!setup.key.empty()) {
+        if (setup.remember_key) provider["api_key"] = setup.key;
+        else provider["require_key"] = true;
+    }
+    file.yaml["providers"][name] = provider;
+    if (!setup.key.empty()) provider["api_key"] = setup.key;
+    Json patch = {{"providers", {{name, provider}}}};
+    std::map<std::string, std::string> ids;
+    auto add = [&](const std::string& model) {
+        if (!valid_provider_model(model) || (!setup.key.empty() && model.find(setup.key) != model.npos))
+            throw Error("无效的模型 ID。");
+        if (ids.contains(model)) return ids.at(model);
+        // A generated alias must never hide another actual ID in the catalog.
+        auto id = setup.name.empty() ? model : setup.name;
+        if (!identifier(id) || taken.contains(id)) {
+            auto prefix = name.substr(0, 44) + "-" + sha256(model).substr(0, 10);
+            id = prefix;
+            for (int n = 2; taken.contains(id) ||
+                            std::find(setup.models.begin(), setup.models.end(), id) != setup.models.end(); ++n)
+                id = prefix + "-" + std::to_string(n);
+        }
+        ids[model] = id;
+        taken.insert(id);
+        Json entry = {{"provider", name}, {"model", model},
+                      {"context_limit", setup.context_limit}, {"compact_ratio", setup.compact_ratio}};
+        patch["profiles"][id] = entry;
+        file.yaml["profiles"][id] = entry;
+        return id;
+    };
+    const auto lead = add(setup.model);
+    const auto worker = setup.executor_model.empty() ? lead : add(setup.executor_model);
+    for (const auto& model : setup.models) add(model);
+
+    Settings staged = *this;
+    staged.expand_providers(patch);
+    staged.load_profiles(patch.at("profiles"));
+    for (const auto& [id, definition] : patch.at("profiles").items()) {
+        staged.data["profiles"][id] = definition;
+        if (!setup.key.empty() && !setup.remember_key) staged.key_sources_[id] = "session";
+        for (auto role : {"commander", "executor"}) {
+            auto& defaults = file.yaml["roles"][role];
+            if (defaults.contains("candidates")) defaults["candidates"].push_back(id);
+            if (!project_pins(role)) staged.data["roles"][role]["candidates"].push_back(id);
+        }
+    }
+    if (!global.configured()) {
+        const auto effort = setup.protocol == "messages" ? "" : setup.effort;
+        const auto exec_effort = setup.protocol == "messages" || setup.executor_effort.empty()
+                                     ? effort : setup.executor_effort;
+        auto& roles = file.yaml["roles"];
+        set_default(roles, "commander", lead, effort);
+        set_default(roles, "executor", worker, exec_effort);
+        roles["auditor"]["profile"] = lead;
+        if (!configured()) {
+            staged.data["roles"].merge_patch(roles);
+            staged.load_roles();
+        }
+    } else if (!configured()) {
+        throw Error("配置已在其他终端中创建，请重新打开。");
+    }
+    file.commit();
+    *this = std::move(staged);
+    return lead;
 }
 
 void add_provider(const Paths& paths, const std::string& name, const std::string& url,
-                  const std::string& model, const std::string& key_env, const std::string& protocol,
-                  Settings* live) {
-    paths.init();
-    auto guard = lock_file(paths.home / "workspaces" / ".names.lock", LOCK_EX);
+                  const std::string& model, const std::string& key_env, const std::string& protocol) {
     if (!identifier(name)) throw Error("invalid provider name");
-    if (model.empty() || trim(model) != model || model.find_first_of("\r\n\t") != model.npos)
-        throw Error("invalid model name");
-    if (protocol != "responses" && protocol != "messages")
-        throw Error("protocol must be responses or messages");
     if (key_env.empty() || (key_env.front() >= '0' && key_env.front() <= '9'))
         throw Error("expected an API key environment variable name");
-    validate_base_url(url);
-    Json profile = {{"provider", name},
-                    {"model", model},
-                    {"base_url", url},
-                    {"api_key_env", key_env},
-                    {"protocol", protocol == "messages" ? "anthropic_messages" : "openai_responses"}};
-    AuthSpec::parse(name, profile);
+    ProviderSetup setup;
+    setup.name = name;
+    setup.base_url = url;
+    setup.model = model;
+    setup.key_env = key_env;
+    setup.protocol = protocol;
+    Settings(paths, {}, true).save_provider(setup);
+}
 
-    // Validate the global layer with built-in defaults. Persist only the user-owned
-    // patch, never project overrides, environment values or merged credentials.
-    const auto file = paths.home / "config.json";
-    auto config = load_json(file);
-    const Settings global(paths, {}, true);
-    if (config["profiles"].contains(name) || global.profiles.contains(name))
-        throw Error("profile already exists: " + name);
-    for (const auto& [id, existing] : global.profiles)
-        if (existing.provider == name) throw Error("provider already exists: " + name);
-    config["profiles"][name] = std::move(profile);
-    for (const auto* role : {"commander", "executor"}) {
-        auto& candidates = config["roles"][role]["candidates"];
-        candidates = global.data.at("roles").at(role).at("candidates");
-        candidates.push_back(name);
-    }
-    // Leave room for atomic_json's trailing newline.
-    if (dump(config).size() >= json_file_limit)
-        throw Error("adding this provider would exceed the configuration size limit");
-    std::optional<Settings> staged;
-    if (live) {
-        staged.emplace(*live);
-        staged->append_provider(name, config.at("profiles").at(name));
-    }
-    atomic_json(file, config, true);
-    if (staged) {
-        *live = std::move(*staged);
-        unsetenv(key_env.c_str()); // As at startup, never pass the key to spawned tools.
-    }
+void Settings::save_default(const std::string& profile, const std::string& effort, const std::string& role) {
+    UserConfig file(paths);
+    const auto& m = select(role, profile);
+    file.check_target(paths, m);
+    const Settings current(paths, {}, true);
+    with_effort(current.select(role, profile), effort);
+    set_default(file.yaml["roles"], role, profile, effort);
+    file.commit();
 }
+
+void Settings::set_context(uint32_t limit, double ratio, bool persist) {
+    if (limit < 64 || limit > 16000000 || !std::isfinite(ratio) || ratio <= 0 || ratio > 1)
+        throw Error("上下文窗口或压缩比例超出范围。");
+    auto& profile = profiles.at(commander);
+    if (persist) {
+        UserConfig file(paths);
+        file.check_target(paths, profile);
+        auto& def = file.yaml["profiles"][profile.name];
+        def["context_limit"] = limit;
+        def["compact_ratio"] = ratio;
+        file.commit();
+    }
+    profile.context_limit = limit;
+    profile.compact_ratio = ratio;
 }
+
+void Settings::update_provider_key(const ModelProfile& profile, const std::string& key, bool remember) {
+    validate_provider_key(key);
+    if (profile.name != commander || profile.base_url != profiles.at(commander).base_url)
+        throw Error("配置已变更，请重新选择提供商。");
+    UserConfig file(paths);
+    file.check_target(paths, profile);
+    auto& config = file.yaml;
+    const bool custom = config.contains("providers") && config.at("providers").contains(profile.provider);
+    if (remember) {
+        auto& source = custom ? config["providers"][profile.provider] : config["profiles"][profile.name];
+        source.erase("require_key");
+        source.erase("api_key_env");
+        source["api_key"] = key;
+    }
+    Settings staged = *this;
+    for (auto& [id, m] : staged.profiles) {
+        if (id != profile.name &&
+            !(custom && m.provider == profile.provider && m.base_url == profile.base_url)) continue;
+        const auto slot = key_slot(id, m.base_url);
+        auto& def = staged.data["profiles"][id];
+        bind_key(def, slot);
+        m.auth = AuthSpec::parse(id, def);
+        staged.secrets[slot] = key;
+        staged.key_sources_[id] = remember ? "config.yaml" : "session";
+    }
+    staged.rebuild_secret_values();
+    if (remember) file.commit();
+    *this = std::move(staged);
+}
+} // namespace kilncode

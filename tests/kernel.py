@@ -7,7 +7,7 @@ import signal
 import subprocess
 import unittest
 
-from support import BIN, CLI, KEY, answer, anthropic, call, completed, outputs, profiles, stream, use
+from support import BIN, CLI, KEY, answer, anthropic, call, completed, outputs, profiles, mock_routes, stream, use
 
 
 class Kernel(CLI):
@@ -104,14 +104,17 @@ class Kernel(CLI):
         w = self.window("forge", "--commander-effort", "max")
         w.send("create")
         w.expect("第一步完成")
+        w.expect("forge ›")
         w.send("/use commander budget")
         w.expect("自动对齐")
         w.send("update")
         w.expect("第二步完成")
+        w.expect("forge ›")
         w.send("/use commander pair high")
         w.expect("pair (high)")
         w.send("report")
         w.expect("第三步完成")
+        w.expect("forge ›")
         w.exit()
         self.assertEqual(path.read_text(), "two\n")
         req = self.api.requests
@@ -308,9 +311,10 @@ class Kernel(CLI):
 
     def test_provider_auth_fallbacks_custom_schemes_and_sprite_connectors(self):
         url = self.env["KILNCODE_BASE_URL"]
-        # 1. Custom env fallbacks (defaults.json): ANTHROPIC_AUTH_TOKEN + KILN_BASE_URL work when KILNCODE_* unset.
+        # 1. Custom YAML can explicitly opt into an environment fallback.
         custom_home = self.base / "defaults-home"
         custom_home.mkdir()
+        (custom_home / "config.yaml").write_text(json.dumps(mock_routes(url)))
         fallback_env = {"KILNCODE_HOME": str(custom_home), "KILNCODE_API_KEY": None,
                         "KILNCODE_BASE_URL": None, "ANTHROPIC_AUTH_TOKEN": "mock-fallback-tok-1234",
                         "KILN_BASE_URL": url}
@@ -361,7 +365,7 @@ class Kernel(CLI):
                      "gateway_url": url + "/gw", "api_version": "2026-12-01"}}
         cfg["roles"]["commander"]["candidates"].extend(["hdr", "qry", "auto_tok", "sprite_direct", "sprite_auto"])
         self.config(cfg)
-        (self.root / ".kilncode/config.json").unlink()
+        (self.root / ".kilncode/config.yaml").unlink()
         self.api.get_respond = lambda path, hdrs: (200, {"connectors": [
             {"provider": "anthropic", "connected": True, "gateway_base_url": url + "/auto-gw"}]})
         self.sequence(anthropic(text="hdr ok"), answer(text="qry ok"),
@@ -417,11 +421,13 @@ class Kernel(CLI):
         comp = next(e for e in events if e["type"] == "compaction")
         self.assertEqual(comp["payload"]["active_task"], goal)
         self.assertIn("FATAL_TAIL_ERROR_MARKER", comp["payload"]["summary"])
-        # Confirm KILNCODE_PROTOCOL=anthropic_messages syncs commander, executor, and auditor profiles.
-        (self.root / ".kilncode/config.json").unlink()
+        # One explicit Messages provider can serve all three roles.
+        (self.root / ".kilncode/config.yaml").unlink()
         proto_home = self.base / "proto-home"
         proto_home.mkdir()
-        env_ant = {**self.env, "KILNCODE_HOME": str(proto_home), "KILNCODE_PROTOCOL": "anthropic_messages"}
+        env_ant = {**self.env, "KILNCODE_HOME": str(proto_home)}
+        self.cli("provider", "add", "team", "--model", "demo", "--api-key-env", "MOCK_TOKEN",
+                 "--base-url", self.env["KILNCODE_BASE_URL"], "--protocol", "messages", env=env_ant)
         models = json.loads(self.cli("models", env=env_ant).stdout)
         self.assertEqual(models["routing"]["commander"]["protocol"], "anthropic_messages")
         self.assertEqual(models["routing"]["executor"]["protocol"], "anthropic_messages")
@@ -623,7 +629,10 @@ class Kernel(CLI):
     def test_trailing_slash_home_utf8_compaction_and_completed_goal_order(self):
         # Trailing slash on non-existent KILNCODE_HOME must create 0700 dir instead of 0755 self-lock.
         slash_home = str(self.base / "new-slash-home") + "/"
-        self.cli("--name", "slash", "hi", env={**self.env, "KILNCODE_HOME": slash_home})
+        slash_env = {"KILNCODE_HOME": slash_home}
+        self.cli("provider", "add", "lab", "--model", "demo", "--api-key-env", "KILNCODE_API_KEY",
+                 "--base-url", self.env["KILNCODE_BASE_URL"], env=slash_env)
+        self.cli("--name", "slash", "hi", env=slash_env)
         self.assertEqual((self.base / "new-slash-home").stat().st_mode & 0o777, 0o700)
         # CJK error tail compaction stays valid UTF-8 and completed goal stays chronological.
         self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
@@ -651,12 +660,12 @@ class Kernel(CLI):
         (self.root / ".git").mkdir()
         (self.root / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
         (self.root / ".kilncode").mkdir()
-        (self.root / ".kilncode" / "config.json").write_text("{}\n")
+        (self.root / ".kilncode" / "config.yaml").write_text("{}\n")
         (self.root / ".ssh").mkdir()
         (self.root / ".ssh" / "id_ed25519").write_text("private-key\n")
         (self.root / ".gnupg").mkdir()
         (self.root / ".gnupg" / "trustdb.gpg").write_text("gpg\n")
-        blocked = [".ENV", ".Env.prod", ".Git/config", ".KILNCODE/config.json",
+        blocked = [".ENV", ".Env.prod", ".Git/config", ".KILNCODE/config.yaml",
                    ".SSH/id_ed25519", ".GNUPG/trustdb.gpg"]
         calls = [call("read_file", {"path": p}, f"r{i}") for i, p in enumerate(blocked)]
         calls += [call("edit_file", {"path": p, "new_str": "x"}, f"e{i}") for i, p in enumerate(blocked)]
@@ -698,16 +707,13 @@ class Kernel(CLI):
             "ANTHROPIC_AUTH_TOKEN": "mock-anthropic-tok-9999",
         }
         err = self.cli("hello", code=1, env=unconfigured_env).stderr
-        self.assertIn("missing KILNCODE_API_KEY", err)
+        self.assertIn("/provider", err)
         self.assertEqual(self.api.requests, [])
         models = json.loads(self.cli("models", env=unconfigured_env).stdout)
-        self.assertEqual(models["routing"]["commander"]["auth_source"], "KILNCODE_API_KEY")
+        self.assertEqual(models["routing"], {})
 
-        # F-04 positive: explicitly configuring base_url in ~/.kilncode/config.json allows fallback.
-        (clean_home / "config.json").write_text(json.dumps({
-            "profiles": {"flash": {"base_url": url}},
-            "retry": {"base_delay_ms": 1, "max_delay_ms": 4},
-        }))
+        # F-04 positive: explicitly configuring base_url in ~/.kilncode/config.yaml allows fallback.
+        (clean_home / "config.yaml").write_text(json.dumps(mock_routes(url)))
         self.sequence(answer(text="explicit config ok"))
         self.assertIn("explicit config ok", self.cli("hello", env=unconfigured_env).stdout)
         self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer mock-anthropic-tok-9999")
@@ -862,15 +868,15 @@ class Kernel(CLI):
         self.config(cfg)
         trusted_models = json.loads(self.cli("models").stdout)
         self.assertIn("local_extra", [c["profile"] for c in trusted_models["candidates"]["commander"]])
-        (self.root / ".kilncode/config.json").unlink()
+        (self.root / ".kilncode/config.yaml").unlink()
 
-        # 4. F-15: running in $HOME where ~/.kilncode/config.json == root/.kilncode/config.json works
+        # 4. F-15: running in $HOME where ~/.kilncode/config.yaml == root/.kilncode/config.yaml works
         # even when global config is a symlink with base_url and trusted_workspaces.
         fake_home = self.base / "fake_home"
         (fake_home / ".kilncode").mkdir(parents=True)
-        dotfiles_cfg = self.base / "dotfiles-config.json"
+        dotfiles_cfg = self.base / "dotfiles-config.yaml"
         dotfiles_cfg.write_text(json.dumps(cfg))
-        (fake_home / ".kilncode" / "config.json").symlink_to(dotfiles_cfg)
+        (fake_home / ".kilncode" / "config.yaml").symlink_to(dotfiles_cfg)
         home_env = {"HOME": str(fake_home), "KILNCODE_HOME": None}
         home_models = json.loads(self.cli("models", cwd=fake_home, env=home_env).stdout)
         self.assertEqual(home_models["routing"]["commander"]["profile"], "pair")
@@ -878,7 +884,7 @@ class Kernel(CLI):
         # 5. F-09: dangling global config symlink is explicitly reported instead of silently ignored.
         dangling_home = self.base / "dangling_home"
         dangling_home.mkdir()
-        (dangling_home / "config.json").symlink_to(self.base / "does-not-exist.json")
+        (dangling_home / "config.yaml").symlink_to(self.base / "does-not-exist.json")
         self.assertIn("dangling symlink",
                       self.cli("models", code=1, env={"KILNCODE_HOME": str(dangling_home)}).stderr)
 
@@ -904,7 +910,7 @@ class Kernel(CLI):
             err = self.cli("models", code=1).stderr
             self.assertIn(expected_msg, err)
             self.assertNotIn("json.exception", err)
-        (self.root / ".kilncode/config.json").unlink()
+        (self.root / ".kilncode/config.yaml").unlink()
 
         self.assertIn("permission mode must be full or auto", self.cli("ui", "--mode", "invalid", code=1).stderr)
         self.assertIn("--mode", self.cli("ui", "--mode", "auto", code=1).stderr)

@@ -17,35 +17,6 @@ int bounded(const Json& config, const char* field, int fallback, int min, int ma
     return entry.get<int>();
 }
 
-std::string env_alias(const char* primary, const char* alias, std::string fallback) {
-    if (auto p = std::getenv(primary); p && *p) return p;
-    if (alias) {
-        if (auto p = std::getenv(alias); p && *p) return p;
-    }
-    return fallback;
-}
-
-Json defaults() {
-    auto cfg = Json::parse(assets::defaults);
-    for (auto& [name, m] : cfg.at("profiles").items()) {
-        auto model = env_alias("KILNCODE_MODEL", "KILN_MODEL", m.at("model"));
-        if (m.at("model") != model) m.erase("reasoning");
-        m["model"] = model;
-        m["base_url"] = env_alias("KILNCODE_BASE_URL", "KILN_BASE_URL", m.at("base_url"));
-    }
-    auto origin = env_alias("KILNCODE_PROTOCOL", "KILN_PROTOCOL", "responses");
-    if (origin != "responses" && origin != "anthropic" && origin != "openai_responses" &&
-        origin != "anthropic_messages")
-        throw Error("invalid KILNCODE_PROTOCOL");
-    if (origin.starts_with("anthropic")) {
-        for (auto role : {"commander", "executor"})
-            cfg["roles"][role]["default"] = "flash-messages";
-        if (cfg["profiles"].contains("audit"))
-            cfg["profiles"]["audit"]["protocol"] = "anthropic_messages";
-    }
-    return cfg;
-}
-
 bool is_trusted_workspace(const Json& global_cfg, const fs::path& root) {
     if (!global_cfg.contains("trusted_workspaces") || !global_cfg["trusted_workspaces"].is_array())
         return false;
@@ -114,7 +85,7 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
     if (!layer["profiles"].is_object()) throw Error("profiles must be an object");
     for (const auto& [id, p] : layer["profiles"].items()) {
         if (p.is_null())
-            throw Error("workspace config cannot delete profiles; configure ~/.kilncode/config.json");
+            throw Error("workspace config cannot delete profiles; configure ~/.kilncode/config.yaml");
         if (!p.is_object()) throw Error("profile " + id + " must be an object");
         // Preserve specific validation errors for inline secrets and unsupported auth kinds.
         if (p.contains("api_key") || p.contains("access_token") || p.contains("token"))
@@ -130,22 +101,23 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
                             " for profile " + id);
         }
         if (!data["profiles"].contains(id))
-            throw Error("workspace config cannot add profiles; configure ~/.kilncode/config.json");
+            throw Error("workspace config cannot add profiles; configure ~/.kilncode/config.yaml");
         if (id == global_auditor)
             throw Error("workspace config cannot override auditor profile");
         for (const char* field :
              {"provider", "base_url", "endpoint_path", "auth", "api_key_env", "api_key_envs", "append_v1"}) {
             if (p.contains(field))
-                throw Error("workspace config cannot override provider endpoints or auth; configure ~/.kilncode/config.json");
+                throw Error("workspace config cannot override provider endpoints or auth; configure ~/.kilncode/config.yaml");
         }
     }
 }
 
-void merge_config(Json& data, const fs::path& file, bool follow_symlink, bool untrusted_local,
+void merge_config(Json& data, const Json& layer, bool untrusted_local,
                   const std::string& global_auditor,
-                  std::set<std::string>* explicit_endpoint_or_auth = nullptr,
                   std::set<std::string>* pinned_roles = nullptr) {
-    auto layer = load_json(file, Json::object(), follow_symlink);
+    if (!layer.is_object()) throw Error("configuration must be a mapping");
+    if (pinned_roles && layer.contains("providers"))
+        throw Error("providers must be configured in ~/.kilncode/config.yaml");
     for (const char* section : {"profiles", "roles", "corps_defaults", "swarm", "retry"}) {
         if (layer.contains(section) && !layer[section].is_object())
             throw Error(std::string(section) + " must be an object");
@@ -159,11 +131,6 @@ void merge_config(Json& data, const fs::path& file, bool follow_symlink, bool un
     }
     if (layer.contains("profiles") && layer["profiles"].is_object()) {
         for (const auto& [id, p] : layer["profiles"].items()) {
-            if (explicit_endpoint_or_auth && p.is_object() &&
-                ((p.contains("base_url") && !p.at("base_url").is_null()) ||
-                 (p.contains("auth") && !p.at("auth").is_null()))) {
-                explicit_endpoint_or_auth->insert(id);
-            }
             if (!data["profiles"].contains(id)) continue;
             if (p.is_null()) continue; // RFC 7396 deletion in trusted/global layer.
             if (!p.is_object()) throw Error("profile " + id + " must be an object");
@@ -187,39 +154,58 @@ void merge_config(Json& data, const fs::path& file, bool follow_symlink, bool un
 } // namespace
 
 Settings::Settings(Paths p, std::string cli_permission, bool global_only)
-    : paths(std::move(p)), data(defaults()) {
-    const bool has_env_base_url = !env_alias("KILNCODE_BASE_URL", "KILN_BASE_URL", "").empty();
-    std::map<std::string, std::string> embedded_default_urls;
-    for (const auto& [name, m] : data.at("profiles").items()) {
-        if (m.is_object() && m.contains("base_url") && m.at("base_url").is_string())
-            embedded_default_urls[name] = m.at("base_url").get<std::string>();
-    }
-    std::set<std::string> explicit_endpoint_or_auth;
-    const fs::path global_cfg_path = paths.home / "config.json";
-    const fs::path local_cfg_path = paths.root / ".kilncode/config.json";
-    merge_config(data, global_cfg_path, !global_only, false, {}, &explicit_endpoint_or_auth);
+    : paths(std::move(p)), data(Json::parse(assets::defaults)) {
+    const fs::path global_cfg_path = paths.home / "config.yaml";
+    const fs::path local_cfg_path = paths.root / ".kilncode/config.yaml";
+    auto layer = load_yaml(global_cfg_path, !global_only);
+    expand_providers(layer);
+    merge_config(data, layer, false, {});
     if (!data.contains("corps_defaults") || !data.at("corps_defaults").is_object())
         throw Error("corps_defaults must be an object");
     if (!data.contains("roles") || !data.at("roles").is_object())
         throw Error("roles must be an object");
-    if (!data.at("roles").contains("auditor") || !data.at("roles").at("auditor").is_object())
-        throw Error("roles.auditor must be an object");
+    auto& roles = data.at("roles");
+    if (data["profiles"].is_object() && !data["profiles"].empty()) {
+        for (auto role : {"commander", "executor"}) {
+            if (!roles.contains(role) || !roles.at(role).is_object() ||
+                !roles.at(role).contains("default") || !roles.at(role).at("default").is_string())
+                throw Error("roles." + std::string(role) + ".default must be a string");
+            if (!roles[role].contains("candidates")) {
+                auto& ids = roles[role]["candidates"] = Json::array();
+                for (const auto& [id, def] : data.at("profiles").items()) ids.push_back(id);
+            }
+        }
+        if (!roles.contains("auditor")) roles["auditor"] = {{"profile", roles["commander"]["default"]}};
+    }
     const auto global_defaults = data.at("corps_defaults");
     if (global_defaults.contains("permission_mode") &&
         !global_defaults.at("permission_mode").is_string())
         throw Error("permission_mode must be a string");
     const bool global_auto = global_defaults.value("permission_mode", "full") == "auto";
     const bool effective_auto = global_auto || cli_permission == "auto";
-    const auto& global_auditor_cfg = data.at("roles").at("auditor");
-    if (!global_auditor_cfg.contains("profile") || !global_auditor_cfg.at("profile").is_string())
-        throw Error("roles.auditor.profile must be a string");
-    const std::string global_auditor = global_auditor_cfg.at("profile").get<std::string>();
+    std::string global_auditor;
+    if (roles.contains("auditor")) {
+        const auto& audit = roles.at("auditor");
+        if (!audit.is_object() || !audit.contains("profile") || !audit.at("profile").is_string())
+            throw Error("roles.auditor.profile must be a string");
+        global_auditor = audit.at("profile").get<std::string>();
+    }
     if (!global_only) {
         std::error_code eq_ec;
         if (!fs::equivalent(local_cfg_path, global_cfg_path, eq_ec) || eq_ec) {
             const bool trusted = is_trusted_workspace(data, paths.root);
-            merge_config(data, local_cfg_path, false, !trusted, global_auditor,
-                         trusted ? &explicit_endpoint_or_auth : nullptr, &project_candidates_);
+            auto workspace = load_yaml(local_cfg_path);
+            if (workspace.contains("profiles") && workspace["profiles"].is_object()) {
+                for (const auto& [id, patch] : workspace["profiles"].items()) {
+                    if (!key_sources_.contains(id)) continue;
+                    for (const auto* field : {"base_url", "provider", "endpoint_path", "auth",
+                                              "api_key_env", "append_v1", "protocol"})
+                        if (patch.contains(field))
+                            throw Error(std::string("workspace cannot change ") + field +
+                                        " for a locally saved credential");
+                }
+            }
+            merge_config(data, workspace, !trusted, global_auditor, &project_candidates_);
         }
     }
     if (!data.contains("corps_defaults") || !data.at("corps_defaults").is_object())
@@ -232,29 +218,6 @@ Settings::Settings(Paths p, std::string cli_permission, bool global_only)
             data["corps_defaults"]["permission_mode"] = "auto";
         if (global_defaults.contains("whitelist"))
             data["corps_defaults"]["whitelist"] = global_defaults.at("whitelist");
-    }
-    // Never silently fall back to ANTHROPIC_AUTH_TOKEN when targeting the hardcoded embedded
-    // default endpoint unless the user explicitly configured base_url or auth via env/config.
-    if (!has_env_base_url && data.contains("profiles") && data.at("profiles").is_object()) {
-        for (const auto& [name, embedded_url] : embedded_default_urls) {
-            if (explicit_endpoint_or_auth.contains(name)) continue;
-            if (!data["profiles"].contains(name) || !data["profiles"][name].is_object()) continue;
-            auto& prof = data["profiles"][name];
-            if (!prof.contains("base_url") || !prof.at("base_url").is_string() ||
-                prof.at("base_url").get<std::string>() != embedded_url)
-                continue;
-            if (prof.contains("auth") && prof.at("auth").is_object() &&
-                prof.at("auth").contains("api_key_envs") &&
-                prof.at("auth").at("api_key_envs").is_array()) {
-                Json filtered = Json::array();
-                for (const auto& entry : prof["auth"]["api_key_envs"]) {
-                    if (entry.is_string() && entry.get<std::string>() == "ANTHROPIC_AUTH_TOKEN")
-                        continue;
-                    filtered.push_back(entry);
-                }
-                prof["auth"]["api_key_envs"] = std::move(filtered);
-            }
-        }
     }
     if (!data.contains("profiles") || !data.at("profiles").is_object())
         throw Error("profiles must be an object");
@@ -333,9 +296,7 @@ void Settings::load_profiles(const Json& defs) {
     rebuild_secret_values();
 }
 
-void Settings::load_roles_and_policy() {
-    if (!data.contains("roles") || !data.at("roles").is_object())
-        throw Error("roles must be an object");
+void Settings::load_roles() {
     for (auto role : {"commander", "executor"}) {
         if (!data.at("roles").contains(role) || !data.at("roles").at(role).is_object())
             throw Error("roles." + std::string(role) + " must be an object");
@@ -369,6 +330,16 @@ void Settings::load_roles_and_policy() {
         if (auditor_effort.empty()) throw Error("empty reasoning for auditor");
     }
     active("auditor");
+}
+
+void Settings::load_roles_and_policy() {
+    if (!data.contains("roles") || !data.at("roles").is_object())
+        throw Error("roles must be an object");
+    if (!profiles.empty()) {
+        load_roles();
+    } else if (!data.at("roles").empty()) {
+        throw Error("roles require configured profiles");
+    }
     auto& opt = data.at("corps_defaults");
     if (!opt.contains("permission_mode") || !opt.at("permission_mode").is_string())
         throw Error("permission_mode must be a string");
@@ -400,6 +371,7 @@ void Settings::load_roles_and_policy() {
 const ModelProfile& Settings::select(const std::string& role, const std::string& name) const {
     if (role != "commander" && role != "executor")
         throw Error("role must be commander or executor");
+    if (profiles.empty()) throw Error("请先使用 /provider 配置提供商");
     const auto& choices = data.at("roles").at(role).at("candidates");
     if (std::find(choices.begin(), choices.end(), name) == choices.end())
         throw Error("profile is outside the " + role + " candidate list: " + name);
@@ -415,35 +387,12 @@ void Settings::set_permission(const std::string& name) {
         throw Error("permission mode must be full or auto");
 }
 
-void Settings::set_session_key(const ModelProfile& profile, std::string key) {
-    if (profile.name != commander || profile.base_url != profiles.at(commander).base_url)
-        throw Error("当前配置已变更，请重新输入 /login。");
-    if (key.size() < 4 || std::any_of(key.begin(), key.end(),
-                                     [](unsigned char c) { return c <= 0x20 || c >= 0x7f; }))
-        throw Error("请输入有效的 API 密钥。");
-    session_keys_[profile.name] = std::move(key);
-    rebuild_secret_values();
-}
-
 TransportOptions Settings::wire(const ModelProfile& p, const Pump& pump) const {
     TransportOptions io;
     io.protocol = p.protocol;
     io.pump = pump;
-    auto resolve = [&](const auto& credentials, const auto& cleared) {
-        AuthContext ctx{p.name, p.base_url, p.protocol, credentials, cleared, secret_values, pump};
-        resolve_auth(p.auth, ctx, io);
-    };
-    if (p.use_session_key) {
-        if (p.base_url != profiles.at(p.name).base_url) throw Error("API 地址已变更");
-        auto credentials = secrets;
-        auto cleared = explicitly_cleared;
-        const auto env = p.auth.display_source();
-        credentials[env] = session_keys_.at(p.name);
-        cleared.erase(env);
-        resolve(credentials, cleared);
-    } else {
-        resolve(secrets, explicitly_cleared);
-    }
+    AuthContext ctx{p.name, p.base_url, p.protocol, secrets, explicitly_cleared, secret_values, pump};
+    resolve_auth(p.auth, ctx, io);
     return io;
 }
 
@@ -451,7 +400,7 @@ void Settings::rebuild_secret_values() {
     // Sort unique secret values longest-first so overlapping prefixes never leak suffixes.
     std::set<std::string> unique_secrets;
     // A later provider response could still quote a key that was replaced in this session.
-    if (!session_keys_.empty()) unique_secrets.insert(secret_values.begin(), secret_values.end());
+    unique_secrets.insert(secret_values.begin(), secret_values.end());
     auto add = [&](std::string s) {
         if (s.size() >= 4) unique_secrets.insert(std::move(s));
     };
@@ -489,7 +438,6 @@ void Settings::rebuild_secret_values() {
         }
     };
     for (const auto& entry : secrets) collect(entry.second);
-    for (const auto& entry : session_keys_) collect(entry.second);
     secret_values.assign(unique_secrets.begin(), unique_secrets.end());
     std::sort(secret_values.begin(), secret_values.end(),
               [](const std::string& a, const std::string& b) { return a.size() > b.size(); });

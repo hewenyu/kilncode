@@ -39,7 +39,6 @@ struct ReasoningSchema {
 struct ModelProfile {
     std::string name, model, base_url, provider;
     AuthSpec auth;
-    bool use_session_key = false; // Enabled only on an active commander copy.
     ProtocolKind protocol = ProtocolKind::OpenAIResponses;
     uint32_t context_limit = 200000;
     double compact_ratio = 0.8;
@@ -67,6 +66,18 @@ struct Paths {
     fs::path socket(const std::string& id) const { return run / (id + ".sock"); }
 };
 
+struct ProviderSetup {
+    std::string base_url, key, model, effort = "auto", protocol = "responses";
+    uint32_t context_limit = 128000;
+    double compact_ratio = 0.8;
+    std::vector<std::string> models;
+    bool remember_key = true;
+    std::string executor_model, executor_effort, name, key_env;
+};
+bool valid_provider_model(const std::string& id);
+void validate_provider_key(const std::string& key);
+std::vector<std::string> discover_models(const std::string& url, const std::string& key,
+                                         const Pump& tick);
 struct Settings {
     Paths paths;
     Json data;
@@ -91,8 +102,12 @@ struct Settings {
     Json routing() const;
     void set_permission(const std::string& name);
     std::string missing_key(const ModelProfile& profile) const;
-    void set_session_key(const ModelProfile& profile, std::string key);
-    void append_provider(const std::string& name, const Json& profile);
+    bool configured() const { return !commander.empty(); }
+    std::string save_provider(const ProviderSetup& setup);
+    void save_default(const std::string& profile, const std::string& effort,
+                      const std::string& role = "commander");
+    void set_context(uint32_t limit, double ratio, bool persist);
+    void update_provider_key(const ModelProfile& profile, const std::string& key, bool remember_key);
     bool project_pins(const std::string& role) const { return project_candidates_.contains(role); }
     TransportOptions wire(const ModelProfile& profile, const Pump& pump = {}) const;
     std::string clean(std::string text) const;
@@ -101,16 +116,16 @@ struct Settings {
     std::string mode() const { return permission == PermissionMode::Full ? "full" : "auto"; }
 
   private:
-    // Kept apart from env credentials, which are sent to running workers.
-    std::map<std::string, std::string> session_keys_;
+    void expand_providers(Json& layer);
+    std::map<std::string, std::string> key_sources_;
     std::set<std::string> project_candidates_;
     void load_profiles(const Json& definitions);
+    void load_roles();
     void load_roles_and_policy();
 };
 
 void add_provider(const Paths& paths, const std::string& name, const std::string& url,
-                  const std::string& model, const std::string& key_env, const std::string& protocol,
-                  Settings* live = nullptr);
+                  const std::string& model, const std::string& key_env, const std::string& protocol);
 
 struct Options {
     std::string id, session_id, prompt, command;
@@ -144,6 +159,9 @@ bool identifier(std::string_view id);
 void check_id(std::string_view id);
 std::string state_name(CorpsState state);
 constexpr size_t json_file_limit = 8 * 1024 * 1024;
+Json load_yaml(const fs::path& path, bool follow_symlink = false);
+void save_yaml(const fs::path& path, const Json& data);
+void atomic_text(const fs::path& path, const std::string& text, bool sync);
 Json load_json(const fs::path& path, Json fallback = Json::object(), bool follow_symlink = false);
 void atomic_json(const fs::path& path, const Json& data, bool sync = false);
 uint64_t complete_lines_size(const fs::path& path);

@@ -289,7 +289,7 @@ print(json.dumps({"action": "continue"}))""", local=True, kind="hook", hook_poin
         self.assertIn("timeout", self.cli("plugins", code=1).stderr)
         import shutil
         shutil.rmtree(self.root / ".kilncode" / "plugins" / "bad_idle")
-        # Preset with preferred_reasoning survives KILNCODE_MODEL clearing reasoning.
+        # Explicit model capabilities are defined by the user file.
         self.install("rpreset", kind="preset", system_prompt="Review",
                      preferred_profile="pair", preferred_reasoning="max")
         self.assertEqual(self.cli("plugins", env={"KILNCODE_MODEL": "override-m"}).returncode, 0)

@@ -118,6 +118,7 @@ std::string Settings::resolve_model(const std::string& role, const std::string& 
             throw Error(model + " does not belong to provider " + provider);
         return model;
     }
+    if (!configured()) throw Error("请先使用 /provider 配置提供商");
     const auto& current = role == "commander" ? commander : executor;
     std::string matched;
     bool ambiguous = false;
@@ -148,12 +149,11 @@ void Settings::choose(const std::string& role, const std::string& name, std::str
 }
 
 ModelProfile Settings::active(RoleKind role) const {
+    if (profiles.empty()) return {}; // Offline history has no active network route.
     if (role == RoleKind::Auditor) return with_effort(profiles.at(auditor), auditor_effort);
-    bool lead = role == RoleKind::Commander;
-    auto selected = with_effort(profiles.at(lead ? commander : executor),
-                                lead ? commander_effort : executor_effort);
-    selected.use_session_key = lead && session_keys_.contains(selected.name);
-    return selected;
+    const bool lead = role == RoleKind::Commander;
+    return with_effort(profiles.at(lead ? commander : executor),
+                       lead ? commander_effort : executor_effort);
 }
 
 ModelProfile Settings::active(const std::string& role) const {
@@ -185,14 +185,16 @@ std::string resolved_auth_env(const ModelProfile& m,
 }
 } // namespace
 std::string Settings::missing_key(const ModelProfile& m) const {
-    if (m.auth.kind != "api_key" || m.auth.scheme == "none" || session_keys_.contains(m.name))
+    if (m.auth.kind != "api_key" || m.auth.scheme == "none")
         return {};
     auto source = resolved_auth_env(m, secrets, explicitly_cleared);
-    return source.empty() || explicitly_cleared.contains(source) ? m.auth.display_source() : "";
+    if (!source.empty() && !explicitly_cleared.contains(source)) return {};
+    return key_sources_.contains(m.name) ? "API 密钥" : m.auth.display_source();
 }
 
 Json Settings::choices(const std::string& role) const {
     auto out = Json::array();
+    if (!configured()) return out;
     for (const auto& id : data.at("roles").at(role).at("candidates")) {
         const auto& m = profiles.at(id.get<std::string>());
         Json labels = Json::object();
@@ -203,8 +205,7 @@ Json Settings::choices(const std::string& role) const {
                        {"provider", m.provider},
                        {"protocol", m.origin()},
                        {"auth_kind", m.auth.kind},
-                       {"auth_source", role == "commander" && session_keys_.contains(m.name)
-                                           ? "session" : m.auth.display_source(
+                       {"auth_source", key_sources_.contains(m.name) ? key_sources_.at(m.name) : m.auth.display_source(
                                                  resolved_auth_env(m, secrets, explicitly_cleared))},
                        {"levels", effort_options(m)},
                        {"labels", labels},
@@ -214,6 +215,7 @@ Json Settings::choices(const std::string& role) const {
 }
 Json Settings::routing() const {
     Json out = Json::object();
+    if (!configured()) return out;
     for (auto role : {"commander", "executor", "auditor"}) {
         auto m = active(role);
         out[role] = {{"profile", m.name},
@@ -221,12 +223,13 @@ Json Settings::routing() const {
                      {"protocol", m.origin()},
                      {"model", m.model},
                      {"auth_kind", m.auth.kind},
-                     {"auth_source", m.use_session_key ? "session" : m.auth.display_source(
+                     {"auth_source", key_sources_.contains(m.name) ? key_sources_.at(m.name) : m.auth.display_source(
                                          resolved_auth_env(m, secrets, explicitly_cleared))},
                      {"reasoning_level", m.level()},
                      {"available_levels", effort_options(m)},
                      {"fixed", m.reasoning.is_fixed()},
-                     {"context_limit", m.context_limit}};
+                     {"context_limit", m.context_limit},
+                     {"compact_ratio", m.compact_ratio}};
     }
     return out;
 }

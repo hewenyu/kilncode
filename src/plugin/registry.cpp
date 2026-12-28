@@ -159,10 +159,7 @@ void Registry::reload() {
                         throw Error("preferred_profile must be a string for " + name);
                     const auto& p = cfg_.select("executor", m.at("preferred_profile"));
                     auto pref = m.value("preferred_reasoning", std::string{});
-                    const bool model_override =
-                        !env("KILNCODE_MODEL").empty() || !env("KILN_MODEL").empty();
-                    if (!pref.empty() && (p.reasoning.supported() || !model_override))
-                        with_effort(p, pref);
+                    if (!pref.empty()) with_effort(p, pref);
                 }
             } else {
                 if (kind == "hook") {

@@ -11,7 +11,7 @@ from support import BIN, CLI, profiles
 class Providers(CLI):
     def setUp(self):
         super().setUp()
-        self.file = self.home / "config.json"
+        self.file = self.home / "config.yaml"
         self.url = self.env["KILNCODE_BASE_URL"] + "/gateway/v1"
         self.env["MOCK_PROVIDER_KEY"] = "temporary-mock-value"
 
@@ -22,21 +22,22 @@ class Providers(CLI):
             args.extend(["--protocol", protocol])
         return args
 
-    def test_first_provider_uses_env_at_request_time_and_keeps_defaults(self):
+    def test_first_provider_uses_env_at_request_time_and_sets_both_roles(self):
         self.file.unlink()
         saved = self.cli(*self.add(), env={"MOCK_PROVIDER_KEY": None})
         self.assertFalse(self.api.requests)
-        config = json.loads(self.file.read_text())
+        config = self.file.read_text()
         self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o600)
-        self.assertEqual(config["profiles"], {"custom": {
-            "provider": "custom", "model": "team-model", "base_url": self.url,
-            "api_key_env": "MOCK_PROVIDER_KEY", "protocol": "openai_responses"}})
+        self.assertIn('api_key_env: "MOCK_PROVIDER_KEY"', config)
+        self.assertIn('base_url: "' + self.url + '"', config)
+        self.assertIn('model: "team-model"', config)
+        self.assertIn('protocol: "responses"', config)
         self.assertNotIn("temporary-mock-value", saved.stdout + saved.stderr + self.file.read_text())
-        routes = json.loads(self.cli("models").stdout)["routing"]
+        result = json.loads(self.cli("models").stdout)
         for role in ("commander", "executor"):
-            self.assertEqual(config["roles"][role]["candidates"], ["flash", "flash-messages", "custom"])
-            self.assertEqual(routes[role]["profile"], "flash")
-        self.assertEqual(routes["auditor"]["profile"], "audit")
+            self.assertEqual([m["profile"] for m in result["candidates"][role]], ["custom"])
+            self.assertEqual(result["routing"][role]["profile"], "custom")
+        self.assertEqual(result["routing"]["auditor"]["profile"], "custom")
         self.cli("--commander", "custom", "hello")
         path, headers, body = self.api.requests[0]
         self.assertEqual((path, headers["Authorization"], body["model"]),
@@ -49,11 +50,13 @@ class Providers(CLI):
         self.config({"roles": {"commander": {"default": "fast", "candidates": ["fast"]}}}, local=True)
         result = self.cli(*self.add(protocol="messages"))
         self.assertNotIn("temporary-mock-value", result.stdout + result.stderr + self.file.read_text())
-        saved = json.loads(self.file.read_text())
-        self.assertEqual(saved["profiles"].pop("custom")["protocol"], "anthropic_messages")
+        saved = json.loads(self.cli("models", cwd=self.base).stdout)
+        self.assertIn('protocol: "messages"', self.file.read_text())
+        self.assertIn(str(self.root.resolve()), self.file.read_text())
         for role in ("commander", "executor"):
-            self.assertEqual(saved["roles"][role]["candidates"].pop(), "custom")
-        self.assertEqual(saved, global_cfg)
+            self.assertEqual([m["profile"] for m in saved["candidates"][role]],
+                             global_cfg["roles"][role]["candidates"] + ["custom"])
+            self.assertEqual(saved["routing"][role]["profile"], global_cfg["roles"][role]["default"])
         self.sequence({"type": "message", "content": [{"type": "text", "text": "ok"}],
                        "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}})
         self.cli("--commander", "custom", "hello", cwd=self.base)
@@ -123,9 +126,9 @@ class Providers(CLI):
                     fcntl.flock(lock, fcntl.LOCK_UN)
                 output = process.communicate(timeout=10)
                 self.assertEqual(process.returncode, 0, output)
-        config = json.loads(self.file.read_text())
-        self.assertEqual(config["swarm"]["max_concurrent_units"], 3)
-        self.assertIn("custom", config["profiles"])
+        self.assertIn("max_concurrent_units: 3", self.file.read_text())
+        self.assertEqual(json.loads(self.cli("models", "--provider", "custom").stdout)
+                         ["routing"]["commander"]["profile"], "custom")
 
 
 if __name__ == "__main__":

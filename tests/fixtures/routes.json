@@ -1,0 +1,160 @@
+{
+  "profiles": {
+    "flash": {
+      "model": "deepseek-v4.1-flash",
+      "protocol": "openai_responses",
+      "base_url": "http://127.0.0.1",
+      "api_key_env": "KILNCODE_API_KEY",
+      "auth": {
+        "kind": "api_key",
+        "api_key_envs": [
+          "KILNCODE_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN"
+        ]
+      },
+      "context_limit": 200000,
+      "compact_ratio": 0.8,
+      "reasoning": {
+        "default": "high",
+        "levels": [
+          {
+            "id": "off",
+            "label": "Off",
+            "wire": {
+              "reasoning": {
+                "effort": "none"
+              }
+            }
+          },
+          {
+            "id": "low",
+            "label": "Low",
+            "wire": {
+              "reasoning": {
+                "effort": "low"
+              }
+            }
+          },
+          {
+            "id": "high",
+            "label": "High",
+            "wire": {
+              "reasoning": {
+                "effort": "high"
+              }
+            }
+          },
+          {
+            "id": "max",
+            "label": "Max",
+            "wire": {
+              "reasoning": {
+                "effort": "max"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "flash-messages": {
+      "model": "deepseek-v4.1-flash",
+      "protocol": "anthropic_messages",
+      "base_url": "http://127.0.0.1",
+      "api_key_env": "KILNCODE_API_KEY",
+      "auth": {
+        "kind": "api_key",
+        "scheme": "bearer",
+        "api_key_envs": [
+          "KILNCODE_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN"
+        ]
+      },
+      "context_limit": 200000,
+      "compact_ratio": 0.8,
+      "reasoning": {
+        "default": "high",
+        "levels": [
+          {
+            "id": "off",
+            "label": "Off",
+            "wire": {
+              "thinking": {
+                "type": "disabled"
+              }
+            }
+          },
+          {
+            "id": "low",
+            "label": "Low",
+            "wire": {
+              "thinking": {
+                "type": "enabled"
+              },
+              "output_config": {
+                "effort": "low"
+              }
+            }
+          },
+          {
+            "id": "high",
+            "label": "High",
+            "wire": {
+              "thinking": {
+                "type": "enabled"
+              },
+              "output_config": {
+                "effort": "high"
+              }
+            }
+          },
+          {
+            "id": "max",
+            "label": "Max",
+            "wire": {
+              "thinking": {
+                "type": "enabled"
+              },
+              "output_config": {
+                "effort": "max"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "audit": {
+      "model": "deepseek-v4.1-flash",
+      "protocol": "openai_responses",
+      "base_url": "http://127.0.0.1",
+      "api_key_env": "KILNCODE_API_KEY",
+      "auth": {
+        "kind": "api_key",
+        "scheme": "bearer",
+        "api_key_envs": [
+          "KILNCODE_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN"
+        ]
+      },
+      "context_limit": 32768
+    }
+  },
+  "roles": {
+    "commander": {
+      "default": "flash",
+      "candidates": [
+        "flash",
+        "flash-messages"
+      ]
+    },
+    "executor": {
+      "default": "flash",
+      "candidates": [
+        "flash",
+        "flash-messages"
+      ]
+    },
+    "auditor": {
+      "profile": "audit"
+    }
+  }
+}

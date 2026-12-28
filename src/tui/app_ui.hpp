@@ -2,6 +2,12 @@
 #include "core/types.hpp"
 
 namespace kilncode {
+inline std::string format_context(uint64_t tokens) {
+    if (tokens && tokens % 1000000 == 0) return std::to_string(tokens / 1000000) + "M";
+    if (tokens && tokens % 1000 == 0) return std::to_string(tokens / 1000) + "K";
+    return std::to_string(tokens);
+}
+
 void render_welcome(const Json& meta);
 void render_status(const Json& meta);
 

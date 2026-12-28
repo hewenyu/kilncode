@@ -1,6 +1,7 @@
 #pragma once
 #include "core/common.hpp"
 #include <memory>
+#include <deque>
 
 namespace kilncode {
 struct MenuItem {
@@ -12,9 +13,10 @@ int pick_option(const std::string& title, const std::vector<MenuItem>& items, si
                 const std::vector<std::string>& previous = {}, bool tab_advances = false);
 std::string read_field(const std::string& title, const std::function<void()>& tick,
                        bool masked = false, std::string initial = {}, bool* back = nullptr,
-                       const std::vector<std::string>& previous = {});
+                       const std::vector<std::string>& previous = {}, bool* submitted = nullptr);
 
-enum class Input { Line, Mail, Exit, Pending };
+enum class Input { Line, Mail, Exit, Pending, Background, QuitTask };
+enum class TaskAction { Background, Exit };
 
 class Terminal {
     struct Draft {
@@ -38,6 +40,15 @@ class Terminal {
     Draft input_, draft_, cut_;
     std::vector<Draft> history_;
     size_t cursor_ = 0, draft_cursor_ = 0, position_ = 0;
+    fs::path root_;
+    std::function<std::vector<std::string>()> peers_;
+    std::function<std::string()> route_;
+    std::deque<Draft> queued_;
+    std::string queue_route_;
+    bool queue_paused_ = false;
+    Draft displaced_;
+    size_t displaced_cursor_ = 0;
+    void remember(Draft&& draft, const std::string& prompt);
     std::function<std::string()> status_;
     std::function<bool()> needs_key_;
 
@@ -46,9 +57,10 @@ class Terminal {
     class Request {
         Terminal* owner_;
         std::unique_ptr<Frame> frame_;
+        std::function<void(TaskAction)> action_;
 
       public:
-        explicit Request(Terminal* owner);
+        Request(Terminal* owner, std::function<void(TaskAction)> action);
         ~Request();
         void poll();
         void append(std::string_view text);
@@ -56,6 +68,14 @@ class Terminal {
         void finish();
     };
     explicit Terminal(std::string name);
+    void set_mentions(fs::path root, std::function<std::vector<std::string>()> peers) {
+        root_ = std::move(root);
+        peers_ = std::move(peers);
+    }
+    void set_route(std::function<std::string()> route) { route_ = std::move(route); }
+    bool has_queued() const { return !queued_.empty(); }
+    void pause_queue() { queue_paused_ = has_queued(); }
+    bool take_queued(std::string& prompt);
     void set_status(std::function<std::string()> status) { status_ = std::move(status); }
     void set_onboarding(std::function<bool()> needs_key) { needs_key_ = std::move(needs_key); }
     Input next(std::string& prompt, const std::function<bool()>& tick = {});

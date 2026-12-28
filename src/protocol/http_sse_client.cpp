@@ -62,10 +62,10 @@ bool is_retryable_status(long status) {
 void validate_url(const std::string& url, bool allow_internal_http, bool allow_query = false) {
     if (url.empty() || url.find_first_of("#\r\n\t ") != url.npos ||
         (!allow_query && url.find('?') != url.npos))
-        throw Error("invalid KILNCODE_BASE_URL");
+        throw Error("invalid base_url");
     std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> parsed(curl_url(), curl_url_cleanup);
     if (!parsed || curl_url_set(parsed.get(), CURLUPART_URL, url.c_str(), 0) != CURLUE_OK)
-        throw Error("invalid KILNCODE_BASE_URL");
+        throw Error("invalid base_url");
     auto get_part = [&](CURLUPart which) -> std::string {
         char* val = nullptr;
         if (curl_url_get(parsed.get(), which, &val, 0) != CURLUE_OK || !val) return {};
@@ -74,10 +74,10 @@ void validate_url(const std::string& url, bool allow_internal_http, bool allow_q
         return out;
     };
     if (!get_part(CURLUPART_USER).empty() || !get_part(CURLUPART_PASSWORD).empty())
-        throw Error("invalid KILNCODE_BASE_URL");
+        throw Error("invalid base_url");
     auto scheme = lower_ascii(get_part(CURLUPART_SCHEME));
     auto host = lower_ascii(get_part(CURLUPART_HOST));
-    if (host.empty()) throw Error("invalid KILNCODE_BASE_URL");
+    if (host.empty()) throw Error("invalid base_url");
     // Validate optional port explicitly.
     char* port_ptr = nullptr;
     auto port_rc = curl_url_get(parsed.get(), CURLUPART_PORT, &port_ptr, 0);
@@ -88,12 +88,12 @@ void validate_url(const std::string& url, bool allow_internal_http, bool allow_q
         curl_free(port_ptr);
         if (pr.ec != std::errc{} || pr.ptr != pv.data() + pv.size() || port_num < 1 ||
             port_num > 65535)
-            throw Error("invalid KILNCODE_BASE_URL");
+            throw Error("invalid base_url");
     }
     bool loopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
     bool internal = allow_internal_http && is_internal_http_host(host);
     if (scheme != "https" && !(scheme == "http" && (loopback || internal)))
-        throw Error("KILNCODE_BASE_URL must use HTTPS (except localhost)");
+        throw Error("base_url must use HTTPS (except localhost)");
 }
 
 std::string endpoint(const TransportOptions& config) {

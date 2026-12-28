@@ -5,9 +5,10 @@ import re
 import signal
 import struct
 import termios
+import threading
 import unittest
 
-from support import CLI, Window, profiles
+from support import CLI, Window, answer, profiles
 
 
 class Terminal(CLI):
@@ -22,6 +23,203 @@ class Terminal(CLI):
 
     def tasks(self):
         return [e["payload"]["text"] for e in self.events("term") if e["type"] == "user_input"]
+
+    def test_file_mentions_filter_insert_only_the_path_and_keep_folded_pastes(self):
+        (self.root / "src").mkdir()
+        (self.root / "src/app.cpp").write_text("file contents stay local")
+        (self.root / "src/中文 说明.md").write_text("private body")
+        block = "\n".join(str(i) for i in range(9))
+        self.type("读 \033[200~" + block + "\033[201~ @app")
+        self.w.expect("› src/app.cpp", timeout=2)
+        self.type("\t")
+        self.w.expect("[粘贴 9 行] src/app.cpp ")
+        self.type("@中文\r")
+        self.w.expect('src/app.cpp "src/中文 说明.md" ')
+        self.assertFalse(self.api.requests)
+        self.w.send("并比较")
+        self.w.expect("成功")
+        self.assertEqual(self.tasks(), ['读 ' + block + ' src/app.cpp "src/中文 说明.md" 并比较'])
+
+    def test_file_completion_preserves_suffix_after_deleting_a_wide_character(self):
+        (self.root / "main.cpp").touch()
+        self.type("甲 保留\001@main")
+        self.w.expect("› main.cpp", timeout=2)
+        self.type("\033[3~\t")
+        self.w.expect("term › main.cpp 保留", timeout=2)
+        self.type("\r")
+        self.w.expect("成功")
+        self.assertEqual(self.tasks(), ["main.cpp 保留"])
+
+    def test_mention_filters_do_not_change_peer_commands_or_expose_hidden_paths(self):
+        self.window("peer")
+        (self.root / "peer.txt").touch()
+        (self.root / ".peer-secret").touch()
+        (self.root / "peer-link").symlink_to(self.home)
+        (self.home / "peer-secret").touch()
+        self.type("@peer")
+        self.w.expect("› @peer", timeout=2)
+        first = self.w.expect("Enter/Tab 插入")
+        self.assertIn("peer.txt", first)
+        self.assertNotIn("peer-secret", first)
+        self.assertNotIn("peer-link", first)
+        self.type("\033[C")
+        self.w.expect("› peer.txt")
+        self.type("\033[C")
+        self.w.expect("› @peer")
+        self.type("\t")
+        self.w.expect("term › @peer ")
+        self.assertFalse(self.api.requests)
+        self.type("\025保留 @peer")
+        self.w.expect("Enter/Tab 插入")
+        self.type("\033")
+        self.w.expect("term › 保留 @peer")
+        self.type("\025")
+        self.w.send("mail@example.test")
+        self.w.expect("成功")
+        self.assertEqual(self.tasks(), ["mail@example.test"])
+
+    def test_file_completion_at_start_cannot_become_a_peer_command_or_exit(self):
+        for name in ("@danger", "exit"):
+            (self.root / name).touch()
+            self.type("@" + name.strip("@") + "\t")
+            self.w.expect("term › ./" + name + " ", timeout=2)
+            self.type("\r")
+            self.w.expect("成功")
+            self.w.expect("term ›")
+        self.assertEqual(self.tasks(), ["./@danger", "./exit"])
+
+    def begin_busy(self, failure=False):
+        waiting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def respond(body):
+            n = len(self.api.requests)
+            if n == 1:
+                waiting.set()
+                release.wait(12)
+                if failure:
+                    return 400, {"error": {"message": "mock refusal"}}
+            return answer(text="reply-" + str(n))
+
+        self.api.respond = respond
+        self.w.send("first")
+        self.assertTrue(waiting.wait(4))
+        return release
+
+    def test_tab_queues_once_in_order_and_recall_restores_the_displaced_draft(self):
+        release = self.begin_busy()
+        self.type("第二条\t")
+        self.w.expect("已排队 1 条", timeout=2)
+        self.type("第三条\t")
+        self.w.expect("已排队 2 条")
+        self.type("草稿\033[D\033[1;2D")
+        self.w.expect("› 第三条")
+        self.type("补充\t")
+        self.w.expect("› 草稿")
+        self.type("原")
+        self.w.expect("› 草原稿")
+        self.assertEqual(self.tasks(), ["first"])
+        self.assertEqual(len(self.api.requests), 1)
+        release.set()
+        self.w.expect("reply-3")
+        self.w.expect("term › 草原稿")
+        self.assertEqual(self.tasks(), ["first", "第二条", "第三条补充"])
+        self.assertEqual(len(self.api.requests), 3)
+        self.type("\025")
+
+    def test_running_mention_tab_completes_before_queue_and_preserves_paste_on_recall(self):
+        (self.root / "main.cpp").touch()
+        release = self.begin_busy()
+        self.type("看 @main\t")
+        self.w.expect("› 看 main.cpp ", timeout=2)
+        block = "\n".join(str(i) for i in range(7))
+        self.type("\033[200~" + block + "\033[201~\t")
+        self.w.expect("已排队 1 条")
+        self.type("\033[1;3A")
+        self.w.expect("› 看 main.cpp [粘贴 7 行]")
+        release.set()
+        self.w.expect("reply-1")
+        self.w.expect("term › 看 main.cpp [粘贴 7 行]")
+        self.assertEqual(len(self.api.requests), 1)
+        self.w.send("再查")
+        self.w.expect("reply-2")
+        self.assertEqual(self.tasks(), ["first", "看 main.cpp " + block + "再查"])
+
+    def test_queue_limit_keeps_current_draft_and_all_previously_queued_messages(self):
+        release = self.begin_busy()
+        self.type("".join("next-" + str(i) + "\t" for i in range(8)))
+        self.w.expect("已排队 8 条", timeout=2)
+        self.type("暂不发送\t")
+        self.w.expect("队列已满，已保留草稿", timeout=2)
+        self.type("\033[1;3A")
+        self.w.expect("› next-7")
+        self.type("\t")
+        self.w.expect("› 暂不发送")
+        release.set()
+        self.w.expect("reply-9")
+        self.w.expect("term › 暂不发送")
+        self.assertEqual(self.tasks(), ["first"] + ["next-" + str(i) for i in range(8)])
+        self.type("\025")
+
+    def test_live_paste_shows_a_bounded_preview_before_the_terminator(self):
+        release = self.begin_busy()
+        block = "line\n" * 1600
+        self.type("\033[200~" + block)
+        self.w.expect("[粘贴中…]", timeout=3)
+        self.type("\033[201~")
+        self.w.expect("[粘贴 1601 行]")
+        release.set()
+        self.w.expect("reply-1")
+        self.w.expect("term › [粘贴 1601 行]")
+        self.assertEqual(self.tasks(), ["first"])
+        self.type("\025")
+
+    def test_rejected_paste_cannot_queue_a_partial_draft(self):
+        release = self.begin_busy()
+        self.type("仅草稿\033[200~" + "x" * (128 * 1024) + "\033[201~\t")
+        self.w.expect("128 KiB", timeout=8)
+        release.set()
+        self.w.expect("reply-1")
+        self.w.expect("term › 仅草稿", timeout=2)
+        self.assertEqual(self.tasks(), ["first"])
+        self.type("\025")
+
+    def test_queue_rejects_local_and_peer_commands_without_discarding_input(self):
+        release = self.begin_busy()
+        for command in ("/exit", "@peer test", "exit()"):
+            self.type(command + "\t")
+            self.w.expect("不能排队", timeout=2)
+            self.type("\025")
+        release.set()
+        self.w.expect("reply-1")
+        self.w.expect("term ›")
+        self.assertEqual(self.tasks(), ["first"])
+
+    def check_queue_paused(self, reason):
+        release = self.begin_busy(failure=reason == "error")
+        self.type("不能误投\t")
+        self.w.expect("已排队 1 条", timeout=2)
+        if reason == "route":
+            self.rpc("term", "switch_model", role="commander", profile="fast")
+        if reason == "cancel":
+            self.type("\033")
+            self.w.expect("已中止")
+        release.set()
+        self.w.expect("队列已暂停")
+        self.type("\033[1;3A")
+        self.w.expect("term › 不能误投")
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual(self.tasks(), ["first"])
+        self.type("\025")
+
+    def test_route_change_pauses_queue(self):
+        self.check_queue_paused("route")
+
+    def test_error_pauses_queue(self):
+        self.check_queue_paused("error")
+
+    def test_cancel_pauses_queue(self):
+        self.check_queue_paused("cancel")
 
     def test_three_row_input_has_contrasting_light_and_dark_styles(self):
         colors = []
@@ -46,7 +244,7 @@ class Terminal(CLI):
 
     def test_composer_shows_placeholder_exit_and_menu_below_input_without_color(self):
         self.w.expect("输入任务，或按 / 查看命令", timeout=2)
-        footer = self.w.expect("Ctrl+C 退出")
+        footer = self.w.expect("Ctrl+C ×2 退出")
         self.assertIn("上下文剩余", footer)
         self.assertNotRegex(footer, r"\033\[[\d;]*m")
         self.type("/mo")
@@ -61,7 +259,7 @@ class Terminal(CLI):
         env.pop("NO_COLOR")
         win = Window(env, self.root, "reflow", dimensions=(24, 88))
         self.addCleanup(win.exit)
-        win.expect("Ctrl+C 退出")
+        win.expect("Ctrl+C ×2 退出")
         draft = "请找出最长的那一行，重新计算风险并按严重性排序。"
         os.write(win.master, draft.encode())
         frame = win.expect("Ctrl+C 清空")
@@ -92,12 +290,48 @@ class Terminal(CLI):
         self.w.expect("term › /models ", timeout=2)
         self.type("\025")
 
+    def test_shrinking_both_dimensions_preserves_the_last_reply(self):
+        for _ in range(2):
+            self.w.send("short task")
+            self.w.expect("成功")
+            self.w.expect("Ctrl+C ×2 退出")
+        self.type("当前草稿")
+        self.w.expect("Ctrl+C 清空")
+        fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", 8, 36, 0, 0))
+        self.w.p.send_signal(signal.SIGWINCH)
+        frame = self.w.expect("term › 当前草稿")
+        # xterm trims the footer below the cursor before reflowing at 36
+        # columns. Only the top input margin remains above this short draft.
+        self.assertEqual(re.findall(r"\r\x1b\[(\d+)A\x1b\[J", frame), ["1"])
+        self.type("\025")
+
+    def test_resizing_preserves_cache_percentage_model_and_exit_action(self):
+        reply = answer(text="measured")
+        reply["usage"] = {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 70}}
+        self.sequence(reply)
+        self.w.send("measure")
+        self.w.expect("measured")
+        self.w.expect("Ctrl+C ×2 退出")
+        for rows, cols in ((8, 36), (16, 56), (24, 80)):
+            with self.subTest(rows=rows, cols=cols):
+                fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", rows, cols, 0, 0))
+                self.w.p.send_signal(signal.SIGWINCH)
+                self.w.expect("term ›")
+                frame = self.w.expect("Ctrl+C ×2 退出")
+                self.assertLess(frame.count("\n"), rows)
+                self.assertIn("two", frame)
+                self.assertIn("缓存 70%", frame)
+                if cols >= 56:
+                    self.assertIn("上下文剩余", frame)
+                if cols >= 80:
+                    self.assertIn(self.root.name, frame)
+
     def test_narrow_placeholder_still_explains_slash_commands(self):
-        self.w.expect("Ctrl+C 退出")
+        self.w.expect("Ctrl+C ×2 退出")
         fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", 7, 24, 0, 0))
         self.w.p.send_signal(signal.SIGWINCH)
         self.w.expect("term › / 查看命令", timeout=2)
-        self.w.expect("Ctrl+C 退出")
+        self.w.expect("Ctrl+C ×2 退出")
         self.assertFalse(self.tasks())
 
     def test_soft_wrap_and_vertical_motion_share_chinese_display_columns(self):
@@ -156,7 +390,7 @@ class Terminal(CLI):
         self.assertEqual(self.tasks(), ["hello there" + lines])
 
     def test_footer_describes_actual_interrupt_action(self):
-        self.w.expect("Ctrl+C 退出")
+        self.w.expect("Ctrl+C ×2 退出")
         self.type("草稿")
         self.w.expect("Ctrl+C 清空", timeout=2)
         self.type("\007")
@@ -164,7 +398,7 @@ class Terminal(CLI):
         self.type("\003")
         self.w.expect("term › 草稿")
         self.type("\003")
-        self.w.expect("Ctrl+C 退出")
+        self.w.expect("再按 Ctrl+C 退出")
         self.assertFalse(self.tasks())
 
     def test_history_search_keeps_draft_when_incoming_mail_is_delivered(self):
@@ -245,6 +479,8 @@ class Terminal(CLI):
 
     def test_picker_navigation_and_cancel_leave_current_model_unchanged(self):
         self.w.send("/model")
+        self.w.expect("选择角色")
+        self.w.send("")
         self.w.expect("选择模型", timeout=2)
         self.w.expect("(当前)")
         self.type("\033[B")
@@ -252,12 +488,16 @@ class Terminal(CLI):
         self.type("locked")
         self.w.expect("筛选")
         self.type("\033")
+        self.w.expect("选择角色")
+        self.type("\033")
         self.w.expect("term ›")
         self.assertEqual(self.rpc("term")["routing"]["commander"]["profile"], "pair")
         self.assertEqual(self.api.requests, [])
 
     def test_unfinished_picker_paste_keeps_serving_control_requests(self):
         self.w.send("/model")
+        self.w.expect("选择角色")
+        self.w.send("")
         self.w.expect("Enter 确认")
         # Wait for the redraw after the start marker, then deliberately leave
         # the paste unfinished while a separate client asks for the snapshot.
@@ -276,6 +516,8 @@ class Terminal(CLI):
     def test_unconfirmed_profile_default_is_not_the_current_effort(self):
         self.rpc("term", "switch_model", role="commander", profile="fast")
         self.w.send("/model")
+        self.w.expect("选择角色")
+        self.w.send("")
         self.w.expect("选择模型", timeout=2)
         self.w.send("pair")
         self.w.expect("选择推理强度")
@@ -290,7 +532,7 @@ class Terminal(CLI):
         self.w.send("/provider")
         self.w.expect("新增 API 提供商", timeout=2)
         self.w.send("新增")
-        self.w.expect("提供商名称")
+        self.w.expect("Base URL")
         self.type("\033[200~temporary-provider\033[201~")
         self.w.expect("temporary-provider")
         self.type("\033")
@@ -328,6 +570,8 @@ class Terminal(CLI):
     def test_ctrl_c_cancels_picker_and_clears_a_draft_without_a_foreground_group(self):
         # The test PTY has no foreground process group to deliver SIGINT to.
         self.w.send("/model")
+        self.w.expect("选择角色")
+        self.w.send("")
         self.w.expect("选择模型", timeout=2)
         self.type("\003")
         self.w.expect("term ›", timeout=2)

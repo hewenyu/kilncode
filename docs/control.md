@@ -6,8 +6,9 @@
 
 | 操作 | TUI | CLI |
 | --- | --- | --- |
-| 为指挥官当前配置设置临时密钥 | `/login` 后在隐藏输入框输入 | 按配置设置密钥环境变量 |
-| 选择提供商、模型与强度 | `/provider`、`/model`、`/effort` | `kilncode --provider flash -m flash --effort high` |
+| 添加连接或更新密钥 | `/provider` | `kilncode provider add team --base-url https://api.example.com/v1 --model team-model --api-key-env TEAM_API_KEY` |
+| 按角色选择模型和强度 | `/model`、`/effort` | `kilncode --provider team --model team-model --effort high` |
+| 设置上下文窗口与压缩比例 | `/window` 或 `/context settings` | 编辑[模型配置](configuration.md) |
 | 查询可用配置 | `/models` | `kilncode models` |
 | 查看本项目 | `/corps` | `kilncode ls` |
 | 查看所有项目 | `/corps --all` | `kilncode status --all --json` |
@@ -23,15 +24,20 @@
 
 `/status`、`/corps` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信按原消息编号写入收件箱，即使发件人的控制连接暂时不可用也能投递。写入失败时保留待发内容，在续接时重试。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
 
-空输入框按 Ctrl+C 或 Ctrl+D 退出。编辑中 Ctrl+C 清空草稿，快捷键帮助中先收起面板。模型请求期间用 Esc 或 Ctrl+C 中止，可以预写下一条草稿，回到输入区后再按 Enter 发送。工具执行时用 Ctrl+C 请求中止，已提交的文件写入会留下记录。单独输入 `exit`、`exit()`、`quit` 或 `quit()` 也会本地退出。作为一次性 CLI 参数时这些词仍是正常任务。
+## 输入与任务控制
 
-Ctrl+R 搜索当前进程中的输入历史，Enter 恢复选中项继续编辑，Esc 返回原草稿。Ctrl+W、Ctrl+U、Ctrl+K 分别剪切上一个词、到行首、到行尾的内容，Ctrl+Y 粘回最近剪切的内容。
-
-输入 `/` 可以浏览命令，逐字输入筛选，Tab 补全，Esc 收起。对清理、退出、回滚或尚需填参数的命令，按前缀确认只会补全。空行按 `?` 或编辑中按 Ctrl+G 可以打开快捷键。支持 Alt+Enter 换行，能发送对应键序列的终端也可用 Shift+Enter。长文本仅在终端发送括号粘贴标记时折叠。底栏估算上下文余量，窗口太窄时逐项省略。
+- **命令与草稿**　输入 `/` 逐字筛选，↑↓ 移动，Tab 补全，Enter 确认，Esc 收起。清理、退出、回滚和带必填参数的命令用前缀确认时只补全。空行按 `?`，编辑时按 Ctrl+G 查看快捷键。Alt+Enter 换行，长粘贴折叠成行数提示，提交时还原原文。
+- **文件与协作者**　在行首或空白后输入 `@` 加名称片段。←→ 在全部、文件、协作者间切换，↑↓ 选择，Enter 或 Tab 插入，Esc 保留原文。文件只插入相对路径，带空格的路径通常会加引号。补全跳过隐藏项、符号链接和常见构建目录。只有行首的 `@代号 指令` 会触发协作投递。
+- **历史与剪切**　Ctrl+R 搜索当前进程的输入历史，Enter 取回编辑，Esc 返回原草稿。Ctrl+W 剪切上一个词，Ctrl+U 或 Ctrl+K 剪切到行首或行尾，Ctrl+Y 粘回。
+- **排队**　等待模型时输入下一条，按 Tab 加入队尾。每轮成功后按顺序发送一条，最多暂存八条。命令和协作指令须在空闲时执行。Shift+← 或 Alt+↑ 取回最近一条，重新排队或提交后恢复先前的草稿。当前轮中止、失败或路由改变时队列暂停，取回核对后再提交。退出进程会丢弃未发送内容。
+- **中止和后台**　等待模型时，关闭弹窗后按 Esc 中止请求。输入框为空时 Ctrl+C 打开任务菜单，可选择取消任务、后台运行或退出。有消息排队时无法转入后台。有草稿时 Ctrl+C 直接中止请求并保留草稿。工具执行期间 Ctrl+C 请求取消。
+- **退出**　空闲时在一秒内连按两次 Ctrl+C，第一次会清空已有草稿。空行按 Ctrl+D 也能退出。`/exit`、`/quit`、`exit`、`quit`、`exit()` 或 `quit()` 单独成行时均在本地退出。待会话离线后运行 `kilncode resume <代号>` 续接。
 
 `journal` 默认只读，遇到正在写入的账本会告知忙碌。确认状态目录可写后，用 `kilncode journal --repair` 补记。网页发消息和切换草稿时使用会话 ID，可防止兵团清理后重用代号时把旧草稿发送给新会话。
 
 ## 本机接口
+
+以下命令假定已有名为 `ci` 的在线会话，且 `team` 是执行者可选的配置名。请按 `kilncode models` 的实际结果替换示例中的配置名和强度。
 
 `kilncode ls --all --json` 返回每个兵团的 `socket` 绝对路径。使用 Unix Domain Socket，每行一个 UTF-8 JSON 帧。普通请求返回带 `ok` 的对象。`subscribe` 先返回 `subscribed`，之后持续推送事件。收到 `state` 时可用 `snapshot` 字段更新快照。掉线后重新订阅并拉取一次快照。
 
@@ -39,7 +45,7 @@ Ctrl+R 搜索当前进程中的输入历史，Enter 恢复选中项继续编辑�
 kilncode rpc ci '{"op":"snapshot"}'
 kilncode rpc ci '{"op":"tail_turns","limit":3}'
 kilncode rpc ci '{"op":"changes"}'
-kilncode rpc ci '{"op":"switch_model","role":"executor","profile":"flash","reasoning_level":"low"}'
+kilncode rpc ci '{"op":"switch_model","role":"executor","profile":"team","reasoning_level":"low"}'
 kilncode rpc ci '{"op":"set_reasoning","role":"commander","reasoning_level":"high"}'
 kilncode rpc ci '{"op":"control","action":"pause"}'
 kilncode rpc ci '{"op":"control","action":"resume"}'

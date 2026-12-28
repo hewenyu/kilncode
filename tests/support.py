@@ -162,7 +162,6 @@ class CLI(unittest.TestCase):
         self.root.mkdir()
         self.home = self.base / "state"
         self.home.mkdir()
-        self.config({"retry": {"base_delay_ms": 1, "max_delay_ms": 8}})
         self.api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.api.requests = []
         self.api.errors = []
@@ -174,6 +173,8 @@ class CLI(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("KILNCODE_")}
         self.env.update(KILNCODE_HOME=str(self.home), KILNCODE_API_KEY=KEY,
                         KILNCODE_BASE_URL=f"http://127.0.0.1:{self.api.server_port}")
+
+        self.config({"retry": {"base_delay_ms": 1, "max_delay_ms": 8}})
 
     def tearDown(self):
         self.assertEqual([], self.api.errors)
@@ -194,8 +195,21 @@ class CLI(unittest.TestCase):
         return [json.loads(line) for line in self.cli("show", id, "--json").stdout.splitlines()]
 
     def config(self, data, local=False):
-        file = (self.root / ".kilncode" if local else self.home) / "config.json"
+        file = (self.root / ".kilncode" if local else self.home) / "config.yaml"
         file.parent.mkdir(parents=True, exist_ok=True)
+        if not local and data and not all(k in data.get("roles", {}) for k in ("commander", "executor", "auditor")):
+            # Tests with partial overrides use an explicit local mock, never a product default.
+            routes = mock_routes(self.env["KILNCODE_BASE_URL"])
+            def merge(target, patch):
+                for key, value in patch.items():
+                    if isinstance(value, dict) and isinstance(target.get(key), dict):
+                        if "model" in value or "protocol" in value:
+                            target[key].pop("reasoning", None)
+                        merge(target[key], value)
+                    else:
+                        target[key] = value
+            merge(routes, data)
+            data = routes
         file.write_text(json.dumps(data))
 
     def window(self, name, *options, root=None, resume=False):
@@ -250,6 +264,13 @@ def anthropic(*blocks, text=""):
 
 def use(name, args, id="toolu_1"):
     return {"type": "tool_use", "id": id, "name": name, "input": args}
+
+
+def mock_routes(url):
+    routes = json.loads((Path(__file__).parent / "fixtures/routes.json").read_text())
+    for profile in routes["profiles"].values():
+        profile["base_url"] = url
+    return routes
 
 
 def profiles(url):

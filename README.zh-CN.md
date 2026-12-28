@@ -80,50 +80,47 @@ cmake --install build --prefix "$HOME/.local" --strip
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-macOS 只需安装 Xcode 命令行工具和 CMake（`brew install cmake ninja`），无需额外安装 OpenSSL 或 `nlohmann-json`：SHA-256 使用系统 CommonCrypto，缺失系统头文件时 CMake 会自动下载已固定摘要的 `nlohmann/json`、FTXUI 和 cpp-httplib。Python 只用于测试和 Python 插件，图形控制台随可执行文件一起编译安装。
+macOS 只需安装 Xcode 命令行工具和 CMake（`brew install cmake ninja`），无需额外安装 OpenSSL 或 `nlohmann-json`：SHA-256 使用系统 CommonCrypto，缺失系统头文件时 CMake 会自动下载已固定摘要的 `nlohmann/json`、FTXUI、libyaml 和 cpp-httplib。Python 只用于测试和 Python 插件，图形控制台随可执行文件一起编译安装。
 
 ## 快速开始
 
-默认使用 `https://2api.i6dc.com` 和 `deepseek-v4.1-flash`。优先读取 `KILNCODE_API_KEY`；仅当通过 `KILNCODE_BASE_URL` / `KILN_BASE_URL` 或 `~/.kilncode/config.json` 显式配置了端点或认证时，未设置 `KILNCODE_API_KEY` 才会回退至 `ANTHROPIC_AUTH_TOKEN`。同时支持手动填写任意 URL、自定义请求头/查询参数以及 Fly.io Sprite Connectors 免密网关，见[认证与模型配置](docs/configuration.md)和[内置配置](config/defaults.json)。
+KilnCode 首次启动时没有预选的提供商、模型或 API 地址。在可信项目目录中运行 `kilncode --name dev --mode auto`，按 Enter 打开连接向导。也可以随时输入 `/provider`。
 
-在可信项目目录中运行下列命令（隐藏输入读取密钥，避免进入终端历史）：
+1. 填写提供商的 Base URL，核对目标地址后在隐藏输入框中粘贴密钥。向导会使用该密钥请求模型列表。若上游没有模型目录，可手动输入模型 ID。
+2. 选择主力模型和推理强度。执行者可沿用主力模型，也可以单独选择。
+3. 设置上下文窗口和自动压缩比例，核对后确认保存。可选择仅本次使用密钥。选择持久保存时，密钥会以明文写入本机的 `~/.kilncode/config.yaml`，文件权限为 `0600`。
+
+**升级提示**　旧版 `config.json` 不会自动导入。请通过向导重新设置，或按[配置指南](docs/configuration.md)编写 YAML。`KILNCODE_HOME` 可指定独立的状态目录。
+
+**权限**　省略 `--mode` 时默认使用 `full`，允许直接执行命令、写文件和处理协作指令。`auto` 对白名单外操作调用独立审核模型，审核拒绝或不可用时转交人工裁决。两种模式均使用当前系统用户权限。
+
+### 从命令行配置
+
+如需通过环境变量提供密钥，请在运行前设置 `TEAM_API_KEY`。以下示例中的网关地址和模型 ID 需换成提供商给出的值。`--api-key-env` 接受变量名。首个提供商会为指挥官、执行者和审核者设置默认配置。
 
 ```sh
-read -rs KILNCODE_API_KEY
-export KILNCODE_API_KEY
+kilncode provider add team --base-url https://api.example.com/v1 \
+  --model team-model --api-key-env TEAM_API_KEY --protocol responses
 kilncode models
-kilncode --name dev --mode auto
+kilncode --provider team --model team-model --mode auto "检查最近的修改"
 ```
 
-**不指定 `--mode` 时默认使用 `full`**，会直接执行模型的写入、Shell 和协作指令。`auto` 对白名单外操作调用独立审核模型，审核拒绝或不可用时再请你裁决。两种模式都使用当前系统用户权限，项目配置与插件必须可信；密钥放在环境变量中，不要写进配置或对话。
-
-在会话里直接输入任务，也可以单次调用：
-
-```sh
-kilncode --commander flash-messages --commander-effort high \
-  --executor flash --executor-effort low "检查刚才的修改并运行相关测试"
-kilncode ls --all
-kilncode resume dev
-```
+Anthropic Messages 接口使用 `--protocol messages`。若上游支持，可用 `--effort high` 或 `-c model_reasoning_effort=high` 覆盖本次推理强度。
 
 ### 在终端里操作
 
-首次启动未配置密钥时，按 ↑↓ 选择 `/login`、`/provider` 或 `/model`，按 Enter 打开，Esc 收起。用自己的网关时先选 `/provider`。核对 `/login` 显示的完整请求地址，只在隐藏输入框中粘贴密钥。它只用于当前进程中该配置的指挥官，退出即失效。执行者和审核者仍需配置环境变量。
+输入 `/` 即可浏览命令，继续输入可筛选。用 ↑↓ 选择、Tab 补全、Enter 确认、Esc 返回。底栏显示模型、推理强度、目录、估算的上下文余量和最近一次响应的输入缓存命中率。当前配置暂无可用数据时显示「缓存 `--`」。窄屏会精简字段。
 
-输入 `/` 即可浏览命令，继续输入会逐字筛选。用 ↑↓ 选择、Tab 补全、Enter 确认、Esc 返回。`/provider` 依次选择提供商、模型和该模型支持的推理强度。`/model` 与 `/effort` 可直接进入相应步骤。底栏显示当前模型、推理强度、工作目录和估算的上下文余量。
+| 操作 | 按键或命令 |
+| --- | --- |
+| 修改 API、模型或窗口 | `/provider` 管理连接和密钥。`/model` 按角色选择模型和推理强度。`/window` 设置窗口和自动压缩比例。确认时可选仅本次会话或设为默认。 |
+| 引用文件或协作者 | 输入 `@` 和名称片段，←→ 切换分类，↑↓ 选择，Tab 或 Enter 插入。文件只插入相对路径。行首的 `@代号 指令` 会发送给对应协作者。 |
+| 编辑草稿 | 空行按 `?`，编辑时按 Ctrl+G 看快捷键。Alt+Enter 换行。长粘贴折叠为行数提示。Ctrl+R 查历史，Ctrl+W 剪切上一个词，Ctrl+Y 粘回。 |
+| 等待回复时排队 | 先写下一条，按 Tab 排队。Shift+← 或 Alt+↑ 取回最近一条编辑。中止、失败或切换路由后自动发送会暂停。 |
+| 管理进行中的请求 | Esc 中止。空输入框按 Ctrl+C 打开任务菜单，可取消、转后台或退出。已有排队消息时不能转后台。正在编辑草稿时按 Ctrl+C 中止请求并保留草稿。 |
+| 退出空闲会话 | **连按两次 Ctrl+C**，或空行按 Ctrl+D。编辑中第一次 Ctrl+C 清空草稿。也可单独输入 `/exit`、`/quit`、`exit`、`quit`、`exit()` 或 `quit()`。 |
 
-在空输入框按 `?`，或编辑时按 Ctrl+G 查看快捷键。关闭后保留草稿。Alt+Enter 换行。支持括号粘贴的终端会把长文本折叠成行数提示，提交时展开原文。
-
-```sh
-kilncode --provider flash -m flash --effort high
-kilncode -p flash-messages -c model_reasoning_effort=high
-```
-
-Ctrl+R 搜索本次输入历史，Enter 取回编辑。Ctrl+W 剪切上一个词，Ctrl+Y 粘回。等待模型回复时可以先写下一条，回到输入框后按 Enter 才发送。Esc 或 Ctrl+C 可中止模型请求，保留下一条草稿。工具运行时用 Ctrl+C 请求中止。
-
-空输入框按 **Ctrl+C** 或 Ctrl+D 退出。有草稿时 Ctrl+C 先清空。也可以单独输入 `/exit`、`/quit`、`exit`、`quit`、`exit()` 或 `quit()`。退出后可按提示运行 `kilncode resume <代号>`。
-
-`/provider` 的新增入口和 `kilncode provider add` 都会保存全局配置。在终端选「保存并使用」可立即切换当前会话。显式限定候选池的项目沿用项目配置。只需提供密钥所在的**环境变量名**。协议与候选池设置见[配置指南](docs/configuration.md)。
+运行 `kilncode ls --all` 查看会话。任务结束后用 `kilncode resume dev` 续接已离线的 `dev`。更多用法见[终端与控制接口](docs/control.md)。
 
 ## 多兵团协作与并发波次
 
@@ -163,17 +160,7 @@ kilncode ui
 
 ## 模型档位与插件提炼
 
-`flash` 走 OpenAI Responses，`flash-messages` 走 Anthropic Messages。每个模型只提供自己声明的档位，支持自定义名称、锁定单档或不传推理参数：
-
-```text
-/models
-/effort commander
-/use commander flash-messages max
-/effort executor low
-/compact
-```
-
-切换模型时保留同名档位，否则采用新模型默认档。
+用 `/models` 查看两种角色的候选配置。`/effort commander` 显示主力模型的可用档位。`/compact` 手动压缩上下文。每个模型可以有独立的档位表，也可以使用上游默认行为。
 
 从主会话与执行者历史中聚类重复 Shell 命令并生成个人插件：
 
@@ -204,7 +191,7 @@ kilncode forge "$HASH" check_project
 | 主题 | 文档 |
 | --- | --- |
 | 实现边界、存储布局与测试套件 | [实现边界与测试](docs/architecture.md) |
-| 模型配置、思考档位、认证与权限 | [模型配置与协议](docs/configuration.md) · [内置配置](config/defaults.json) |
+| 模型配置、思考档位、认证与权限 | [模型配置与协议](docs/configuration.md) |
 | 本机 UDS 控制接口、事件流与控制台 API | [控制接口](docs/control.md) |
 | 编写工具、钩子、预设与提炼插件 | [插件示例](docs/plugins.md) |
 | v1 原始需求规格 | [需求原文](docs/requirements.md) |

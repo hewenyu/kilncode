@@ -5,6 +5,7 @@ On Linux, KilnCode uses OpenSSL via [libcrypto](https://www.openssl.org/) under 
 
 The project guidance adapts [dsh-osc](https://github.com/hewenyu/dsh-osc/tree/f00104f1bf19e85db56e4f15b3e174a8cca8ddb5). KilnCode includes [JSON for Modern C++](https://github.com/nlohmann/json) via system headers or pinned release headers. The MIT terms below apply to those components.
 
+- [LibYAML 0.2.5](https://github.com/yaml/libyaml) · Copyright (c) 2017–2020 Ingy döt Net, 2006–2016 Kirill Simonov
 - FTXUI · Copyright (c) 2019 Arthur Sonzogni.
 - cpp-httplib · Copyright (c) 2017 yhirose
 - dsh-osc · Copyright (c) 2026 hi_yueban
