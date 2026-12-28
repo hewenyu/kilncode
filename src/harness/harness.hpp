@@ -9,13 +9,14 @@ namespace kilncode {
 class Child {
     Fd writer_, reader_, errors_;
     pid_t pid_ = -1;
+    int unit_channel_ = -1;
     std::string pending_;
     int status_ = -1;
     bool finished_ = false;
     bool reap();
 
   public:
-    Child(const std::vector<std::string>& args, bool shell);
+    Child(const std::vector<std::string>& args, bool shell, int unit_channel);
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
     ~Child();
@@ -25,7 +26,7 @@ class Child {
     Result communicate(const std::string& input, bool daemon, int timeout, const Pump& pump);
     int pid() const { return pid_; }
 };
-Result execute_shell(const Json& args, const Pump& pump);
+Result execute_shell(const Json& args, const Pump& pump, int unit_channel);
 std::string lease_for(const std::string& command);
 Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
 

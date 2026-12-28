@@ -53,6 +53,12 @@ Json ModelProfile::wire() const {
     return entry->wire;
 }
 
+Json ModelProfile::request_options() const {
+    Json options = {{"extra", extra}, {"wire", wire()}};
+    if (max_output_tokens) options["max_output_tokens"] = *max_output_tokens;
+    return options;
+}
+
 Json effort_options(const ModelProfile& profile) {
     Json ids = Json::array();
     for (auto& level : profile.reasoning.levels)

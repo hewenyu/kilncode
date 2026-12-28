@@ -113,7 +113,8 @@ bool Log::compact(bool manual, bool preparing_request) {
     const auto profile = cfg_.active(role_);
     const auto consumed = tokens();
     // Always protect the active user goal even during end-of-turn or manual compaction.
-    // Reserve setup and unsent notes only when preparing an active upstream request.
+    // A new goal does not consume earlier mail. Only a completed model response
+    // confirms the previous request reached the model, including after a retry.
     std::string task;
     Json notes = Json::array();
     size_t setup = preparing_request ? setup_tokens_ + 16 : 0;
@@ -123,13 +124,21 @@ bool Log::compact(bool manual, bool preparing_request) {
         const auto& event = events_[i];
         const auto& type = event.at("type");
         const auto& p = event.at("payload");
-        if (type == "user_input" || type == "compaction") {
-            task = type == "user_input" ? p.value("text", "") : p.value("active_task", "");
-            if (type == "user_input") goal_index = i;
+        if (type == "compaction") {
+            if (goal_index == events_.size()) task = p.value("active_task", "");
+            if (unsent && p.contains("notes")) {
+                const auto& pending = p.at("notes");
+                for (auto n = pending.rbegin(); n != pending.rend(); ++n) notes.push_back(*n);
+            }
             break;
         }
+        if (type == "user_input" && goal_index == events_.size()) {
+            task = p.value("text", "");
+            goal_index = i;
+        }
         if (type == "assistant_output") unsent = false;
-        if (preparing_request && unsent && type == "context_note") {
+        if (!unsent && goal_index != events_.size()) break;
+        if (unsent && type == "context_note") {
             notes.push_back(p.at("text"));
             protected_from = i;
         }
@@ -137,8 +146,8 @@ bool Log::compact(bool manual, bool preparing_request) {
     std::reverse(notes.begin(), notes.end());
     const auto reserved = setup + estimate(task) + estimate(dump(notes)) + 16;
     if (preparing_request && reserved >= profile.context_limit)
-        throw Error("current task and tools exceed context_limit; shorten the task or select a "
-                    "larger profile");
+        throw Error("current task, pending notes and tools exceed context_limit; split the input "
+                    "or select a larger profile");
     if (!manual && std::max(consumed, reserved) < profile.context_limit * profile.compact_ratio)
         return false;
 

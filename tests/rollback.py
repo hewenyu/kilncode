@@ -188,6 +188,55 @@ class Rollback(CLI):
                           if r["via"] == "rollback"], [a, b])
         self.assertIn("no reversible turns", self.cli("rollback", "dev", code=1).stderr)
 
+    def test_no_net_change_advances_default_rollback(self):
+        self.sequence(create("first"), answer(text="saved"), create("scratch"),
+                      answer(call("edit_file", {"path": "scratch", "delete": True}, "remove")),
+                      answer(text="done"))
+        self.cli("--name", "dev", "save")
+        self.cli("resume", "dev", "temporary")
+        turn = str(self.journal()[-1]["turn_id"])
+        self.assertIn("rolled back 0 files", self.cli("rollback", "dev").stdout)
+        self.assertTrue((self.root / "first").exists())
+        self.assertFalse((self.root / "scratch").exists())
+        self.assertIn("already rolled back", self.cli("rollback", "dev", turn, code=1).stderr)
+        self.cli("rollback", "dev")
+        self.assertFalse((self.root / "first").exists())
+
+    def test_rollback_resumes_only_unfinished_paths(self):
+        self.sequence(create("a"), create("b"), answer(text="done"))
+        self.cli("--name", "dev", "create both")
+        self.cli("rollback", "dev")
+        # Restore the exact prefix after the first file was undone. A later
+        # external edit to that path must survive retrying the interrupted turn.
+        journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
+        rows = journal.read_bytes().splitlines(keepends=True)
+        self.assertEqual(json.loads(rows[2])["path"], "a")
+        journal.write_bytes(b"".join(rows[:3]))
+        (self.root / "a").write_text("external")
+        (self.root / "b").write_text("b")
+        self.assertIn("rolled back 1 files", self.cli("rollback", "dev").stdout)
+        self.assertEqual((self.root / "a").read_text(), "external")
+        self.assertFalse((self.root / "b").exists())
+        self.assertIn("no reversible turns", self.cli("rollback", "dev", code=1).stderr)
+
+    def test_failure_on_second_path_reports_progress_and_can_resume(self):
+        (self.root / "z").mkdir()
+        self.sequence(create("a"), create("z/b"), answer(text="done"))
+        self.cli("--name", "dev", "create both")
+        directory = self.root / "z"
+        directory.chmod(0o500)
+        try:
+            if os.access(directory, os.W_OK):
+                self.skipTest("current process can write to read-only directories")
+            failure = self.cli("rollback", "dev", code=1)
+            self.assertFalse((self.root / "a").exists())
+            self.assertTrue((self.root / "z/b").exists())
+            self.assertIn("rollback incomplete", failure.stderr)
+        finally:
+            directory.chmod(0o700)
+        self.assertIn("rolled back 1 files", self.cli("rollback", "dev").stdout)
+        self.assertFalse((self.root / "z/b").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

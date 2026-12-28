@@ -47,6 +47,7 @@ struct ModelProfile {
     std::optional<std::string> reasoning_level;
     Json level() const { return reasoning_level ? Json(*reasoning_level) : Json(nullptr); }
     Json wire() const;
+    Json request_options() const;
     Json extra = Json::object();
     std::string origin() const {
         return protocol == ProtocolKind::AnthropicMessages ? "anthropic_messages"

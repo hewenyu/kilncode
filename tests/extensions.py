@@ -191,6 +191,49 @@ print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn"
         self.assertEqual(audits[0]["decision"], "allow")
         self.assertEqual(audits[0]["reason"], "safe read")
 
+    def check_post_edit_failure(self, code):
+        self.install("format", code, kind="hook", hook_point="post_file_edit",
+                     harness={"timeout_sec": 1})
+        self.sequence(answer(call("edit_file", {"path": "draft", "new_str": "saved"})),
+                      answer(text="formatting failed"))
+        self.cli("--name", "dev", "write", code=1)
+        result, = [e["payload"] for e in self.events("dev") if e["type"] == "tool_result"]
+        self.assertEqual((self.root / "draft").read_text(), "saved")
+        self.assertEqual([r["path"] for r in json.loads(self.cli("journal", "--json").stdout)], ["draft"])
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["changed"], result)
+        self.assertEqual(result["operation_status"], "ok")
+        self.assertEqual(result["changes"], ["draft"])
+        self.assertTrue(result["hook_error"])
+        message, = outputs(self.api.requests[-1][2])
+        self.assertIn("post_file_edit", message)
+        self.assertIn("draft", message)
+
+    def test_post_edit_hook_block_preserves_commit(self):
+        self.check_post_edit_failure('json.load(sys.stdin); print(json.dumps({"action":"block","message":"invalid"}))')
+
+    def test_post_edit_hook_exit_preserves_commit(self):
+        self.check_post_edit_failure("json.load(sys.stdin); sys.exit(2)")
+
+    def test_post_edit_hook_timeout_preserves_commit(self):
+        self.check_post_edit_failure("json.load(sys.stdin); import time; time.sleep(20)")
+
+
+    def test_post_edit_hook_abort_preserves_commit(self):
+        self.install("format", 'json.load(sys.stdin); open("../started", "w").close(); import time; time.sleep(30)',
+                     kind="hook", hook_point="post_file_edit")
+        self.sequence(answer(call("edit_file", {"path": "draft", "new_str": "saved"})))
+        w = self.window("dev")
+        w.send("write")
+        self.wait(lambda: (self.base / "started").exists())
+        self.rpc("dev", "control", action="abort_tool")
+        w.expect("interrupted")
+        w.expect("dev ›")
+        result, = [e["payload"] for e in self.events("dev") if e["type"] == "tool_result"]
+        self.assertEqual((self.root / "draft").read_text(), "saved")
+        self.assertTrue(result.get("changed"), result)
+        self.assertIn("interrupted", result["hook_error"])
+        self.assertEqual(len(self.api.requests), 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,7 @@ bool alive(Json& row, const fs::path& run) {
         auto latest = load_json(file);
         if (latest.value("pid", 0) == pid && latest.value("online", false)) {
             unlink((run / (id + ".sock")).c_str());
+            latest["revision"] = latest.value("revision", uint64_t{}) + 1;
             latest["online"] = false;
             latest["pending_approvals"] = Json::array();
             latest["active_units"] = Json::array();
@@ -111,10 +112,29 @@ Json discover(const Paths& paths, bool all) {
               [](const Json& a, const Json& b) { return a.at("corps_id") < b.at("corps_id"); });
     return rows;
 }
-Json find_corps(const Paths& paths, const std::string& id) {
+Json find_corps(const Paths& paths, const std::string& id, bool for_resume) {
     check_id(id);
     for (auto& row : discover(paths))
         if (row.at("corps_id") == id) return row;
+    if (for_resume) {
+        // A failed initial snapshot can leave just the startup header(s). Rebuild
+        // only on explicit resume in this workspace, never guess later progress.
+        auto history = lines(paths.sessions / (id + ".jsonl"));
+        if (!history.empty()) {
+            auto header = history.front().at("payload");
+            bool startup = header.value("root", "") == paths.root.string() &&
+                           header.value("role", "") == "commander" &&
+                           !header.value("session_id", "").empty();
+            for (const auto& e : history)
+                startup = startup && e.at("type") == "session_meta" && e.at("actor") == id &&
+                          e.at("payload").value("kind", "") == (e.at("seq") == 1 ? "open" : "resume") &&
+                          e.at("payload").at("session_id") == header.at("session_id");
+            if (startup) {
+                header["online"] = false;
+                return header;
+            }
+        }
+    }
     throw Error("unknown corps: " + id);
 }
 

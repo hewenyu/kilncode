@@ -22,7 +22,14 @@ struct Spawned {
     pid_t pid = -1;
     Fd err;
 };
-Spawned resume_process(const fs::path& binary, const std::string& id) {
+Spawned resume_process(const fs::path& binary, const std::string& id, const fs::path& home) {
+    // -C changed cwd after Paths resolved the original relative state directory.
+    auto state = "KILNCODE_HOME=" + home.string();
+    std::vector<char*> envp;
+    for (char** entry = environ; *entry; ++entry)
+        if (!std::string_view(*entry).starts_with("KILNCODE_HOME=")) envp.push_back(*entry);
+    envp.push_back(state.data());
+    envp.push_back(nullptr);
     int err_pipe[2]{-1, -1};
     if (pipe(err_pipe) != 0) system_error("create resume pipe");
     Fd err_r(err_pipe[0]), err_w(err_pipe[1]);
@@ -44,7 +51,7 @@ Spawned resume_process(const fs::path& binary, const std::string& id) {
                             const_cast<char*>(id.c_str()), const_cast<char*>("--headless"),
                             nullptr};
     pid_t pid = -1;
-    auto code = posix_spawn(&pid, program.c_str(), &actions, &attr, args.data(), environ);
+    auto code = posix_spawn(&pid, program.c_str(), &actions, &attr, args.data(), envp.data());
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
     if (code) throw std::system_error(code, std::generic_category(), "resume commander");
@@ -184,7 +191,7 @@ int web(Settings cfg, Options options, const fs::path& program) {
             if (name == "resume") {
                 std::lock_guard guard(resume_mutex);
                 if (find_corps(cfg.paths, id).at("online")) throw Error("corps already online");
-                auto spawned = resume_process(program, id);
+                auto spawned = resume_process(program, id, cfg.paths.home);
                 bool reaped = false;
                 for (int i = 0; i < 60; ++i) {
                     auto row = find_corps(cfg.paths, id);

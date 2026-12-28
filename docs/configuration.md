@@ -97,6 +97,7 @@
 
 - **Sprites 2 内网网关**：默认 `http://sprite.internal/v1/gateway/<provider>/<connection_id>`（也可通过 `SPRITES_GATEWAY_URL` 覆盖）。仅在 `kind: "sprite_connector"` 下允许 `http://sprite.internal` 与 `http://*.internal`。
 - **Sprites 1 / 自动发现**：设置 `"discover": true` 或 `"base_url": "auto"` 时，自动请求 `<gateway_url>/list`（或显式 `discovery_url`）匹配 `connection_id`/`provider` 的 `gateway_base_url`。
+- 发现地址和发送模型请求共用五次尝试。发现阶段的网络故障、HTTP 429 和 5xx 会触发退避重试。发现成功后，本次推理重试时复用同一地址。其他 4xx、配置错误和用户中断直接结束。
 - 未配置 `token_env` 时不发送 `Authorization` / `x-api-key`，避免凭证泄漏。
 
 ## 只给出上游实际接受的选项
@@ -143,14 +144,18 @@
 ```
 
 - `id` 是 CLI、TUI 和控制面使用的值，可以是上游自定义档位。`label` 只用于显示。`wire` 是合并到请求体里的 JSON 片段。比如上游只接收 `xhigh` 时，本地的 `max` 可以映射为 `{"reasoning":{"effort":"xhigh"}}`。
-- 无能力表表示沿用上游行为，不等于关闭推理。只有供应商明确支持关闭时，才声明 `off` 和相应的 `wire`。单档可省略 `default`，多档必须指定合法默认值。
-- 请求先合并 `extra`，再合并选定档位的 `wire`。不要用这两个字段替换会话、模型和工具定义。开启推理时默认输出上限为 `16384`（未开启时为 `8192`，也可通过 `max_output_tokens` 自定义）。OpenAI Responses 启用推理且 `store: false` 时会自动附加 `include: ["reasoning.encrypted_content"]`。对于 Anthropic Messages 启用 `thinking`（含 `enabled` / `adaptive`）时会剥离 `temperature`、`top_p`、`top_k`；若含 `budget_tokens`，则强制 `max_tokens` 至少为预算加 `4096`（可用 `extra.min_output_tokens` 调整）。
+- 单档可省略 `default`，多档必须指定合法默认值。没有能力表时沿用上游默认行为。历史推理块只在同一协议、同一 Profile 内回填。合并后的 `reasoning.effort: "none"` 或 `thinking.type: "disabled"` 会关闭对应协议的推理块回填。
+- 指挥官、执行者和独立审核都使用所选 Profile 的输出上限。开启推理时默认 `16384`，其余情况默认 `8192`。Profile 的 `max_output_tokens` 可改写这个默认值，再依次合并 `extra` 和选定档位的 `wire`。两者若指定协议原生字段，Responses 取 `max_output_tokens`，Messages 取 `max_tokens`。不要用这些配置替换会话、模型和工具定义。
+- Responses 始终发送 `store: false`。如需指定 `include`，请使用字符串数组。程序按原顺序去重，并在开启推理时补齐 `reasoning.encrypted_content`。
+- Messages 的 `thinking` 为 `enabled` 或 `adaptive` 时会剥离 `temperature`、`top_p`、`top_k`。`enabled` 且设置了 `budget_tokens` 时，最终 `max_tokens` 至少为思考预算加 `4096`。可通过 `extra.min_output_tokens` 调整这部分预留。
 - 角色候选池是硬边界。优先级从高到低依次为单次派工、派工模板、运行中手动选择、启动参数、配置默认项。指挥官调整下一次推理，执行者调整下一波派工。已发出的请求继续按原配置解码。
 - `/effort commander` 列出档位，`/effort commander low` 只改档位。`/use commander flash max` 同时改两项。切模型不填档位时保留相同 ID，否则使用目标模型默认值。配置不合法会在本机报错。
 
 ## 兵团权限
 
 `--mode full` 自动运行工具。`--mode auto` 先查白名单，未命中时用 `roles.auditor` 单独审核。审核通过就继续，拒绝、无效返回或审核不可用会请求用户裁决。审核会向配置的端点提交操作参数和任务描述。启用前先确认上游可以处理这些数据。
+
+`kilncode stats --json` 按 Profile 和档位汇总用量。`responses` 包含普通模型响应和提供用量的独立审核响应，其中审核次数另列为 `audit_responses`。白名单放行和未返回用量的审核不会增加计数。
 
 ```json
 {

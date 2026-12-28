@@ -1,11 +1,12 @@
 #include "event/log.hpp"
 #include "protocol/protocol.hpp"
 #include <algorithm>
+#include <optional>
 
 namespace kilncode {
 Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json& body,
                     const Pump& pump, const TextSink& delta, const Emitter& on_retry) {
-    auto io = cfg.wire(profile, pump);
+    std::optional<TransportOptions> io;
     int delay = std::min(cfg.base_delay, cfg.max_delay);
     for (int attempt = 1;; ++attempt) {
         std::string pending;
@@ -25,7 +26,9 @@ Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json
             pending.erase(0, pending.size() - hold);
         };
         try {
-            auto reply = complete(io, body, stream);
+            // Discovery uses the same retry budget. Reuse a resolved endpoint for later POSTs.
+            if (!io) io = cfg.wire(profile, pump);
+            auto reply = complete(*io, body, stream);
             cfg.scrub(reply);
             if (!pending.empty()) delta(pending);
             return reply;

@@ -303,7 +303,8 @@ void Harness::journal(const std::string& path, const Version& a, const Version& 
 Result Harness::replace(const std::string& path, const Version& before, const Version& after,
                         const std::string& via, uint64_t rolled_back_turn,
                         const std::string& rolled_back_owner) {
-    if (after.hash == before.hash && after.mode == before.mode) return {"unchanged: " + path};
+    const bool unchanged = after.hash == before.hash && after.mode == before.mode;
+    if (unchanged && !rolled_back_turn) return {"unchanged: " + path};
     const auto pending = cfg_.paths.space / "file_journal.pending";
     const auto journal = cfg_.paths.space / "file_journal.jsonl";
     auto verified = snapshot(path, true);
@@ -315,6 +316,12 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
     if (rolled_back_turn) {
         row["rolled_back_turn"] = rolled_back_turn;
         row["rolled_back_owner"] = rolled_back_owner;
+        if (unchanged) {
+            // A create/delete pair still completes this path in the target turn.
+            row["unchanged"] = true;
+            append_line(journal, row, true);
+            return {"unchanged: " + path};
+        }
     }
     auto offset = complete_lines_size(journal);
     atomic_json(pending, {{"offset", offset}, {"change", row}}, true);
@@ -509,6 +516,7 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
         auto concurrent_rows = lines(journal_path, journal_offset);
         std::map<std::string, std::pair<std::string, unsigned>> concurrent;
         for (const auto& row : concurrent_rows) {
+            if (row.value("unchanged", false)) continue;
             auto p = row.value("path", std::string{});
             if (p.empty()) continue;
             concurrent[p] = {row.value("after_hash", std::string{}),
@@ -581,18 +589,21 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
         throw Error("cannot verify session for " + owner + "; inspect kilncode journal --json");
     session_id = session;
     auto rows = lines(cfg_.paths.space / "file_journal.jsonl");
-    // A rollback row records the action, not another edit to its caller's turn.
-    std::set<uint64_t> undone;
+    // Each committed rollback row completes exactly one path. A retry after
+    // an interruption must neither overwrite that path nor skip its siblings.
+    std::map<uint64_t, std::set<std::string>> undone;
     for (const auto& row : rows)
         if (row.value("session_id", "") == session && row.value("rolled_back_owner", "") == owner)
-            undone.insert(row.at("rolled_back_turn").get<uint64_t>());
-    if (turn && undone.contains(turn)) throw Error("turn already rolled back");
+            undone[row.at("rolled_back_turn").get<uint64_t>()].insert(row.at("path").get<std::string>());
     Changes original, targets;
     for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
         if (!belongs(*it, owner, session) || it->contains("rolled_back_turn")) continue;
         auto candidate = it->at("turn_id").get<uint64_t>();
-        if (!turn && candidate && !undone.contains(candidate)) turn = candidate;
-        if (!turn || candidate != turn) continue;
+        if (!candidate || (turn && candidate != turn)) continue;
+        auto done = undone.find(candidate);
+        if (done != undone.end() && done->second.contains(it->at("path").get<std::string>()))
+            continue;
+        if (!turn) turn = candidate;
         auto path = checked(it->at("path"));
         if (!it->at("reversible").get<bool>()) throw Error("entry is not reversible: " + path);
         if (!original.contains(path)) original[path] = snapshot(path, true);
@@ -613,12 +624,27 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
         targets[path] = std::move(version);
     }
     if (!turn) throw Error("no reversible turns remaining for " + owner);
-    if (targets.empty()) throw Error("turn not found in file journal");
-    for (auto& [path, v] : targets) {
-        auto result = replace(path, original.at(path), v, "rollback", turn, owner);
-        if (result.status != "ok") throw Error(result.content);
+    if (targets.empty()) {
+        if (undone.contains(turn)) throw Error("turn already rolled back");
+        throw Error("turn not found in file journal");
     }
-    return {"rolled back " + std::to_string(targets.size()) + " files", "ok", true};
+    size_t changed = 0;
+    for (auto& [path, v] : targets) {
+        try {
+            auto result = replace(path, original.at(path), v, "rollback", turn, owner);
+            if (result.status != "ok") throw Error(result.content);
+            if (result.changed) ++changed;
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw Error("rollback incomplete at " + path + ". Retry turn " + std::to_string(turn) +
+                        " after resolving: " + e.what());
+        }
+    }
+    auto count = "rolled back " + std::to_string(changed) + " files";
+    if (changed < targets.size())
+        count += " (" + std::to_string(targets.size() - changed) + " unchanged)";
+    return {count, "ok", changed != 0};
 }
 
 std::string Harness::territory(const std::string& path) const {

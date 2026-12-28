@@ -1,6 +1,7 @@
 """The public executable, two upstream protocols, and resumable event history."""
 import fcntl
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -530,6 +531,47 @@ class Kernel(CLI):
         partial.touch()
         self.assertEqual(json.loads(self.cli("clean", "--json").stdout), {"cleaned": ["keep"]})
         self.assertFalse(partial.exists())
+
+    def start_paste(self):
+        w = self.window("paste")
+        os.write(w.master, b"\x1b[200~unfinished")
+        # SIGCONT requests a redraw. Wait until the PTY has consumed the paste
+        # introducer and text before delivering the signal under test.
+        def shown():
+            if b"unfinished" in w.buf:
+                return True
+            w.p.send_signal(signal.SIGCONT)
+            return False
+        self.wait(shown)
+        return w
+
+    def test_interrupted_paste_resets_first_enter(self):
+        w = self.start_paste()
+        w.p.send_signal(signal.SIGINT)
+        w.expect("^C")
+        w.send("next task")
+        w.expect("成功")
+        self.assertEqual([e["payload"]["text"] for e in self.events("paste")
+                          if e["type"] == "user_input"], ["next task"])
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_unterminated_paste_does_not_block_shutdown(self):
+        w = self.start_paste()
+        w.p.terminate()
+        try:
+            self.assertEqual(w.p.wait(timeout=3), 0)
+        except subprocess.TimeoutExpired:
+            w.p.kill()
+            self.fail("SIGTERM did not leave bracketed paste mode")
+        self.assertEqual(self.api.requests, [])
+
+    def test_bracketed_multiline_paste_is_one_task(self):
+        w = self.window("paste")
+        os.write(w.master, b"\x1b[200~first\nsecond\x1b[201~\r")
+        w.expect("成功")
+        self.assertEqual([e["payload"]["text"] for e in self.events("paste")
+                          if e["type"] == "user_input"], ["first\nsecond"])
+        self.assertEqual(len(self.api.requests), 1)
 
 
 if __name__ == "__main__":

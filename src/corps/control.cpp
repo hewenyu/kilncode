@@ -32,6 +32,7 @@ void Corps::refresh(bool notify) {
                   {"context_tokens", log_->tokens()}});
         return;
     }
+    meta_["revision"] = meta_.value("revision", uint64_t{}) + 1;
     meta_["updated_ms"] = now_ms();
     meta_["status"] = status;
     auto active_profile = cfg_.active(role_);
@@ -64,6 +65,13 @@ void Corps::record_change(const Json& change) {
 }
 Json Corps::authorize(const std::string& name, const Json& args) {
     const auto saved = state_;
+    // Cancelled inbox reviews can return directly to the prompt. Restore the
+    // state before the caller drains pending approvals and publishes a snapshot.
+    struct Restore {
+        CorpsState& state;
+        CorpsState previous;
+        ~Restore() { state = previous; }
+    } restore{state_, saved};
     return gate_.authorize(
         name, args, meta_.value("task", ""), *log_, [this] { check(); },
         [this] { transition(CorpsState::Auditing); },

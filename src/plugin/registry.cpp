@@ -157,7 +157,7 @@ Result Registry::invoke(const std::string& name, const Json& args, const Pump& p
                  {"method", m.value("method", name)},
                  {"params", args}};
     if (item.daemon && !item.daemon->alive()) item.daemon.reset();
-    if (!item.daemon) item.daemon = std::make_unique<Child>(argv, false);
+    if (!item.daemon) item.daemon = std::make_unique<Child>(argv, false, unit_channel_);
     item.busy = true;
     try {
         auto result = item.daemon->communicate(dump(input) + "\n", rpc, timeout, pump);
@@ -165,6 +165,8 @@ Result Registry::invoke(const std::string& name, const Json& args, const Pump& p
         item.last = Clock::now();
         if (!rpc || result.status != "ok") item.daemon.reset();
         if (result.status != "ok") return result;
+        if (result.details.value("stdout_truncated", false))
+            throw Error("plugin " + name + " response too large");
         auto out = Json::parse(result.content, nullptr, false);
         if (out.is_discarded()) throw Error("plugin " + name + " did not return JSON");
         if (rpc) {
@@ -173,7 +175,8 @@ Result Registry::invoke(const std::string& name, const Json& args, const Pump& p
             if (out.contains("error")) throw Error("daemon " + name + ": " + dump(out.at("error")));
             out = Json(out.at("result"));
         }
-        return {dump(out)};
+        result.content = dump(out);
+        return result;
     } catch (...) {
         item.busy = false;
         item.daemon.reset();
