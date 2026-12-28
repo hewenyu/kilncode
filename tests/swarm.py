@@ -339,6 +339,64 @@ class Swarm(CLI):
         self.assertFalse(stale.exists())
         self.assertFalse(orphan.exists())
 
+    def test_rejected_swarm_turn_marks_assistant_output_non_final(self):
+        # F-18: A rejected /swarm turn must NOT mark assistant_output final=true
+        # and must NOT pollute meta["summary"] or break subsequent resume.
+        self.sequence(answer(text="premature unswarmed reply"),
+                      answer(call("spawn_unit", {"task": "actual work"})),
+                      answer(text="unit done"),
+                      answer(text="real swarm summary"))
+        res = self.cli("--name", "rej", "swarm", "must dispatch", code=1)
+        self.assertIn("did not complete a successful wave", res.stderr)
+        outputs_ev = [e["payload"] for e in self.events("rej") if e["type"] == "assistant_output"]
+        self.assertEqual(len(outputs_ev), 1)
+        self.assertFalse(outputs_ev[0]["final"])
+        self.assertEqual(self.rows("rej")[0]["summary"], "")
+        ok = self.cli("resume", "rej", "follow up")
+        self.assertIn("real swarm summary", ok.stdout)
+        self.assertEqual(self.rows("rej")[0]["summary"], "real swarm summary")
+
+    def test_partial_failure_wave_completes_after_verification_but_not_validation_error(self):
+        # F-18: Partial-failure wave (status == "error" with reports) completes once
+        # commander runs a verification tool; validation-only spawn_unit errors do NOT.
+        (self.root / "check.txt").write_text("verified\n")
+
+        def respond(body):
+            prompt = body["input"][0]["content"]
+            out = outputs(body)
+            if prompt == "partial goal":
+                if not out:
+                    return answer(call("spawn_unit", {"units": [
+                        {"name": "okunit", "task": "okunit", "files": ["good.txt"]},
+                        {"name": "badunit", "task": "badunit", "max_turns": 1},
+                    ]}))
+                if len(out) == 1:
+                    return answer(call("read_file", {"path": "check.txt"}))
+                return answer(text="verified partial wave")
+            if prompt == "okunit":
+                if not out:
+                    return answer(call("edit_file", {"path": "good.txt", "new_str": "yes"}))
+                return answer(text="okunit finished")
+            return answer(call("read_file", {"path": "."}))
+
+        self.api.respond = respond
+        res = self.cli("--name", "part", "swarm", "partial goal")
+        self.assertIn("verified partial wave", res.stdout)
+        self.assertEqual((self.root / "good.txt").read_text(), "yes")
+
+        # Negative counterexample: validation-only error (exceeding slots) + read_file
+        # must still be rejected by the /swarm completion gate.
+        self.sequence(
+            answer(call("spawn_unit", {"units": [{"task": "a"}, {"task": "b"}]})),
+            answer(call("read_file", {"path": "check.txt"})),
+            answer(text="trying to bypass gate"),
+        )
+        bad = self.cli("--name", "bypass", "--max-concurrent-units", "1", "swarm", "try bypass",
+                       code=1)
+        self.assertIn("did not complete a successful wave", bad.stderr)
+        ev = [e["payload"] for e in self.events("bypass") if e["type"] == "assistant_output"]
+        self.assertFalse(ev[-1]["final"])
+
 
 if __name__ == "__main__":
     unittest.main()

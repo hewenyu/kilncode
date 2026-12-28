@@ -654,6 +654,128 @@ class Collaboration(CLI):
         listed = json.loads(self.cli("sessions", "--json").stdout)
         self.assertTrue(any(r["actor"] == "resilient" for r in listed))
 
+    def test_corrupt_meta_in_workspace_does_not_break_discover_or_start(self):
+        # F-09: Corrupt .meta.json in current or another workspace must never break discover()/start().
+        self.cli("--name", "healthy", "init")
+        run = Path(self.rows("healthy")[0]["socket"]).parent
+        (run / "broken.meta.json").write_bytes(b"{not valid json")
+        (run / "badtype.meta.json").write_text('{"corps_id": 123, "online": true}\n')
+        other_run = self.home / "workspaces" / "corrupt-workspace" / "run"
+        other_run.mkdir(parents=True, exist_ok=True)
+        (other_run / "other.meta.json").write_bytes(b"[]")
+
+        all_rows = self.rows("--all")
+        self.assertEqual([r["corps_id"] for r in all_rows], ["healthy"])
+        # Starting a new corps also invokes discover(); it must succeed cleanly.
+        res = self.cli("--name", "fresh", "hello")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(sorted(r["corps_id"] for r in self.rows("--all")), ["fresh", "healthy"])
+
+    def test_abort_during_auditing_half_closed_subscriber_self_send_and_unknown_reply_peer(self):
+        # Covers: abort_tool during Auditing, refresh(true) leaving "auditing" for half-closed
+        # UDS subscriber, no bogus turn_error before user_input, enqueue rejecting from==to,
+        # and dropping permanently unknown peers from reply_pending.
+        receiver = self.window("aud", "--mode", "auto")
+        sender = self.window("snd")
+
+        # 1. Direct UDS send_msg with from == to is rejected by enqueue().
+        err = self.cli(
+            "rpc", "aud",
+            json.dumps({"op": "send_msg", "from": "aud", "content": "self", "kind": "note"}),
+            code=1,
+        ).stderr
+        self.assertIn("cannot send to yourself", err)
+
+        # 2. Subscribe over UDS and half-close the write end (SHUT_WR); must stay subscribed!
+        sock_path = self.rows("aud")[0]["socket"]
+        sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sub.settimeout(5)
+        sub.connect(sock_path)
+        sub.sendall(b'{"op":"subscribe"}\n')
+        sub.shutdown(socket.SHUT_WR)
+        sub_file = sub.makefile("rb")
+        self.addCleanup(sub_file.close)
+        self.addCleanup(sub.close)
+        ack = json.loads(sub_file.readline())
+        self.assertEqual(ack.get("type"), "subscribed")
+
+        in_audit = threading.Event()
+        release_audit = threading.Event()
+        self.addCleanup(release_audit.set)
+
+        def respond(body):
+            if body["model"] == "auditor":
+                in_audit.set()
+                release_audit.wait(5)
+                return answer(text='{"decision":"allow","reason":"ok"}')
+            return answer(text="normal reply")
+
+        self.api.respond = respond
+        sender.send("@aud check auditing cancel")
+        self.assertTrue(in_audit.wait(5))
+
+        seen_statuses = []
+        for _ in range(20):
+            evt = json.loads(sub_file.readline())
+            if evt.get("type") == "state":
+                seen_statuses.append(evt.get("status"))
+                if evt.get("status") == "auditing":
+                    break
+        self.assertIn("auditing", seen_statuses)
+
+        # Abort while receiver is actively Auditing (neither busy_ nor awaiting_approval).
+        abort_res = self.rpc("aud", "control", action="abort_tool")
+        self.assertEqual(abort_res["action"], "abort_tool")
+        release_audit.set()
+
+        # Half-closed subscriber must receive the state transition back to "idle".
+        for _ in range(30):
+            evt = json.loads(sub_file.readline())
+            if evt.get("type") == "state":
+                seen_statuses.append(evt.get("status"))
+                if evt.get("status") == "idle":
+                    break
+        self.assertEqual(seen_statuses[-1], "idle")
+        sender.expect("指令已取消")
+        # No bogus turn_error recorded because user_input was never appended.
+        self.assertEqual([e for e in self.events("aud") if e["type"] == "turn_error"], [])
+        receiver.exit()
+        sender.exit()
+
+        # 3. Unknown cleaned peer is dropped from reply_pending on resume instead of sticking forever.
+        caller = self.window("gone")
+        target = self.window("tgt")
+        self.sequence(*[(503, {})] * 5, answer(text="done after clean"))
+        caller.send("@tgt please answer")
+        target.expect("HALTED")
+        self.assertEqual(target.p.wait(timeout=5), 3)
+        caller.exit()
+        self.cli("clean", "gone")
+        res = self.cli("resume", "tgt")
+        self.assertIn("done after clean", res.stdout)
+        self.assertNotIn("reply_pending", self.rows("tgt")[0])
+
+    def test_startup_only_session_resumes_without_meta_json(self):
+        # F-16: find_corps(..., for_resume=true) populates corps_id & socket for startup-only logs.
+        self.cli("--name", "seed", "init")
+        space = Path(self.rows("seed")[0]["socket"]).parent.parent
+        log = space / "sessions" / "ghost.jsonl"
+        log.write_text(json.dumps({
+            "seq": 1, "ts_ms": 1, "corps_id": "ghost", "actor": "ghost", "parent_seq": 0,
+            "type": "session_meta", "protocol_origin": "openai_responses", "profile": "pair",
+            "reasoning_level": None, "model": "two",
+            "token_usage": {"input": 0, "output": 0, "reasoning": 0, "cached": 0},
+            "payload": {"kind": "open", "schema": 1, "session_id": "s-ghost-1",
+                        "root": str(self.root.resolve()), "permission_mode": "full",
+                        "role": "commander", "label": "", "routing": {}}
+        }) + "\n")
+        self.sequence(answer(text="resumed ghost"))
+        out = self.cli("resume", "ghost", "continue").stdout
+        self.assertIn("resumed ghost", out)
+        row = self.rows("ghost")[0]
+        self.assertEqual(row["corps_id"], "ghost")
+        self.assertTrue(row["socket"].endswith("ghost.sock"))
+
 
 if __name__ == "__main__":
     unittest.main()
