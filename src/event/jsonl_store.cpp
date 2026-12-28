@@ -90,13 +90,64 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
 std::string encode_wave_report(Json& report) {
     auto text = dump(report);
     if (text.size() <= output_limit) return text;
-    for (auto& entry : report["reports"]) {
-        entry = {{"ok", entry.at("ok")},
-                 {"actor", entry.at("actor")},
-                 {"summary", clip(entry.value("summary", ""), 300)}};
-    }
+    const auto omitted_msgs = report.value("messages_omitted", size_t{}) +
+                              (report.contains("messages") && report.at("messages").is_array()
+                                   ? report.at("messages").size()
+                                   : size_t{});
     report["messages"] = Json::array();
+    if (omitted_msgs) report["messages_omitted"] = omitted_msgs;
     report["compact"] = true;
+    const size_t n = std::max<size_t>(1, report.at("reports").size());
+    const size_t summary_cap = std::max<size_t>(120, std::min<size_t>(600, 8000 / n));
+    auto trim_stage = [&](size_t s_cap, size_t max_changes, size_t max_risks, size_t r_cap,
+                          bool drop_arrays) {
+        for (auto& entry : report["reports"]) {
+            Json out = {{"ok", entry.value("ok", false)}, {"actor", entry.value("actor", "")}};
+            if (entry.contains("name")) out["name"] = entry.at("name");
+            if (entry.contains("process_ok")) out["process_ok"] = entry.at("process_ok");
+            if (entry.contains("upstream_failed"))
+                out["upstream_failed"] = entry.at("upstream_failed");
+            out["summary"] = clip(entry.value("summary", ""), s_cap);
+            if (drop_arrays) {
+                if (entry.contains("changes") && entry.at("changes").is_array() &&
+                    !entry.at("changes").empty())
+                    out["changes_count"] = entry.at("changes").size();
+                if (entry.contains("risks") && entry.at("risks").is_array() &&
+                    !entry.at("risks").empty())
+                    out["risks_count"] = entry.at("risks").size();
+            } else {
+                if (entry.contains("changes") && entry.at("changes").is_array()) {
+                    Json c = Json::array();
+                    for (const auto& item : entry.at("changes")) {
+                        if (c.size() >= max_changes) break;
+                        c.push_back(item);
+                    }
+                    out["changes"] = std::move(c);
+                    if (entry.at("changes").size() > max_changes)
+                        out["changes_omitted"] = entry.at("changes").size() - max_changes;
+                }
+                if (entry.contains("risks") && entry.at("risks").is_array()) {
+                    Json r = Json::array();
+                    for (const auto& item : entry.at("risks")) {
+                        if (r.size() >= max_risks) break;
+                        r.push_back(item.is_string() ? Json(clip(item.get<std::string>(), r_cap))
+                                                     : item);
+                    }
+                    out["risks"] = std::move(r);
+                    if (entry.at("risks").size() > max_risks)
+                        out["risks_omitted"] = entry.at("risks").size() - max_risks;
+                }
+            }
+            entry = std::move(out);
+        }
+    };
+    trim_stage(summary_cap, 16, 8, 200, false);
+    text = dump(report);
+    if (text.size() <= output_limit) return text;
+    trim_stage(200, 4, 4, 120, false);
+    text = dump(report);
+    if (text.size() <= output_limit) return text;
+    trim_stage(80, 0, 0, 0, true);
     return dump(report);
 }
 
@@ -157,6 +208,16 @@ void Log::repair() {
         repairs.push_back(std::move(row));
     }
     for (auto& row : repairs) append("tool_result", std::move(row));
+    if (role_ == RoleKind::Commander && fs::is_directory(cfg_.paths.run)) {
+        const std::string prefix = corps_ + ".wave-";
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(cfg_.paths.run, ec)) {
+            if (ec) break;
+            if (entry.is_symlink() || !entry.is_directory()) continue;
+            if (entry.path().filename().string().starts_with(prefix))
+                fs::remove_all(entry.path(), ec);
+        }
+    }
 }
 
 void Log::setup(const std::string& instructions, const Json& tools) {

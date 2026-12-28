@@ -203,14 +203,7 @@ Settings::Settings(Paths p, std::string cli_permission) : paths(std::move(p)), d
         }
         profiles.emplace(name, std::move(m));
     }
-    // Sort unique secret values longest-first so overlapping prefixes never leak suffixes.
-    std::set<std::string> unique_secrets;
-    for (const auto& [var, val] : secrets) {
-        if (val.size() >= 4) unique_secrets.insert(val);
-    }
-    secret_values.assign(unique_secrets.begin(), unique_secrets.end());
-    std::sort(secret_values.begin(), secret_values.end(),
-              [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    rebuild_secret_values();
 
     for (auto role : {"commander", "executor"}) {
         const auto& cfg = data.at("roles").at(role);
@@ -277,6 +270,17 @@ TransportOptions Settings::wire(const ModelProfile& p, const Pump& pump) const {
     AuthContext ctx{p.name, p.base_url, p.protocol, secrets, explicitly_cleared, secret_values, pump};
     resolve_auth(p.auth, ctx, io);
     return io;
+}
+
+void Settings::rebuild_secret_values() {
+    // Sort unique secret values longest-first so overlapping prefixes never leak suffixes.
+    std::set<std::string> unique_secrets;
+    for (const auto& [var, val] : secrets) {
+        if (val.size() >= 4) unique_secrets.insert(val);
+    }
+    secret_values.assign(unique_secrets.begin(), unique_secrets.end());
+    std::sort(secret_values.begin(), secret_values.end(),
+              [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
 }
 
 std::string Settings::clean(std::string text) const {

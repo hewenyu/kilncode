@@ -40,7 +40,7 @@ class Corps {
     uint64_t board_cursor_ = 0, mail_cursor_ = 0, mail_read_ = 0;
     uint64_t turn_id_ = 0, wave_ = 0, unit_mail_ = 0;
     bool paused_ = false, busy_ = false, watching_ = false, swarmed_ = false, stop_ = false;
-    bool interactive_ = false, incomplete_wave_ = false;
+    bool interactive_ = false, incomplete_wave_ = false, verified_wave_ = false;
     Clock::time_point next_check_{};
     std::string last_mail_error_;
     CorpsState state_ = CorpsState::Idle;
@@ -74,5 +74,6 @@ class Corps {
 };
 
 int start(Settings cfg, Options options);
+int run_wave_worker(int fd);
 int web(Settings cfg, Options options, const fs::path& binary);
 } // namespace kilncode

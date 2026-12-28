@@ -189,19 +189,52 @@ Result Registry::invoke(const std::string& name, const Json& args, const Pump& p
     item.busy = true;
     try {
         auto clean = [this](std::string s) { return cfg_.clean(std::move(s)); };
-        auto result = item.daemon->communicate(dump(input) + "\n", rpc, timeout, pump, clean);
+        const auto deadline = Clock::now() + std::chrono::seconds(timeout);
+        std::string payload = dump(input) + "\n";
+        Result result;
+        Json out;
+        for (int frame = 0;; ++frame) {
+            int left = timeout;
+            if (rpc) {
+                auto rem = std::chrono::duration_cast<std::chrono::seconds>(
+                               deadline - Clock::now() + std::chrono::milliseconds(999))
+                               .count();
+                if (rem <= 0) {
+                    result = {"process timed out after " + std::to_string(timeout) + " seconds\n",
+                              "error"};
+                    break;
+                }
+                left = static_cast<int>(rem);
+            }
+            result = item.daemon->communicate(frame == 0 ? payload : std::string{}, rpc, left, pump,
+                                              clean);
+            if (!rpc || result.status != "ok") break;
+            if (result.details.value("stdout_truncated", false))
+                throw Error("plugin " + name + " response too large");
+            out = Json::parse(result.content, nullptr, false);
+            if (out.is_discarded()) throw Error("plugin " + name + " did not return JSON");
+            if (out.is_object() && out.value("jsonrpc", "") == "2.0" && !out.contains("id") &&
+                out.contains("method")) {
+                if (frame >= 1024) throw Error("daemon " + name + " emitted too many notifications");
+                continue;
+            }
+            break;
+        }
         item.busy = false;
         item.last = Clock::now();
         if (!rpc || result.status != "ok") item.daemon.reset();
         if (result.status != "ok") return result;
         if (result.details.value("stdout_truncated", false))
             throw Error("plugin " + name + " response too large");
-        auto out = Json::parse(result.content, nullptr, false);
-        if (out.is_discarded()) throw Error("plugin " + name + " did not return JSON");
-        if (rpc) {
-            if (!out.is_object() || out.value("jsonrpc", "") != "2.0" || out.at("id") != serial_)
+        if (!rpc) {
+            out = Json::parse(result.content, nullptr, false);
+            if (out.is_discarded()) throw Error("plugin " + name + " did not return JSON");
+        } else {
+            if (!out.is_object() || out.value("jsonrpc", "") != "2.0" || !out.contains("id") ||
+                out.at("id") != serial_)
                 throw Error("unexpected daemon response");
             if (out.contains("error")) throw Error("daemon " + name + ": " + dump(out.at("error")));
+            if (!out.contains("result")) throw Error("daemon " + name + " missing result");
             out = Json(out.at("result"));
         }
         result.content = dump(out);
