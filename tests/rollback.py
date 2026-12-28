@@ -1,5 +1,6 @@
 """Ownership and commit boundaries for file changes made by the real CLI."""
 import json
+import os
 import subprocess
 import unittest
 
@@ -108,18 +109,26 @@ class Rollback(CLI):
         self.sequence(create("base"), answer(text="done"), create("late"), answer(text="review"))
         self.cli("--name", "base", "init")
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
-        # Only this file is above the process limit. Object, intent, workspace
-        # and session writes succeed, but the final journal append gets EFBIG.
-        journal.write_bytes(b" " * (512 * 1024) + journal.read_bytes())
-        p = subprocess.run(["/bin/sh", "-c", 'trap "" XFSZ; ulimit -f 256 || exit 2; exec "$@"',
-                            "sh", BIN, "--name", "dev", "change"],
-                           cwd=self.root, env=self.env, capture_output=True, timeout=10)
-        self.assertEqual(p.returncode, 1, p.stderr)
+        # Reading the offset succeeds, but the append after replacement must fail.
+        # macOS can allow O_APPEND on a file already above RLIMIT_FSIZE.
+        journal.chmod(0o400)
+        if os.access(journal, os.W_OK):
+            # A privileged Linux test process can still write read-only files.
+            journal.write_bytes(b" " * (512 * 1024) + journal.read_bytes())
+            p = subprocess.run(["/bin/sh", "-c", 'trap "" XFSZ; ulimit -f 256 || exit 2; exec "$@"',
+                                "sh", BIN, "--name", "dev", "change"],
+                               cwd=self.root, env=self.env, capture_output=True, timeout=10)
+            self.assertEqual(p.returncode, 1, p.stderr)
+        else:
+            self.cli("--name", "dev", "change", code=1)
+        journal.chmod(0o600)
         self.assertEqual((self.root / "late").read_text(), "late")
         result, = [e["payload"] for e in self.events("dev") if e["type"] == "tool_result"]
         self.assertEqual(result["status"], "error")
         self.assertTrue(result["changed"], result)
         self.assertIn("pending", result["content"])
+        self.assertEqual(len(journal.read_bytes().splitlines()), 1)
+        self.assertTrue(journal.with_name("file_journal.pending").is_file())
         for _ in range(2):
             self.assertEqual([r["path"] for r in self.journal()], ["base", "late"])
         self.cli("rollback", "dev")
