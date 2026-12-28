@@ -66,9 +66,8 @@ Json audit_body(const ModelProfile& auditor, const Json& request) {
          {"available", Json::array()},
          {"protocol",
           auditor.protocol == ProtocolKind::AnthropicMessages ? "anthropic" : "responses"},
-         {"model", auditor.model},
-         {"extra", auditor.extra},
-         {"wire", auditor.wire()}}};
+         {"model", auditor.model}}};
+    events.back().update(auditor.request_options());
     auto body = request_body(events, 2);
     body.erase("tools");
     return body;

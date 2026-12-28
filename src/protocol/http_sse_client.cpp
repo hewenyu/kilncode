@@ -204,8 +204,10 @@ Json http_get_json(const std::string& url,
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (status < 200 || status >= 300) {
         auto detail = redact_many(std::move(buf.data), "", secret_values);
-        throw Error("connector discovery HTTP " + std::to_string(status) + " " +
-                    clip(trim(detail), 480));
+        auto message = "connector discovery HTTP " + std::to_string(status) + " " +
+                       clip(trim(detail), 480);
+        if (status == 429 || status >= 500) throw TransportError(message);
+        throw Error(message);
     }
     auto parsed = Json::parse(buf.data, nullptr, false);
     if (parsed.is_discarded()) throw Error("connector discovery did not return valid JSON");

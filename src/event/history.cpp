@@ -230,12 +230,15 @@ int history(const Settings& cfg, const Options& opt) {
             auto& p = e.at("payload");
             if (type == "user_input") prompt = field(p, "text");
             if (type == "model_request") ++step;
-            if (type == "assistant_output") {
+            bool audit = type == "audit_decision" && p.value("source", "") == "model" &&
+                         p.contains("usage") && !p.at("usage").empty();
+            if (type == "assistant_output" || audit) {
                 auto key = field(e, "profile") + " / " +
                            (e.at("reasoning_level").is_null() ? "-" : field(e, "reasoning_level"));
                 if (!usage.contains(key)) usage[key] = Json::object();
                 auto& row = usage[key];
                 count(row, "responses");
+                if (audit) count(row, "audit_responses");
                 for (auto k : {"input", "output", "reasoning", "cached"})
                     count(row, k, e.at("token_usage").value(k, 0LL));
             }

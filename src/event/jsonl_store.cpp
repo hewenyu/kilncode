@@ -104,11 +104,9 @@ void Log::setup(const std::string& instructions, const Json& tools) {
 
 Json Log::request() {
     auto m = cfg_.active(role_);
-    Json payload = {{"extra", m.extra},
-                    {"wire", m.wire()},
-                    {"context_limit", m.context_limit},
-                    {"compact_ratio", m.compact_ratio}};
-    if (m.max_output_tokens) payload["max_output_tokens"] = *m.max_output_tokens;
+    auto payload = m.request_options();
+    payload["context_limit"] = m.context_limit;
+    payload["compact_ratio"] = m.compact_ratio;
     append("model_request", std::move(payload));
     return compile_request(events_, seq() - 1);
 }
@@ -119,9 +117,6 @@ Json compile_request(const Json& events, size_t index) {
     const auto req_profile = request.value("profile", std::string{});
     const auto anthropic = origin == "anthropic_messages";
     const auto req_wire = request.at("payload").value("wire", Json::object());
-    bool thinking_disabled = anthropic && req_wire.contains("thinking") &&
-                             req_wire["thinking"].is_object() &&
-                             req_wire["thinking"].value("type", "") == "disabled";
     size_t start = 0, setup = 0;
     for (size_t pos = index; pos-- > 0;) {
         const auto& event = events.at(pos);
@@ -170,7 +165,7 @@ Json compile_request(const Json& events, size_t index) {
                                  {"protocol_origin", event.at("protocol_origin")}});
             bool same_profile = req_profile.empty() || event.value("profile", "") == req_profile;
             if (event.contains("provider_opaque") && event.at("protocol_origin") == origin &&
-                same_profile && !thinking_disabled)
+                same_profile)
                 projected.back()["provider_opaque"] = event.at("provider_opaque");
         } else if (type == "tool_call") {
             auto raw = p.at("call_id").get<std::string>();

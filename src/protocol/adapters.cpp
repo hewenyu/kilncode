@@ -11,6 +11,20 @@ Json request_body(const Events& events, size_t request_index) {
     const auto& header = events.at(setup);
     const auto& req = events.at(request_index);
     const bool anthropic = req.at("protocol") == "anthropic";
+    auto options = req.value("extra", Json::object());
+    auto minimum = options.value("min_output_tokens", 4096);
+    if (minimum < 1 || minimum > 100000000) throw Error("invalid min_output_tokens");
+    options.erase("min_output_tokens");
+    if (req.contains("wire")) options.merge_patch(req.at("wire"));
+    // An unspecified setting preserves provider defaults and permits same-profile replay.
+    bool reasoning_active = false, reasoning_disabled = false;
+    auto mode = options.find(anthropic ? "thinking" : "reasoning");
+    if (mode != options.end() && mode->is_object()) {
+        auto value = mode->value(anthropic ? "type" : "effort", "");
+        reasoning_disabled = value == (anthropic ? "disabled" : "none");
+        reasoning_active = anthropic ? value == "enabled" || value == "adaptive"
+                                     : !reasoning_disabled;
+    }
     auto tools = Json::array();
     for (auto spec : header.at("tools")) {
         if (req.contains("available")) {
@@ -37,7 +51,7 @@ Json request_body(const Events& events, size_t request_index) {
         const auto& event = events[i];
         auto type = event.at("type").get<std::string>();
         if (type == "user" || type == "assistant") {
-            if (type == "assistant" && event.contains("provider_opaque")) {
+            if (type == "assistant" && !reasoning_disabled && event.contains("provider_opaque")) {
                 const auto origin = anthropic ? "anthropic_messages" : "openai_responses";
                 if (event.value("protocol_origin", "") == origin)
                     for (const auto& item : event.at("provider_opaque")) {
@@ -102,46 +116,38 @@ Json request_body(const Events& events, size_t request_index) {
     body[anthropic ? "system" : "instructions"] =
         header.at("instructions").get<std::string>() + req.value("mode", "");
     body[anthropic ? "messages" : "input"] = std::move(messages);
-    auto extra = req.value("extra", Json::object());
-    auto minimum = extra.value("min_output_tokens", 4096);
-    if (minimum < 1 || minimum > 100000000) throw Error("invalid min_output_tokens");
-    extra.erase("min_output_tokens");
     auto max_key = anthropic ? "max_tokens" : "max_output_tokens";
-    Json patch = extra;
-    if (req.contains("wire") && req.at("wire").is_object()) patch.merge_patch(req.at("wire"));
-    bool reasoning_active = false;
-    if (!anthropic && patch.contains("reasoning") && patch.at("reasoning").is_object())
-        reasoning_active = patch.at("reasoning").value("effort", "") != "none";
-    if (anthropic && patch.contains("thinking") && patch.at("thinking").is_object()) {
-        auto ttype = patch.at("thinking").value("type", "");
-        reasoning_active = (ttype == "enabled" || ttype == "adaptive");
-    }
     int64_t default_ceiling = reasoning_active ? 16384LL : 8192LL;
     if (req.contains("max_output_tokens") && req.at("max_output_tokens").is_number_integer()) {
         default_ceiling = req.at("max_output_tokens").get<int64_t>();
     }
     body[max_key] = default_ceiling;
-    body.merge_patch(extra);
-    if (req.contains("wire")) body.merge_patch(req.at("wire"));
+    body.merge_patch(options);
     if (!body.contains(max_key) || !body.at(max_key).is_number_integer())
         body[max_key] = default_ceiling;
-    if (anthropic && body.contains("thinking") && body.at("thinking").is_object()) {
+    if (anthropic && reasoning_active) {
+        body.erase("temperature");
+        body.erase("top_p");
+        body.erase("top_k");
         const auto& thinking = body.at("thinking");
-        auto ttype = thinking.value("type", "");
-        if (ttype == "enabled" || ttype == "adaptive") {
-            body.erase("temperature");
-            body.erase("top_p");
-            body.erase("top_k");
-            if (ttype == "enabled" && thinking.contains("budget_tokens")) {
-                int64_t budget = thinking.at("budget_tokens");
-                if (budget < 1 || budget > 100000000) throw Error("invalid budget_tokens");
-                body["max_tokens"] =
-                    std::max<int64_t>(body.value("max_tokens", default_ceiling), budget + minimum);
-            }
+        if (thinking.at("type") == "enabled" && thinking.contains("budget_tokens")) {
+            int64_t budget = thinking.at("budget_tokens");
+            if (budget < 1 || budget > 100000000) throw Error("invalid budget_tokens");
+            body["max_tokens"] =
+                std::max<int64_t>(body.value("max_tokens", default_ceiling), budget + minimum);
         }
     }
-    if (!anthropic && reasoning_active && !body.contains("include")) {
-        body["include"] = Json::array({"reasoning.encrypted_content"});
+    if (!anthropic && (reasoning_active || body.contains("include"))) {
+        auto include = body.value("include", Json::array());
+        if (!include.is_array()) throw Error("include must be an array of strings");
+        std::set<std::string> seen;
+        body["include"] = Json::array();
+        for (const auto& item : include) {
+            if (!item.is_string()) throw Error("include must be an array of strings");
+            if (seen.insert(item.get<std::string>()).second) body["include"].push_back(item);
+        }
+        if (reasoning_active && !seen.contains("reasoning.encrypted_content"))
+            body["include"].push_back("reasoning.encrypted_content");
     }
     body["model"] = req.at("model");
     body["stream"] = true;
