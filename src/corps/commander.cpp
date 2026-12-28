@@ -18,16 +18,20 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
     : cfg_(std::move(cfg)), opt_(std::move(opt)), unit_(std::move(unit)),
       role_(unit_.active() ? RoleKind::Executor : RoleKind::Commander),
       actor_(unit_.active() ? unit_.actor : opt_.id), ownership_(std::move(ownership)),
-      files_(cfg_, actor_), plugins_(cfg_),
+      files_(cfg_, actor_, opt_.session_id), plugins_(cfg_),
       approvals_(cfg_, opt_.id, actor_, unit_.channel, terminal_approval_hooks(opt_.headless)),
       gate_(cfg_, files_, plugins_, opt_.id, actor_, approvals_), tools_(*this), scheduler_(*this) {
     interactive_ = !unit_.active() && !opt_.headless && opt_.prompt.empty() && isatty(STDIN_FILENO);
     auto& p = cfg_.paths;
     auto path = unit_.active() ? p.sessions / (opt_.id + ".sub") / unit_file(actor_)
                                : p.sessions / (opt_.id + ".jsonl");
-    if (opt_.resume)
+    if (opt_.resume) {
         meta_ = load_json(p.meta(opt_.id));
-    else
+        if (meta_.empty() || meta_.value("session_id", "") != opt_.session_id)
+            throw Error("session changed before resume: " + opt_.id);
+        // Legacy sessions have no trusted key for old journal rows.
+        if (opt_.session_id.empty()) files_.session_id = opt_.session_id = new_id();
+    } else
         meta_ = Json::object();
     plugins_.reload();
     log_ = std::make_unique<Log>(cfg_, opt_.id, actor_, path, opt_.resume, role_);
@@ -44,6 +48,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
             {{"pid", getpid()},
              {"online", true},
              {"corps_id", opt_.id},
+             {"session_id", opt_.session_id},
              {"root", p.root.string()},
              {"socket", p.socket(opt_.id).string()},
              {"permission_mode", cfg_.mode()},
@@ -61,6 +66,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit)
     if (opt_.resume) log_->repair();
     log_->append("session_meta", {{"kind", opt_.resume ? "resume" : "open"},
                                   {"schema", 1},
+                                  {"session_id", opt_.session_id},
                                   {"root", p.root.string()},
                                   {"permission_mode", cfg_.mode()},
                                   {"role", unit_.active() ? "executor" : "commander"},
@@ -364,6 +370,7 @@ int start(Settings cfg, Options options) {
     if (options.id.empty()) options.id = next_id(cfg.paths);
     check_id(options.id);
     if (!options.resume) {
+        options.session_id = new_id();
         for (auto& row : discover(cfg.paths)) {
             if (row.at("corps_id") == options.id)
                 throw Error("corps ID already assigned; use kilncode resume " + options.id);

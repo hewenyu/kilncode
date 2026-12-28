@@ -90,8 +90,8 @@ struct Settings {
 };
 
 struct Options {
-    std::string id, commander, executor, commander_effort, executor_effort, permission, prompt,
-        command;
+    std::string id, session_id, commander, executor, commander_effort, executor_effort, permission,
+        prompt, command;
     bool resume = false, headless = false, swarm = false, json = false;
     int steps = 32, port = 0, step = 0;
     std::vector<std::string> args;

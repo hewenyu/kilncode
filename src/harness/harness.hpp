@@ -50,10 +50,11 @@ class Harness {
     void remember_seen(const std::string& path, Version v);
     void forget_seen(const std::string& path);
     Version snapshot(const std::string& path, bool text_only) const;
-    Changes scan(const Changes* prev = nullptr) const;
+    Changes scan(std::map<fs::path, bool>& nonfiles, const Changes* prev = nullptr) const;
+    Json prepare(const std::string& path, const Version& before, const Version& after,
+                 const std::string& via) const;
     void journal(const std::string& path, const Version& before, const Version& after,
-                 const std::string& via, uint64_t rolled_back_turn = 0,
-                 const std::string& rolled_back_owner = {});
+                 const std::string& via);
     std::string conflict(const std::string& path, const Version& before,
                          const Version& after) const;
     Result replace(const std::string& path, const Version& before, const Version& after,
@@ -61,10 +62,11 @@ class Harness {
                    const std::string& rolled_back_owner = {});
 
   public:
+    std::string session_id;
     uint64_t turn_id = 0;
     Pump pump;
     Mutation mutation;
-    explicit Harness(const Settings& cfg, std::string actor);
+    Harness(const Settings& cfg, std::string actor, std::string session = {});
     std::string instructions() const { return files_.instructions(); }
     std::string checked(const std::string& path) const;
     std::string read(const Json& args);

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <sstream>
+#include <sys/file.h>
 
 namespace kilncode {
 Json session_files(const Paths& paths) {
@@ -100,6 +101,16 @@ std::string field(const Json& row, const char* key) {
 void count(Json& obj, const std::string& key, int64_t by = 1) {
     obj[key] = obj.value(key, 0LL) + by;
 }
+void remove_log(const fs::path& path) {
+    auto dir = path.parent_path();
+    if (!fs::exists(dir)) return;
+    auto prefix = path.filename().string() + ".";
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        auto name = entry.path().filename().string();
+        if (name.starts_with(prefix) && name.ends_with(".partial")) fs::remove(entry.path());
+    }
+    fs::remove(path);
+}
 }
 int history(const Settings& cfg, const Options& opt) {
     const auto& cmd = opt.command;
@@ -107,41 +118,30 @@ int history(const Settings& cfg, const Options& opt) {
     auto id = args.empty() ? std::string{} : args.front();
     if (cmd == "clean") {
         if (args.size() > 1) throw Error("use kilncode clean [corps_id]");
-        auto rows = discover(cfg.paths, false);
-        std::vector<std::string> targets;
-        if (!id.empty()) {
-            check_id(id);
-            bool found = false;
-            for (const auto& row : rows) {
-                if (row.at("corps_id") != id) continue;
-                found = true;
-                if (row.value("online", false)) throw Error("cannot clean an online corps: " + id);
-                targets.push_back(id);
-            }
-            if (!found) throw Error("unknown corps: " + id);
-        } else {
-            for (const auto& row : rows)
-                if (!row.value("online", false)) targets.push_back(row.at("corps_id"));
-        }
+        if (!id.empty()) check_id(id);
         Json removed = Json::array();
-        for (const auto& cid : targets) {
-            std::error_code ec;
-            for (const char* ext : {".meta.json", ".lock", ".sock", ".inbox.jsonl",
-                                    ".whitelist.json", ".policy.lock"})
-                fs::remove(cfg.paths.run / (cid + ext), ec);
-            auto sess = cfg.paths.sessions / (cid + ".jsonl");
-            fs::remove(sess, ec);
-            if (fs::exists(cfg.paths.sessions)) {
-                auto prefix = cid + ".jsonl.";
-                for (const auto& entry : fs::directory_iterator(cfg.paths.sessions, ec)) {
-                    auto fname = entry.path().filename().string();
-                    if (fname.starts_with(prefix) && fname.ends_with(".partial"))
-                        fs::remove(entry.path(), ec);
+        const auto& paths = cfg.paths;
+        if (fs::is_directory(paths.run)) {
+            // Match start()'s lock order. No name can be reused between discovery and removal.
+            auto names = lock_file(paths.home / "workspaces" / ".names.lock", LOCK_EX);
+            for (const auto& row : discover(paths, false)) {
+                auto cid = row.at("corps_id").get<std::string>();
+                if (!id.empty() && cid != id) continue;
+                auto owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
+                if (!owner || row.value("online", false)) {
+                    if (!id.empty()) throw Error("cannot clean an online corps: " + id);
+                    continue;
                 }
+                // Never unlink the lock inode. Keep the discovery record until cleanup succeeds.
+                for (const char* ext : {".sock", ".whitelist.json", ".policy.lock"})
+                    fs::remove(paths.run / (cid + ext));
+                remove_log(paths.run / (cid + ".inbox.jsonl"));
+                fs::remove_all(paths.sessions / (cid + ".sub"));
+                remove_log(paths.sessions / (cid + ".jsonl"));
+                if (fs::remove(paths.meta(cid))) removed.push_back(cid);
             }
-            fs::remove_all(cfg.paths.sessions / (cid + ".sub"), ec);
-            removed.push_back(cid);
         }
+        if (!id.empty() && removed.empty()) throw Error("unknown corps: " + id);
         if (opt.json)
             print({{"cleaned", removed}}, true);
         else
@@ -170,6 +170,8 @@ int history(const Settings& cfg, const Options& opt) {
             if (!turn) throw Error("invalid turn ID");
         }
         cfg.paths.init();
+        // Keep the selected session stable until all target files are checked and restored.
+        auto names = lock_file(cfg.paths.home / "workspaces" / ".names.lock", LOCK_SH);
         Harness h(cfg, "operator");
         h.turn_id = static_cast<uint64_t>(now_ms());
         std::cout << h.rollback(id, turn).content << "\n";
