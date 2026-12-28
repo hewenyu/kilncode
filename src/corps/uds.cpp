@@ -586,9 +586,11 @@ void Server::tick(const std::function<Json(const Json&)>& handle) {
             }
             flush(c);
             if (c.subscribed && c.eof_in) {
-                // EOF alone is also a legal SHUT_WR from a read-only listener.
-                pollfd fd{c.fd.get(), 0, 0};
-                if (poll(&fd, 1, 0) > 0 && (fd.revents & (POLLHUP | POLLERR | POLLNVAL)))
+                // A subscriber may shut down only its write half. Probe the remaining
+                // direction without emitting a frame. Darwin does not report a hangup
+                // for a poll with no requested events.
+                if (::send(c.fd.get(), "", 0, 0) < 0 && errno != EINTR &&
+                    errno != EAGAIN && errno != EWOULDBLOCK)
                     c.dead = true;
             }
             if (!c.subscribed && c.eof_in && c.output.empty()) c.dead = true;

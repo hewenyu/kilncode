@@ -190,21 +190,41 @@ void recover_pending(const Paths& paths) {
     const auto journal = paths.space / "file_journal.jsonl";
     if (complete_lines_size(journal) < offset) throw Error("pending journal prefix is missing");
     const auto staged = paths.space / "file_journal.pending.objects";
-    if (intent.contains("scan_changes")) {
+    const auto batch = paths.space / "file_journal.pending.jsonl";
+    std::set<std::string> staged_hashes;
+    if (intent.contains("scan_count")) {
         // Scans record observations of completed writes, never unexecuted intents.
-        const auto& changes = intent.at("scan_changes");
-        auto committed = lines(journal, offset, changes.size());
-        for (size_t i = 0; i < committed.size(); ++i)
-            if (committed[i] != changes.at(i)) throw Error("pending scan prefix mismatch");
-        for (const auto& [hash, _] : intent.at("objects").items()) {
-            if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != hash.npos)
-                throw Error("invalid pending archive hash");
-            Version v{hash, slurp(staged / hash)};
-            if (sha256(v.text) != hash) throw Error("damaged pending archive");
-            keep(paths.space / "objects", v);
+        // Read bounded batches so neither the JSON object cap nor memory usage
+        // depends on the total number of scanned changes.
+        auto remaining = intent.at("scan_count").get<size_t>();
+        uint64_t cursor = 0;
+        bool appending = false;
+        while (remaining) {
+            auto changes = lines(batch, cursor, std::min<size_t>(remaining, 64));
+            if (changes.empty()) throw Error("pending scan is incomplete");
+            auto committed = appending ? Json::array() : lines(journal, offset, changes.size());
+            for (size_t i = 0; i < changes.size(); ++i) {
+                auto& row = changes[i];
+                if (row.erase("staged_objects")) {
+                    for (auto key : {"before_hash", "after_hash"}) {
+                        auto hash = row.at(key).get<std::string>();
+                        if (hash.empty() || !staged_hashes.insert(hash).second) continue;
+                        if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != hash.npos)
+                            throw Error("invalid pending archive hash");
+                        Version v{hash, slurp(staged / hash)};
+                        if (sha256(v.text) != hash) throw Error("damaged pending archive");
+                        keep(paths.space / "objects", v);
+                    }
+                }
+                if (i < committed.size()) {
+                    if (committed[i] != row) throw Error("pending scan prefix mismatch");
+                } else {
+                    appending = true;
+                    append_line(journal, row, true);
+                }
+            }
+            remaining -= changes.size();
         }
-        for (size_t i = committed.size(); i < changes.size(); ++i)
-            append_line(journal, changes.at(i), true);
     } else {
         auto& row = intent.at("change");
         auto committed = lines(journal, offset, 1);
@@ -215,9 +235,11 @@ void recover_pending(const Paths& paths) {
         }
     }
     fs::remove(pending);
-    if (intent.contains("scan_changes") && !intent.at("objects").empty()) {
+    if (intent.contains("scan_count")) {
+        sync_parent(pending);
         std::error_code ec;
-        for (const auto& [hash, _] : intent.at("objects").items()) fs::remove(staged / hash, ec);
+        fs::remove(batch, ec);
+        for (const auto& hash : staged_hashes) fs::remove(staged / hash, ec);
         fs::remove(staged, ec);
     }
 }
@@ -408,7 +430,7 @@ std::string Harness::conflict(const std::string& path, const Version& a, const V
     auto history = lines(cfg_.paths.space / "file_journal.jsonl");
     std::string who = "external/unknown";
     for (auto it = history.rbegin(); it != history.rend(); ++it) {
-        if (it->at("path") != path) continue;
+        if (it->at("path") != path || it->contains("precedes_offset")) continue;
         if (it->at("after_hash") == b.hash) who = it->at("actor");
         break;
     }
@@ -723,11 +745,15 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
             if (!jlock) jlock = lock_file_uninterruptible(lock_path);
             PreserveSignals preserve;
             recover_pending(cfg_.paths);
-            auto concurrent_rows = lines(journal_path, journal_offset);
-            Json pending;
-            auto record = [&](const std::string& path, const Version& a, const Version& b) {
+            auto concurrent_rows = lines_with_offsets(journal_path, journal_offset);
+            Fd pending;
+            uint64_t pending_start = 0;
+            size_t deferred = 0;
+            auto record = [&](const std::string& path, const Version& a, const Version& b,
+                              uint64_t precedes = 0) {
                 if (a.hash != "unknown" && a.hash == b.hash && a.mode == b.mode) return;
                 auto row = prepare(path, a, b, name);
+                if (precedes) row["precedes_offset"] = precedes;
                 bool archived = false;
                 try {
                     if (row.at("reversible").get<bool>()) {
@@ -735,18 +761,21 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
                         keep(cfg_.paths.space / "objects", b);
                     }
                     archived = true;
-                    if (pending.is_null()) {
+                    if (!pending) {
                         append_line(journal_path, row);
                         emitted.push_back(std::move(row));
                         return;
                     }
                 } catch (const std::exception& e) {
-                    if (pending.is_null()) {
+                    if (!pending) {
                         result = {"Files changed, journal pending at " + path + ": " + e.what() +
                                   ". Inspect changes and run kilncode journal --repair; do not repeat.",
                                   "error", true};
-                        pending = {{"offset", complete_lines_size(journal_path)},
-                                   {"scan_changes", Json::array()}, {"objects", Json::object()}};
+                        pending_start = complete_lines_size(journal_path);
+                        auto batch = cfg_.paths.space / "file_journal.pending.jsonl";
+                        pending = Fd(open(batch.c_str(), O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC |
+                                                            O_WRONLY, 0600));
+                        if (!pending) system_error("stage pending changes");
                     }
                 }
                 // A failed append must not reorder the rest of the batch. Save
@@ -754,13 +783,12 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
                 if (!archived) {
                     const auto staged = cfg_.paths.space / "file_journal.pending.objects";
                     private_dir(staged);
-                    for (auto* v : {&a, &b}) {
-                        if (!v->present() || pending["objects"].contains(v->hash)) continue;
-                        keep(staged, *v);
-                        pending["objects"][v->hash] = true;
-                    }
+                    keep(staged, a);
+                    keep(staged, b);
+                    row["staged_objects"] = true;
                 }
-                pending["scan_changes"].push_back(std::move(row));
+                write_all(pending.get(), dump(row) + "\n");
+                ++deferred;
             };
             auto missing = [&](const std::string& key) {
                 Version v;
@@ -781,19 +809,20 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
             auto archived = [&](const State& v) {
                 return load_archived_version(cfg_.paths, v.first, v.second);
             };
-            for (const auto& row : concurrent_rows) {
+            for (const auto& [row, through] : concurrent_rows) {
                 if (row.value("unchanged", false)) continue;
                 auto key = row.at("path").get<std::string>();
                 if (has_skipped_component(key)) continue;
                 State prior{row.at("before_hash"), row.at("before_mode")};
                 auto prev = concurrent.find(key);
                 if (prev != concurrent.end()) {
-                    if (prev->second != prior) record(key, archived(prev->second), archived(prior));
+                    if (prev->second != prior)
+                        record(key, archived(prev->second), archived(prior), through);
                 } else {
                     auto first = before.extract(key);
                     const auto& old = first.empty() ? missing(key) : std::move(first.mapped());
                     if (old.hash != prior.first || old.mode != prior.second)
-                        record(key, old, archived(prior));
+                        record(key, old, archived(prior), through);
                 }
                 concurrent[key] = {row.at("after_hash"), row.at("after_mode")};
             }
@@ -819,8 +848,11 @@ Result Harness::track(const std::string& name, const std::function<Result()>& in
             for (const auto& [key, state] : concurrent)
                 if (!state.first.empty() && !after.contains(key))
                     record(key, archived(state), missing(key));
-            if (!pending.is_null())
-                atomic_json(cfg_.paths.space / "file_journal.pending", pending, true);
+            if (pending) {
+                if (fsync(pending.get()) < 0) system_error("sync pending changes");
+                atomic_json(cfg_.paths.space / "file_journal.pending",
+                            {{"offset", pending_start}, {"scan_count", deferred}}, true);
+            }
         } catch (const std::exception& e) {
             // The external operation ran. A failed post-scan cannot certify zero
             // writes. Still publish the committed prefix after releasing both locks.
@@ -892,49 +924,59 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
         if (session.empty() || (!session_id.empty() && session_id != session))
             throw Error("cannot verify session for " + owner + "; inspect kilncode journal --json");
         session_id = session;
-        auto rows = lines(cfg_.paths.space / "file_journal.jsonl");
+        uint64_t offset = 0;
+        auto rows = lines_with_offsets(cfg_.paths.space / "file_journal.jsonl", offset);
         // Walk backwards so a marker covers only *earlier* writes by its own
         // owner (and descendants). A worker never consumes its parent's edits.
         std::map<std::pair<uint64_t, std::string>, std::set<std::string>> undone;
         bool already_undone = false;
+        std::vector<std::pair<uint64_t, const Json*>> targets;
+        for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+            const auto& [row, through] = *it;
+            if (row.value("session_id", "") != session) continue;
+            auto raw_path = row.at("path").get<std::string>();
+            if (row.contains("rolled_back_turn")) {
+                auto target = row.at("rolled_back_turn").get<uint64_t>();
+                undone[{target, raw_path}].insert(row.at("rolled_back_owner").get<std::string>());
+                continue;
+            }
+            if (!belongs(row, owner, session)) continue;
+            auto candidate = row.at("turn_id").get<uint64_t>();
+            if (!candidate || (turn && candidate != turn)) continue;
+            auto done = undone.find({candidate, raw_path});
+            if (done != undone.end() &&
+                std::any_of(done->second.begin(), done->second.end(),
+                            [&](const auto& who) { return belongs(row, who, session); })) {
+                already_undone = true;
+                continue;
+            }
+            if (!turn) turn = candidate;
+            // End offsets are unique. A late scan gap must replay immediately
+            // before the managed write whose before-image revealed that gap.
+            targets.emplace_back(row.value("precedes_offset", through + 1), &row);
+        }
+        std::sort(targets.begin(), targets.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
         struct Entry {
             std::string path;
             Version original;
             Version target;
         };
         std::map<std::string, Entry> entries;
-        for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
-            if (it->value("session_id", "") != session) continue;
-            auto raw_path = it->at("path").get<std::string>();
-            if (it->contains("rolled_back_turn")) {
-                auto target = it->at("rolled_back_turn").get<uint64_t>();
-                undone[{target, raw_path}].insert(it->at("rolled_back_owner").get<std::string>());
-                continue;
-            }
-            if (!belongs(*it, owner, session)) continue;
-            auto candidate = it->at("turn_id").get<uint64_t>();
-            if (!candidate || (turn && candidate != turn)) continue;
-            auto done = undone.find({candidate, raw_path});
-            if (done != undone.end() &&
-                std::any_of(done->second.begin(), done->second.end(),
-                            [&](const auto& who) { return belongs(*it, who, session); })) {
-                already_undone = true;
-                continue;
-            }
-            if (!turn) turn = candidate;
-            auto path = checked(raw_path);
-            if (!it->at("reversible").get<bool>()) throw Error("entry is not reversible: " + path);
+        for (const auto& [position, row] : targets) {
+            auto path = checked(row->at("path").get<std::string>());
+            if (!row->at("reversible").get<bool>()) throw Error("entry is not reversible: " + path);
             auto entry_it = entries.find(path);
             if (entry_it == entries.end()) {
                 auto snap = snapshot(path, true);
                 entry_it = entries.emplace(path, Entry{path, snap, snap}).first;
             }
             auto& current = entry_it->second.target;
-            if (it->at("after_hash") != current.hash || it->at("after_mode") != current.mode)
+            if (row->at("after_hash") != current.hash || row->at("after_mode") != current.mode)
                 throw Error("rollback CAS conflict: " + path + " was changed by another operation");
             Version version;
-            version.hash = it->at("before_hash");
-            version.mode = it->at("before_mode");
+            version.hash = row->at("before_hash");
+            version.mode = row->at("before_mode");
             if (version.present()) {
                 if (version.hash.size() != 64 ||
                     version.hash.find_first_not_of("0123456789abcdef") != version.hash.npos)
