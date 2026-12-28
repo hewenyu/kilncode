@@ -922,7 +922,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     const bool running = frame.running;
     auto& mentions = frame.mentions;
     Menu menu(slash_commands());
-    bool help = false, dismissed = running;
+    bool help = false, dismissed = running, cleared = false;
     Frame::Clock::time_point quit_until{};
     auto& [pasting, overflow, paste_cr, paste_room, paste] = paste_state_;
     std::string status, query;
@@ -947,8 +947,13 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     };
     auto clear_input = [&] {
         reset();
-        panel.clear();
-        std::cerr << "^C\n";
+        if (SessionScreen::current()) {
+            // A cancelled draft is editor state, not a transcript entry.
+            cleared = true;
+        } else {
+            panel.clear();
+            std::cerr << "^C\n";
+        }
     };
 
     auto cut = [&](size_t start, size_t end) {
@@ -971,7 +976,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     };
     auto draw = [&] {
         TerminalSize size;
-        panel.title = frame.tasks ? "任务" : running ? "回复" : help ? "快捷键" :
+        panel.title = cleared ? "^C  已清空草稿" : frame.tasks ? "任务" : running ? "回复" : help ? "快捷键" :
                       onboarding ? "首次连接" : slash() ? "命令" : mentions.visible ? "引用" : "输入";
         if (frame.tasks) {
             std::vector<std::string> rows;
@@ -1017,6 +1022,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 rest.remove_prefix(n);
             }
         }
+        if (cleared && !size.framed && size.rows > 2) rows.emplace_back("^C  已清空草稿");
         if (!frame.notice.empty() && int(rows.size()) + 2 < size.rows)
             rows.push_back(frame.notice);
         if ((!displaced_.text.empty() || (text.empty() && browsing_draft())) &&
@@ -1103,6 +1109,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         if (terminating || (running && interrupted)) return Input::Exit;
         if (quit_until != Frame::Clock::time_point{} && Frame::Clock::now() >= quit_until) {
             quit_until = {};
+            cleared = false;
             dirty = true;
         }
         if (interrupted) {
@@ -1139,7 +1146,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         if (!pasting && !frame.tasks) mentions.update(text, cursor_, root_, peers_);
         if (!slash()) query.clear();
         else if (query != text) menu.filter(query = text, true);
-        if (dirty) draw();
+        // Handle a second buffered Ctrl+C before writing more to a slow PTY.
+        if (dirty && (quit_until == Frame::Clock::time_point{} || !readable(0))) draw();
         dirty = false;
         if (running) {
             if (!budget-- || !readable(0)) return Input::Pending;
@@ -1212,6 +1220,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             continue;
         }
         quit_until = {};
+        cleared = false;
         if (pasting) {
             if (key == "\033[201~") {
                 pasting = false;

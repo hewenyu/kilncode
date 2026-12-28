@@ -387,6 +387,20 @@ class TerminalExit(CLI):
         os.write(w.master, b"\003\003")
         self.assertEqual(w.p.wait(timeout=2), 0)
 
+    def test_two_buffered_interrupts_leave_without_a_busy_frame(self):
+        # A small PTY can block again if clearing a draft first prints a
+        # transcript entry and repaints the entire workspace before exit.
+        w = self.window("shortexit")
+        os.write(w.master, b"draft")
+        w.expect("shortexit › draft")
+        w.expect("\033[?25h")
+        os.write(w.master, b"\003\003")
+        frames = w.expect("\033[?1049l")
+        self.assertNotIn("正在处理", frames)
+        self.assertNotIn("输入任务", frames)
+        self.assertEqual(w.p.wait(timeout=2), 0)
+        self.assertFalse(self.api.requests)
+
     def test_resize_during_a_blocked_write_does_not_disable_future_redraws(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, slave)
