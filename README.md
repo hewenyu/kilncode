@@ -80,50 +80,51 @@ cmake --install build --prefix "$HOME/.local" --strip
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-On macOS, Xcode Command Line Tools and CMake (`brew install cmake ninja`) are enough—no Homebrew OpenSSL or `nlohmann-json` needed. SHA-256 uses Apple's system CommonCrypto, and CMake automatically fetches hash-pinned `nlohmann/json`, FTXUI, and cpp-httplib when system headers are absent. Python is only required for tests and Python plugins; the embedded web UI compiles directly into the binary.
+On macOS, Xcode Command Line Tools and CMake (`brew install cmake ninja`) are enough—no Homebrew OpenSSL or `nlohmann-json` needed. SHA-256 uses Apple's system CommonCrypto, and CMake automatically fetches hash-pinned `nlohmann/json`, FTXUI, libyaml and cpp-httplib when system headers are absent. Python is only required for tests and Python plugins; the embedded web UI compiles directly into the binary.
 
 ## Quick Start
 
-By default KilnCode uses `https://2api.i6dc.com` and `deepseek-v4.1-flash`. It reads `KILNCODE_API_KEY` first; fallback to `ANTHROPIC_AUTH_TOKEN` applies only when an endpoint or auth config is explicitly set via `KILNCODE_BASE_URL` / `KILN_BASE_URL` or `~/.kilncode/config.json`. Custom endpoints, auth headers/query parameters, and Fly.io Sprite Connectors are documented in [Configuration & Auth](docs/configuration.md) and [defaults.json](config/defaults.json).
+KilnCode starts with an empty provider list. In a trusted project directory, run `kilncode --name dev --mode auto` and press Enter to set up your first connection. You can reopen the wizard with `/provider`.
 
-Run the following inside a trusted project directory (using hidden input so your key stays out of shell history):
+1. Enter the provider's base URL. Check the destination before pasting your key into the masked field. The wizard uses the key to request a list of models. If the provider has no model catalog, enter the model ID manually.
+2. Choose the main model and reasoning effort. Executors can use the same model or a separate one.
+3. Choose the context window and automatic compaction threshold, then review and confirm. You can use the key for this session only. Saving it locally places the key in plaintext in `~/.kilncode/config.yaml` with file mode `0600`.
+
+**Upgrading**
+
+KilnCode leaves the old `config.json` untouched and does not import it. Use the wizard or follow the [YAML configuration guide](docs/configuration.md). Set `KILNCODE_HOME` to use a different state directory.
+
+**Permissions**
+
+The default `full` mode runs commands, file writes and peer instructions directly. In `auto` mode, actions outside the whitelist go to an independent auditor model. If it rejects the action or is unavailable, KilnCode asks for human approval. Both modes run with your OS user privileges.
+
+### Configure from the command line
+
+To keep credentials in the environment, set `TEAM_API_KEY` in your shell and pass its name to `--api-key-env`. Replace the example URL and model ID with your provider's values. The first provider sets the default profile for the commander, executors and auditor.
 
 ```sh
-read -rs KILNCODE_API_KEY
-export KILNCODE_API_KEY
+kilncode provider add team --base-url https://api.example.com/v1 \
+  --model team-model --api-key-env TEAM_API_KEY --protocol responses
 kilncode models
-kilncode --name dev --mode auto
+kilncode --provider team --model team-model --mode auto "Review recent changes"
 ```
 
-**When `--mode` is omitted, KilnCode defaults to `full`**, executing file writes, shell commands, and peer instructions directly. In `auto` mode, actions outside the whitelist go to an independent auditor model and fall back to interactive approval if rejected or unavailable. Both modes run with your current OS user privileges—only run KilnCode in trusted workspaces and keep credentials in environment variables, never in configs or prompts.
-
-Type tasks directly in the TUI, or invoke one-shot runs from the command line:
-
-```sh
-kilncode --commander flash-messages --commander-effort high \
-  --executor flash --executor-effort low "Inspect recent edits and run the relevant tests"
-kilncode ls --all
-kilncode resume dev
-```
+For Anthropic Messages, use `--protocol messages`. If the model supports it, add `--effort high` or `-c model_reasoning_effort=high` for a one-run override.
 
 ### Work in the terminal
 
-When the key is missing, choose `/login`, `/provider` or `/model` with ↑↓ and Enter. Esc dismisses the menu. For a custom gateway, start with `/provider`. Check the full destination shown by `/login` before pasting into its masked field. The key applies only to that commander profile until the process exits. Executors and the auditor still use their configured environment variables.
+Type `/` to open the command list and keep typing to filter. Use ↑↓ to select, Tab to complete, Enter to confirm and Esc to go back. The footer shows your model, reasoning effort, directory, estimated context remaining and the last response’s input cache hit rate. A cache value of `--` means no measurement is available for this profile. Narrow terminals show fewer fields.
 
-Type `/` to open the command list. Keep typing to filter, move with ↑ and ↓, complete with Tab, confirm with Enter and go back with Esc. Start with `/provider` to choose a provider, model and supported reasoning level. `/model` and `/effort` skip straight to the relevant step. The footer shows your model, effort, working directory and estimated context remaining.
+| Action | Keys and commands |
+| --- | --- |
+| Configure your session | `/provider` manages connections and keys. `/model` selects a model and effort by role. `/window` sets the context window and compaction threshold. Apply changes to this session or save defaults. |
+| Mention files or peers | Type `@` and part of a name. Use ←→ to filter, ↑↓ to select and Tab or Enter to insert. Files insert a relative path. A line starting with `@name instruction` sends work to that peer. |
+| Edit a draft | Press `?` on an empty prompt or Ctrl+G while editing for shortcuts. Alt+Enter inserts a line. Long pastes collapse to a line count. Ctrl+R searches history, Ctrl+W cuts a word and Ctrl+Y restores it. |
+| Queue a follow-up | Type during a response and press Tab to queue. Shift+← or Alt+↑ recalls the most recent item for editing. Cancellation, failure or a route change pauses automatic sending. |
+| Manage a running request | Esc interrupts it. Ctrl+C with an empty prompt opens a menu to cancel, continue in the background or exit. Backgrounding is unavailable while messages are queued. Ctrl+C with a draft interrupts the request and keeps the draft. |
+| Leave an idle session | **Press Ctrl+C twice**, or press Ctrl+D on an empty prompt. With a draft, the first Ctrl+C clears it. Exact lines `/exit`, `/quit`, `exit`, `quit`, `exit()` and `quit()` also exit locally. |
 
-Press `?` on an empty prompt or Ctrl+G while editing to see shortcuts. Alt+Enter adds a line. Long bracketed pastes fold into a line count. Sending expands the original text.
-
-```sh
-kilncode --provider flash -m flash --effort high
-kilncode -p flash-messages -c model_reasoning_effort=high
-```
-
-Press Ctrl+R to search input history and Enter to edit a match. Ctrl+W cuts a word and Ctrl+Y restores it. During a response you can draft the next message. Press Enter after the request ends to send it. Esc or Ctrl+C interrupts the model request and keeps the next draft. During tool execution, Ctrl+C requests cancellation.
-
-On an empty prompt, press **Ctrl+C** or Ctrl+D to exit. With a draft, Ctrl+C clears it first. Exact lines `/exit`, `/quit`, `exit`, `quit`, `exit()` and `quit()` also exit locally. To return later, run the displayed `kilncode resume <name>` command.
-
-The new-provider entry in `/provider` and `kilncode provider add` save a global profile. In the picker, choose “保存并使用” to activate it for this session. Explicit project candidate lists still apply. Supply the environment variable **name** only. [Configuration and provider setup](docs/configuration.md) covers protocols and candidate lists.
+Use `kilncode ls --all` to inspect sessions. Once `dev` is offline, run `kilncode resume dev` to continue. See [terminal controls](docs/control.md) for more.
 
 ## Multi-Corps & Parallel Waves
 
@@ -163,17 +164,7 @@ Open the printed loopback URL (which contains a per-run token—do not share it)
 
 ## Models, Reasoning & Plugins
 
-`flash` uses OpenAI Responses and `flash-messages` uses Anthropic Messages. Each profile declares only the reasoning levels supported upstream, including custom labels, locked single-level profiles, or profiles with no reasoning payload:
-
-```text
-/models
-/effort commander
-/use commander flash-messages max
-/effort executor low
-/compact
-```
-
-Switching profiles preserves a matching level ID or selects the target profile's default.
+Use `/models` to inspect candidates for both roles, `/effort commander` to see the main model’s reasoning levels and `/compact` to compact the context manually. Each profile can define its own levels or use provider defaults.
 
 Mine repeated shell commands from commander and executor history and turn them into personal plugins:
 
@@ -206,7 +197,7 @@ Detailed guides under `docs/` are currently maintained in Chinese:
 | Topic | Document |
 | --- | --- |
 | Implementation boundaries, storage & testing | [Architecture & Testing](docs/architecture.md) |
-| Model profiles, reasoning levels, auth & permissions | [Configuration & Auth](docs/configuration.md) · [Built-in Defaults](config/defaults.json) |
+| Model profiles, reasoning levels, auth & permissions | [Configuration & Auth](docs/configuration.md) |
 | Local UDS RPC, streaming events & dashboard API | [Control Plane](docs/control.md) |
 | Writing tools, hooks, presets & forging plugins | [Plugins & Hooks](docs/plugins.md) |
 | Original v1 product specification | [Requirements](docs/requirements.md) |

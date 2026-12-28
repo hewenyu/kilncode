@@ -63,7 +63,7 @@ kilncode 采用严格的**两级分形架构**：对外是多个平级自治的�
   1. 单次派生指定或 `preset` 模板绑定（限用户配置的候选列表内）
   2. TUI / 图形界面运行时手动热切换（`/use`、`/effort` 或下拉框点选）
   3. CLI 启动参数指定（`kilncode --commander {p1} --commander-effort {lv1} --executor {p2} --executor-effort {lv2}`）
-  4. 配置文件默认项（仓库级 `.kilncode/config.json` 覆盖全局 `~/.kilncode/config.json`）
+  4. 配置文件默认项（仓库级 `.kilncode/config.yaml` 覆盖全局 `~/.kilncode/config.yaml`）
 - **跨协议热切换兼容**：同一会话切换至另一协议的模型时，引擎从 Canonical Events 重建上下文，自动跳过不兼容的 `provider_opaque` 字段、规范化 `tool_call_id`，并按目标协议实时重编译全部工具 Schema。
 - **5 次重连重试 + Fail-Stop（不做自动 Fallback）**：
   - 遇到断流、超时、HTTP 429 或 5xx 异常时，按指数退避最多重试 **5 次**。
@@ -229,7 +229,7 @@ kilncode/
 
 ```text
 ~/.kilncode/
-├── config.json                        # 全局配置（Profiles、思考等级表、候选池、风控模型、白名单）
+├── config.yaml                        # 全局配置（Profiles、思考等级表、候选池、风控模型、白名单）
 ├── plugins/                           # 全局个人插件目录
 └── workspaces/
     └── {repo-sha256-16}/              # 按 git 根目录或工作区规范路径哈希隔离
@@ -253,7 +253,9 @@ kilncode/
 
 ## 5. 核心配置、数据协议与 C++20 接口规范
 
-### 5.1 配置文件格式（`~/.kilncode/config.json`）
+### 5.1 配置文件格式（`~/.kilncode/config.yaml`）
+
+首次启动没有预置模型。使用 `/provider` 创建自定义服务。详见[可直接编辑的 YAML 示例](configuration.md)。下列结构展示高级字段。
 
 ```json
 {
