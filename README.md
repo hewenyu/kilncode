@@ -1,4 +1,4 @@
-# kilncode
+# <img src="docs/assets/kilncode.svg" alt="kilncode" width="207">
 
 用 C++20 写的终端编程助手。你可以在一个项目里同时启动几个兵团，也可以分别打开 CI、CD 项目，再用第三个终端查看进展、分派任务。每个指挥官都有自己的上下文，可以在原目录并发派出一次性执行者。
 
@@ -101,8 +101,10 @@ kilncode forge "$HASH" check_project
 
 ### 遇到冲突或中断
 
-- 用 `kilncode journal dev` 查看变更和补丁。`kilncode rollback dev` 默认回滚最后一轮有记录的修改。也可以指定 `dev/wave-01/unit-1` 与轮次号。文件版本已变化时拒绝覆盖。
-- 内置编辑工具写前检查修改时间和 SHA-256。已有文件必须先读。给执行者分配具体的 `files` 后会限制其写入路径并移除 Shell。无范围限制的 Shell、插件和外部编辑器仍可能造成逻辑冲突，建议给并行修改划分文件并由指挥官复查。
+- 用 `kilncode journal dev` 核对当前会话的变更和补丁。`kilncode rollback dev` 撤销最近一轮尚未回滚的修改，也可以指定 `dev/wave-01/unit-1` 与轮次号。文件版本已变化、旧内容无法确认时会拒绝覆盖。
+- `kilncode clean dev` 只清理离线会话。重新使用 `dev` 不会撤销上一代的文件。用 `kilncode journal --json` 查看项目历史。旧版未标记会话的记录仅供查阅，续接后的新修改可以回滚。
+- 若内置编辑报告 `journal pending`，先修复状态目录的写入问题，再运行 `kilncode journal --json`。程序会核对磁盘内容并补记已完成的修改。若文件又被改动，保留现场并手动核对，避免直接重试。
+- 内置编辑工具写前检查修改时间和 SHA-256。已有文件必须先读。给执行者分配具体的 `files` 后会限制其写入路径并移除 Shell。同一工作区内依靠扫描记账的 Shell 和可写插件会排队执行，内置编辑仍可并行。外部编辑器仍可能造成逻辑冲突，建议给并行修改划分文件并由指挥官复查。
 - 上游断流、超时、429 或 5xx 最多尝试五次。指挥官失败后会保存现场并停机，不自动换模型。用 `kilncode resume dev` 续接，必要时显式指定 `--commander`。
 - 会话、补丁和文件快照保存在 `~/.kilncode/workspaces/`，可能含你的源码、命令和工具输出。分享前先检查内容。
 

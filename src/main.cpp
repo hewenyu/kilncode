@@ -165,13 +165,15 @@ int cli(int argc, char** argv) {
         std::cout << dump(result, 2) << "\n";
         return 0;
     }
+    Json saved;
     if (cmd == "resume") {
         if (a.empty() || !opt.id.empty()) throw Error("use kilncode resume <corps_id>");
         opt.id = a.front();
         a.erase(a.begin());
-        auto saved = find_corps(paths, opt.id);
+        saved = find_corps(paths, opt.id);
         if (saved.at("online")) throw Error("corps is already online: " + opt.id);
         paths = Paths(saved.at("root").get<std::string>());
+        opt.session_id = saved.value("session_id", "");
         opt.resume = true;
     }
     Settings cfg(paths);
@@ -180,9 +182,8 @@ int cli(int argc, char** argv) {
     for (const auto& [var, key] : cfg.secrets)
         unsetenv(var.c_str());
     if (opt.resume) {
-        auto old = load_json(paths.meta(opt.id));
-        if (opt.permission.empty()) opt.permission = old.value("permission_mode", cfg.mode());
-        auto routes = old.value("routing", Json::object());
+        if (opt.permission.empty()) opt.permission = saved.value("permission_mode", cfg.mode());
+        auto routes = saved.value("routing", Json::object());
         for (auto role : {"commander", "executor"}) {
             bool lead = std::string_view(role) == "commander";
             if (!routes.contains(role) || !(lead ? opt.commander : opt.executor).empty()) continue;
@@ -194,7 +195,7 @@ int cli(int argc, char** argv) {
                        : level.is_string() ? level.get<std::string>()
                                            : "");
         }
-        if (!slots) slots = old.value("max_concurrent_units", cfg.slots);
+        if (!slots) slots = saved.value("max_concurrent_units", cfg.slots);
     }
     if (slots) cfg.slots = slots;
     if (!opt.permission.empty()) cfg.set_permission(opt.permission);

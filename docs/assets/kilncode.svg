@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 138 32" width="276" height="64" role="img" aria-labelledby="name">
+  <title id="name">kilncode</title>
+  <style>
+    text { fill: #172941 }
+    @media (prefers-color-scheme: dark) { text { fill: #e8f0fa } }
+  </style>
+  <g id="mark">
+    <rect width="32" height="32" rx="9" fill="#122e4a"/>
+    <path d="M7 7h5v18H7zm6 10 9-11 4 3-7 8 7 6-4 3z" fill="#fff"/>
+    <path d="m12 16 7-6v6l-7 6z" fill="#30d6bd"/>
+  </g>
+  <text x="42" y="22" font-family="ui-monospace, SFMono-Regular, Consolas, Liberation Mono, monospace"
+        font-size="21" font-weight="750" letter-spacing="-1.1">kilncode</text>
+</svg>

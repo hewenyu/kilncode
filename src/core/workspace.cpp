@@ -194,7 +194,7 @@ Json load_json(const fs::path& file, Json fallback, bool follow_symlink) {
     return data;
 }
 
-void atomic_json(const fs::path& path, const Json& value) {
+void atomic_json(const fs::path& path, const Json& value, bool sync) {
     static std::atomic<uint64_t> seq{0};
     const auto tmp = path.string() + "." + std::to_string(getpid()) + "." +
                      std::to_string(++seq) + ".tmp";
@@ -202,6 +202,7 @@ void atomic_json(const fs::path& path, const Json& value) {
     if (!fd) system_error("write " + tmp);
     try {
         write_all(fd.get(), dump(value) + "\n");
+        if (sync && fsync(fd.get()) < 0) system_error("sync " + tmp);
         fs::rename(tmp, path);
     } catch (...) {
         unlink(tmp.c_str());
@@ -209,11 +210,76 @@ void atomic_json(const fs::path& path, const Json& value) {
     }
 }
 
-void append_line(const fs::path& path, const Json& row) {
-    Fd fd(open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+namespace {
+off_t journal_size(int fd, const fs::path& path) {
+    struct stat st{};
+    if (fstat(fd, &st) < 0) system_error("stat " + path.string());
+    if (!S_ISREG(st.st_mode)) throw Error("not a regular file: " + path.string());
+    return st.st_size;
+}
+
+// A newline commits a record. Normally only the last byte needs to be read.
+off_t line_boundary(int fd, off_t end) {
+    char bytes[8192];
+    for (off_t pos = end; pos > 0;) {
+        auto count = std::min<off_t>(pos, pos == end ? 1 : sizeof bytes);
+        auto got = pread(fd, bytes, count, pos - count);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) system_error("read journal boundary");
+        if (got != count) throw Error("short read at journal boundary");
+        pos -= count;
+        auto newline = std::string_view(bytes, count).rfind('\n');
+        if (newline != std::string_view::npos) return pos + static_cast<off_t>(newline) + 1;
+    }
+    return 0;
+}
+}
+
+uint64_t complete_lines_size(const fs::path& path) {
+    Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (!fd && errno == ENOENT) return 0;
+    if (!fd) system_error("open " + path.string());
+    return line_boundary(fd.get(), journal_size(fd.get(), path));
+}
+
+// Caller holds the writer lock. Preserve even non-UTF-8 fragments before truncating.
+void preserve_line_tail(int fd, const fs::path& path, off_t offset) {
+    auto partial = path.string() + "." + new_id() + ".partial";
+    Fd saved(open(partial.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
+    if (!saved) system_error("save crash tail");
+    try {
+        char bytes[16384];
+        for (auto pos = offset;;) {
+            auto got = pread(fd, bytes, sizeof bytes, pos);
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) system_error("read crash tail");
+            if (!got) break;
+            write_all(saved.get(), std::string_view(bytes, got));
+            pos += got;
+        }
+        if (fsync(saved.get()) < 0) system_error("sync crash tail");
+    } catch (...) {
+        unlink(partial.c_str());
+        throw;
+    }
+    if (ftruncate(fd, offset) < 0) system_error("repair incomplete final record");
+}
+
+void append_line(const fs::path& path, const Json& row, bool sync) {
+    auto bytes = dump(row) + "\n";
+    Fd fd(open(path.c_str(), O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (!fd) system_error("append " + path.string());
     if (flock(fd.get(), LOCK_EX) < 0) system_error("lock journal");
-    write_all(fd.get(), dump(row) + "\n");
+    auto end = journal_size(fd.get(), path);
+    auto offset = line_boundary(fd.get(), end);
+    if (offset < end) preserve_line_tail(fd.get(), path, offset);
+    try {
+        write_all(fd.get(), bytes);
+        if (sync && fsync(fd.get()) < 0) system_error("sync journal");
+    } catch (...) {
+        if (ftruncate(fd.get(), offset) < 0) system_error("rewind failed journal append");
+        throw;
+    }
 }
 
 std::vector<std::pair<Json, uint64_t>> lines_with_offsets(const fs::path& path, uint64_t& from,

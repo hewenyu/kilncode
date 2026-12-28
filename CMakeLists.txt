@@ -60,7 +60,7 @@ install(TARGETS kilncode RUNTIME DESTINATION bin)
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
-    foreach(suite kernel collaboration swarm extensions web)
+    foreach(suite kernel collaboration swarm extensions web rollback scans)
         add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)
