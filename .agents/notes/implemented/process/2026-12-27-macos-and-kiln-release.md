@@ -17,10 +17,11 @@ Touches: AGENTS.md, CMakeLists.txt, src/core/workspace.cpp, src/harness/**, test
 
 在 `src/harness/files.cpp`、`src/harness/file_harness.cpp` 与 `src/core/workspace.cpp` 中对私密名称检查与 macOS 状态目录包含判断统一做 ASCII 小写折叠；`Files::checked` 在确认非符号链接后，对磁盘已有路径段取 `fs::canonical(...).filename()` 以统一大小写别名；工作区扫描跳过 `.DS_Store`。`tests/dashboard.cjs` 在 macOS 上未设 `CHROMIUM_BIN` 时自动探测系统 Chrome / Chromium / Edge。
 
-删除 GitHub Actions 工作流 `.github/workflows/verify.yml`（保留验收台账 `.github/acceptance-v1.json`），将全部持续集成迁移至 `.kiln/workflows/ci.yml`（覆盖 `dsh-osc` 治理检查、Linux/macOS 构建与 CTest、`tools/verify-v1.mjs` 验收回放以及 macOS Chrome 面板测试）与 `.kiln/workflows/release.yml`、`.kiln/merge.yml`、`.kiln/runtimes.{toml,lock}`，使用 Kiln 构建 `darwin/arm64`、`darwin/amd64`、`linux/arm64`（Debian 12 容器以兼容 glibc 2.36+）与 `linux/amd64` 发布二进制并上传至 GitHub Releases 与 `SHA256SUMS`。同时在 `npm/` 提供无第三方依赖的 Node 启动器与构建期暂存脚本（源码仓库不提交 `package.json`），由 Kiln `release.npm` 先发布四个平台二进制包 `@yuebanlaosiji/kilncode-{darwin,linux}-{arm64,amd64}`，再发布主命令包 `@yuebanlaosiji/kilncode`。启动器使用异步 `spawn` 并忽略父进程 `SIGINT`，避免交互终端按 `Ctrl+C` 时过早终止包装进程。
+删除 GitHub Actions 工作流 `.github/workflows/verify.yml`（保留验收台账 `.github/acceptance-v1.json`），将全部持续集成迁移至 `.kiln/workflows/ci.yml`（覆盖 `dsh-osc` 治理检查、Linux/macOS 构建与 CTest、`tools/verify-v1.mjs` 验收回放以及 macOS Chrome 面板测试）与 `.kiln/workflows/release.yml`、`.kiln/merge.yml`、`.kiln/runtimes.{toml,lock}`，使用 Kiln 构建 `darwin/arm64`、`darwin/amd64`、`linux/arm64`（Debian 12 容器以兼容 glibc 2.36+）与 `linux/amd64` 发布二进制并上传至 GitHub Releases 与 `SHA256SUMS`。同时在 `npm/` 提供无第三方依赖的 Node 启动器与构建期暂存脚本（源码仓库不提交 `package.json`），由 Kiln `release.npm` 先发布四个平台二进制包 `@yuebanlaosiji/kilncode-{darwin,linux}-{arm64,amd64}`，再发布主命令包 `@yuebanlaosiji/kilncode`。交互终端下，npm 的 POSIX 入口通过 Node 解析平台包路径，再用 `exec` 将原生 CLI 放在同一 PID 上。这样，终端前台进程组和只向启动器 PID 发送的 `SIGINT`、`SIGWINCH` 都直接到达界面。管道模式继续使用 Node 异步 `spawn`，转发信号并保留退出状态。
 
 ## Alternatives considered
 
+- 在交互模式下把收到的每个 `SIGINT` 转发给子进程。前台进程组可能已经收到同一个信号，延迟转发会把一次中止变成紧接着退出。使用 POSIX `exec` 也能支持尚未提供 `process.execve` 的 Node 18。
 - 在 macOS 静态链接 Homebrew `libcrypto.a`：仍要求每台 macOS 开发机和构建机准备双架构 OpenSSL 静态库，不如直接复用系统 `CommonCrypto`。
 - 仅在仓库内新增 `package.json` 并用 `pnpm pack` 打包：会给纯 C++ 仓库引入冗余的 Node 依赖清单，干扰治理检查与工具链锁文件推导；改由构建期 `npm/stage-package.mjs` 生成临时清单交给 Kiln `PackNpm` 确定性打包更轻量。
 - 用 `spawnSync` 编写 npm 启动器：无法在 `SIGINT` 下保持包装进程存活等待交互 TUI 自行处理 `Ctrl+C`，会造成终端会话孤儿进程。

@@ -47,7 +47,7 @@ try {
   const manifest = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8"));
   assert.equal(manifest.name, "@yuebanlaosiji/kilncode");
   assert.equal(manifest.version, "1.2.3-rc.1");
-  assert.match(manifest.bin.kilncode, /^bin\/kilncode(?:\.js)?$/);
+  assert.equal(manifest.bin.kilncode, "bin/kilncode");
   assert.equal(manifest.optionalDependencies[`@yuebanlaosiji/${hostPkg}`], "1.2.3-rc.1");
 
   // Strict SemVer validation must reject malformed v* tags and bad scopes instead of falling back.
