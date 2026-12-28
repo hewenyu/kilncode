@@ -434,6 +434,22 @@ class Routing(CLI):
         self.assertEqual(after["executor"]["compact_ratio"], .9)
         self.assertFalse(self.api.requests)
 
+    def test_window_confirmation_rejects_a_newly_shared_model(self):
+        original = (self.home / "config.yaml").read_bytes()
+        win = self.window("shared")
+        win.send("/window commander")
+        win.expect("上下文窗口")
+        win.send("512K")
+        win.expect("自动压缩比例")
+        win.send("70%")
+        win.expect("应用范围")
+        self.rpc("shared", "switch_model", role="executor", profile="pair")
+        win.send("设为默认")
+        win.expect("共用状态已变更")
+        self.assertEqual((self.home / "config.yaml").read_bytes(), original)
+        self.assertEqual(self.rpc("shared")["context"]["limit"], 200000)
+        self.assertFalse(self.api.requests)
+
     def test_backtracking_preserves_custom_live_window_and_pending_presets(self):
         self.data["profiles"]["pair"]["compact_ratio"] = .75
         self.config(self.data)
