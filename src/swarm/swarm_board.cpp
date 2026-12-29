@@ -104,7 +104,7 @@ Json board_routing(const Settings& cfg, const std::string& mode) {
 }
 
 void restore_saved_executor(Settings& cfg, const Json& saved, const std::string& cli_executor,
-                            const std::string& cli_executor_effort, bool require_confirm) {
+                            const std::string& cli_executor_effort) {
     if (!cfg.configured()) return;
     const auto routes = saved.value("routing", Json::object());
     if (!routes.is_object() && !routes.is_null()) throw Error("invalid saved routing");
@@ -116,9 +116,9 @@ void restore_saved_executor(Settings& cfg, const Json& saved, const std::string&
         if (cli_executor.empty() || cli_executor == profile) {
             auto found = cfg.profiles.find(profile);
             if (found == cfg.profiles.end() || r.value("target", "") != found->second.target_id()) {
-                if (require_confirm && cli_executor.empty())
+                if (cli_executor.empty())
                     throw Error("模型或服务已变更，或原地址无法确认。请用 kilncode models 核对后，"
-                                "在 resume 时明确指定 --executor <执行配置>");
+                                "在当前命令中明确指定 --executor <执行配置>");
             } else {
                 auto level = r.value("reasoning_level", Json(nullptr));
                 if (!level.is_null() && !level.is_string())
@@ -184,10 +184,15 @@ Json parse_units_input(const BoardOptions& opt, const Settings& cfg) {
         } else if (opt.units_file == "-") {
             constexpr size_t kMaxStdin = 1024 * 1024;
             char buf[8192];
-            while (std::cin.read(buf, sizeof(buf)) || std::cin.gcount() > 0) {
-                auto n = static_cast<size_t>(std::cin.gcount());
-                if (text.size() + n > kMaxStdin) throw Error("units input exceeds 1 MiB");
-                text.append(buf, n);
+            for (;;) {
+                if (interrupted || terminating) throw Cancelled("interrupted");
+                const auto n = read(STDIN_FILENO, buf, sizeof(buf));
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0) system_error("read dispatch stdin");
+                if (!n) break;
+                if (text.size() + static_cast<size_t>(n) > kMaxStdin)
+                    throw Error("units input exceeds 1 MiB");
+                text.append(buf, static_cast<size_t>(n));
             }
         } else {
             text = slurp(opt.units_file, 1024 * 1024, true);
@@ -248,6 +253,69 @@ Json compact_report(const Json& report, const Settings& cfg) {
     }
     cfg.scrub(out);
     return out;
+}
+
+// Discovery can already have cleared active_units. Replay the parent log by actor
+// (session/wave/unit), never by the user-visible name, which can recur next wave.
+std::set<uint64_t> reconcile_board_workers(Json& meta, Log& log, const Settings& cfg,
+                                           const ModelProfile& used) {
+    std::map<std::string, Json> pending;
+    std::set<uint64_t> waves;
+    auto changes = meta.value("changes", std::set<std::string>{});
+    Json reports = Json::array();
+    auto record = [&](const Json& result) {
+        for (const auto& path : result.value("changes", Json::array()))
+            if (path.is_string()) changes.insert(path.get<std::string>());
+        reports.push_back(compact_report(result, cfg));
+        if (reports.size() > kMaxStoredReports) reports.erase(reports.begin());
+    };
+    for (const auto& event : log.events()) {
+        const auto& type = event.at("type");
+        if (type != "subagent_spawn" && type != "subagent_started" && type != "subagent_result")
+            continue;
+        const auto& row = event.at("payload");
+        const auto actor = row.at("actor").get<std::string>();
+        if (type == "subagent_spawn") {
+            waves.insert(row.at("wave_index").get<uint64_t>());
+            pending[actor] = row;
+        } else if (auto it = pending.find(actor); it != pending.end()) {
+            if (type == "subagent_started") {
+                it->second["started"] = true;
+            } else {
+                record(row);
+                pending.erase(it);
+            }
+        }
+    }
+    if (waves.empty()) return waves;
+    if (!pending.empty()) {
+        // A file can be committed before its mutation frame reaches the dispatcher.
+        std::map<std::string, std::set<std::string>> written;
+        const auto sid = meta.at("session_id").get<std::string>();
+        for (const auto& change : journal_view(cfg.paths, sid, SIZE_MAX)) {
+            const auto actor = change.at("actor").get<std::string>();
+            auto it = pending.find(actor);
+            if (it != pending.end() && change.at("turn_id") == it->second.at("turn_id"))
+                written[actor].insert(change.at("path").get<std::string>());
+        }
+        // Append only after walking log.events(). If recovery itself is interrupted,
+        // the next pass consumes each committed result instead of recording it twice.
+        for (auto& [actor, row] : pending) {
+            const bool started = row.at("started").get<bool>() || !written[actor].empty();
+            row.update({{"started", started}, {"ok", false}, {"process_ok", false},
+                        {"status", started ? "interrupted" : "not_started"},
+                        {"interrupted", started}, {"synthetic", true}, {"finished_ms", now_ms()},
+                        {"changes", written[actor]},
+                        {"summary", started ? "调度中断，未收到最终报告，请核对已写入的文件。"
+                                            : "调度中断，未记录启动。"}});
+            log.append("subagent_result", row, nullptr, &used);
+            record(row);
+        }
+    }
+    meta["wave"] = std::max(meta.value("wave", uint64_t{}), *waves.rbegin());
+    meta["reports"] = std::move(reports);
+    meta["changes"] = changes;
+    return waves;
 }
 
 std::string build_progress_summary(const Json& raw) {
@@ -617,7 +685,12 @@ class SwarmBoardRunner final : public WaveHost {
     }
 };
 
-void signal_shutdown_if_online(const Json& row) {
+Paths discovered_board_paths(const Paths& base, const Json& row) {
+    return Paths::from_space(base.home, row.at("_space").get<std::string>(),
+                             row.value("root", ""));
+}
+
+void signal_shutdown_if_online(const Paths& base_paths, const Json& row) {
     if (!row.value("online", false)) return;
     const auto sid = row.at("session_id").get<std::string>();
     const auto sock_str = row.value("socket", std::string{});
@@ -632,11 +705,8 @@ void signal_shutdown_if_online(const Json& row) {
     }
     const auto pid = row.value("pid", 0);
     if (pid <= 0 || pid == getpid()) return;
-    const auto root = row.value("root", std::string{});
-    if (root.empty()) return;
     try {
-        Paths p(root);
-        auto lock_path = p.swarm_lock(sid);
+        auto lock_path = discovered_board_paths(base_paths, row).swarm_lock(sid);
         Fd fd(open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
         if (!fd) return;
         if (flock(fd.get(), LOCK_SH | LOCK_NB) == 0) return; // Runner already exited cleanly.
@@ -647,15 +717,14 @@ void signal_shutdown_if_online(const Json& row) {
 
 Json stop_and_close_one(const Paths& base_paths, const Json& initial_row) {
     const auto sid = initial_row.at("session_id").get<std::string>();
-    const auto root = initial_row.at("root").get<std::string>();
-    Paths p(root);
+    auto p = discovered_board_paths(base_paths, initial_row);
     p.init();
     const auto lock_path = p.swarm_lock(sid);
     const auto meta_path = p.swarm_meta(sid);
 
     Fd lock = lock_file(lock_path, LOCK_EX | LOCK_NB);
     if (!lock) {
-        signal_shutdown_if_online(initial_row);
+        signal_shutdown_if_online(base_paths, initial_row);
         auto deadline = Clock::now() + std::chrono::milliseconds(4000);
         while (!lock && Clock::now() < deadline) {
             lock = lock_file(lock_path, LOCK_EX | LOCK_NB);
@@ -706,7 +775,8 @@ Json stop_and_close_one(const Paths& base_paths, const Json& initial_row) {
         meta["revision"] = meta.value("revision", uint64_t{}) + 1;
         meta["updated_ms"] = now_ms();
         try {
-            Settings cfg(p, meta.value("permission_mode", "full"));
+            // The old checkout may now belong to a different project.
+            Settings cfg(p, meta.value("permission_mode", "full"), /*global_only=*/true);
             Log log(cfg, sid, sid, p.sessions / (sid + ".jsonl"), true, RoleKind::Executor);
             ModelProfile empty, scratch;
             log.append("board_state",
@@ -717,17 +787,26 @@ Json stop_and_close_one(const Paths& base_paths, const Json& initial_row) {
         }
         atomic_json(meta_path, meta, true);
     }
-    auto scrubber = make_scrubber(base_paths, root);
+    auto scrubber = make_scrubber(base_paths, {});
     return sanitize_swarm_public(meta, scrubber.get(), 20, false);
 }
 
-Json resume_one_board(const Paths& base_paths, const std::string& id_or_name,
-                      const std::string& task, const std::string& cli_permission,
-                      const std::string& cli_executor, const std::string& cli_executor_effort,
-                      int slots) {
+struct PreparedResume {
+    std::string sid;
+    Fd lock;
+    Json meta;
+    Settings cfg;
+};
+
+// Acquire nonblocking locks and validate the entire selection before appending any events.
+PreparedResume prepare_resume(const Paths& base_paths, const std::string& id_or_name,
+                              const std::string& cli_permission, const std::string& cli_executor,
+                              const std::string& cli_executor_effort, int slots,
+                              std::set<std::string>& seen) {
     auto found = find_swarm_board(base_paths, id_or_name, true);
     if (!found) throw Error("unknown swarm board: " + id_or_name);
     const auto sid = found->at("session_id").get<std::string>();
+    if (!seen.insert(sid).second) throw Error("duplicate swarm board: " + sid);
     const auto root = found->at("root").get<std::string>();
     Paths p(root);
     p.init();
@@ -748,7 +827,7 @@ Json resume_one_board(const Paths& base_paths, const std::string& id_or_name,
     cfg.set_permission(effective_mode);
     if (!cfg.configured() && (!cli_executor.empty() || !cli_executor_effort.empty()))
         throw Error("仅支持为已配置的模型设置执行路由，请先运行 kilncode 并用 /provider 配置。");
-    restore_saved_executor(cfg, meta, cli_executor, cli_executor_effort, true);
+    restore_saved_executor(cfg, meta, cli_executor, cli_executor_effort);
 
     int effective_slots = slots;
     if (!effective_slots && meta.contains("max_concurrent_units") &&
@@ -759,11 +838,20 @@ Json resume_one_board(const Paths& base_paths, const std::string& id_or_name,
     }
     if (effective_slots) cfg.slots = effective_slots;
 
+    return {sid, std::move(lock), std::move(meta), std::move(cfg)};
+}
+
+Json apply_resume(PreparedResume& plan, const std::string& task) {
+    auto& [sid, lock, meta, cfg] = plan;
+    const auto& p = cfg.paths;
+    const auto prev_state = meta.at("board_state");
     Log log(cfg, sid, sid, p.sessions / (sid + ".jsonl"), true, RoleKind::Executor);
     log.repair();
     ModelProfile empty, scratch;
     const auto& used = log_profile_or_empty(cfg, empty, scratch);
-    const auto routing = board_routing(cfg, cfg.mode());
+    // Offline resume is valid without a provider. Never forget a pinned executor.
+    const auto routing = cfg.configured() ? board_routing(cfg, cfg.mode())
+                                          : meta.value("routing", Json::object());
 
     if (!trim(task).empty()) {
         auto clean_task = clip(cfg.clean(trim(task)), 800);
@@ -779,10 +867,11 @@ Json resume_one_board(const Paths& base_paths, const std::string& id_or_name,
     meta["permission_mode"] = cfg.mode();
     meta["max_concurrent_units"] = cfg.slots;
     meta["routing"] = routing;
-    meta["session_windows"] = cfg.session_windows;
+    if (cfg.configured()) meta["session_windows"] = cfg.session_windows;
     meta["active_units"] = Json::array();
     meta["pending_approvals"] = Json::array();
     meta.erase("socket");
+    const auto waves = reconcile_board_workers(meta, log, cfg, used);
     log.append("session_meta",
                {{"kind", "resume"},
                 {"mode", "swarm_board"},
@@ -800,6 +889,12 @@ Json resume_one_board(const Paths& base_paths, const std::string& id_or_name,
     meta["revision"] = meta.value("revision", uint64_t{}) + 1;
     meta["updated_ms"] = now_ms();
     atomic_json(p.swarm_meta(sid), meta, true);
+    // The resume event has synced the results and the new snapshot is durable.
+    for (const auto wave : waves) {
+        auto dir = p.swarms / (sid + ".wave-" + (wave < 10 ? "0" : "") + std::to_string(wave));
+        std::error_code ec;
+        if (fs::is_directory(fs::symlink_status(dir, ec))) fs::remove_all(dir, ec);
+    }
     return sanitize_swarm_public(meta, &cfg, 20, false);
 }
 
@@ -864,6 +959,8 @@ Json discover_swarms(const Paths& paths, bool all, bool reap) {
                         row["socket"] =
                             (swarms / (row.at("session_id").get<std::string>() + ".sock")).string();
                     }
+                    // Discovery owns the location. Never use a path supplied by board metadata.
+                    row["_space"] = work.path().string();
                     rows.push_back(std::move(row));
                 } catch (const std::exception&) {
                     continue;
@@ -1063,8 +1160,10 @@ int resume_swarm_board(const Paths& base_paths, const std::string& id_or_name,
                        const std::string& task, const std::string& cli_permission,
                        const std::string& cli_executor, const std::string& cli_executor_effort,
                        int slots, bool json_out) {
-    auto resumed = resume_one_board(base_paths, id_or_name, task, cli_permission, cli_executor,
-                                    cli_executor_effort, slots);
+    std::set<std::string> seen;
+    auto plan = prepare_resume(base_paths, id_or_name, cli_permission, cli_executor,
+                               cli_executor_effort, slots, seen);
+    auto resumed = apply_resume(plan, task);
     if (json_out)
         std::cout << dump(resumed, 2) << "\n";
     else
@@ -1349,7 +1448,7 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
             std::string detail = key && !*key ? "missing KILNCODE_API_KEY · " : "";
             throw Error(detail + "尚未配置提供商，请先配置执行模型。");
         }
-        restore_saved_executor(cfg, meta, opt.executor, opt.executor_effort, false);
+        restore_saved_executor(cfg, meta, opt.executor, opt.executor_effort);
         int effective_slots =
             opt.slots ? opt.slots : meta.value("max_concurrent_units", cfg.slots);
         if (effective_slots < 1 || effective_slots > 32)
@@ -1361,7 +1460,16 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
                 ? opt.approval_timeout
                 : meta.value("approval_timeout_sec", kDefaultApprovalTimeoutSec);
 
+        // A producer may withhold EOF indefinitely. Let stop and takeover proceed meanwhile.
+        if (!opt.units_file.empty()) lock = Fd();
         auto units = parse_units_input(opt, cfg);
+        if (!lock) {
+            lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
+            // Compare the original session, lease and revision, even if stop + resume
+            // returned the same board to the same visible state.
+            if (!lock || load_json(p.swarm_meta(sid)) != meta)
+                throw Error("swarm board changed while reading units: " + sid);
+        }
         std::string next_task = meta.value("task", "");
         std::string next_label = meta.value("label", "");
         if (!trim(opt.task).empty()) {
@@ -1435,16 +1543,31 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
                 const auto state = row.value("board_state", "");
                 if (state == "open" || state == "running") active.push_back(row);
             }
-            for (const auto& row : active) signal_shutdown_if_online(row);
-            Json closed = Json::array();
-            for (const auto& row : active) closed.push_back(stop_and_close_one(base_paths, row));
+            for (const auto& row : active) signal_shutdown_if_online(base_paths, row);
+            Json closed = Json::array(), failed = Json::array(), retry = Json::array();
+            for (const auto& row : active) {
+                try {
+                    closed.push_back(stop_and_close_one(base_paths, row));
+                } catch (const std::exception& error) {
+                    const auto sid = row.at("session_id").get<std::string>();
+                    auto scrubber = make_scrubber(base_paths, {});
+                    auto reason = scrubber ? one_line(scrubber->clean(error.what()), 400)
+                                           : "cannot stop swarm board";
+                    failed.push_back({{"session_id", sid}, {"error", reason}});
+                    retry.push_back(sid);
+                    if (!opt.json)
+                        std::cerr << "failed to stop " << printable(sid) << ": " << printable(reason)
+                                  << "\nretry: kilncode board stop " << printable(sid) << "\n";
+                }
+            }
             if (opt.json) {
-                std::cout << dump({{"stopped", closed}, {"count", closed.size()}}, 2) << "\n";
+                std::cout << dump({{"stopped", closed}, {"count", closed.size()},
+                                   {"failed", failed}, {"retry", retry}}, 2) << "\n";
             } else {
                 std::cout << "stopped and closed " << closed.size() << " active swarm board(s)\n";
                 for (const auto& b : closed) print_board_line(b);
             }
-            return 0;
+            return failed.empty() ? 0 : 1;
         }
         auto found = find_swarm_board(base_paths, opt.args.front(), true);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
@@ -1457,20 +1580,52 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "resume") {
-        Json resumed = Json::array();
+        if (opt.args.size() == 1)
+            return resume_swarm_board(base_paths, opt.args.front(), opt.task, opt.permission,
+                                      opt.executor, opt.executor_effort, opt.slots, opt.json);
+
+        std::vector<PreparedResume> plans;
+        std::set<std::string> seen;
+        Json resumed = Json::array(), failed = Json::array(), retry = Json::array();
+        auto failure = [&](const std::string& id, const std::exception& error) {
+            auto scrubber = make_scrubber(base_paths, {});
+            auto reason = scrubber ? one_line(scrubber->clean(error.what()), 400)
+                                   : "cannot resume swarm board";
+            failed.push_back({{"id", id}, {"error", reason}});
+            if (!opt.json)
+                std::cerr << "failed to resume " << printable(id) << ": " << printable(reason) << "\n";
+        };
         for (const auto& id : opt.args) {
-            resumed.push_back(resume_one_board(base_paths, id, opt.task, opt.permission,
-                                               opt.executor, opt.executor_effort, opt.slots));
+            try {
+                plans.push_back(prepare_resume(base_paths, id, opt.permission, opt.executor,
+                                               opt.executor_effort, opt.slots, seen));
+            } catch (const std::exception& e) {
+                failure(id, e);
+            }
+        }
+        if (!failed.empty()) {
+            for (const auto& plan : plans) retry.push_back(plan.sid);
+        } else {
+            for (auto& plan : plans) {
+                try {
+                    resumed.push_back(apply_resume(plan, opt.task));
+                } catch (const std::exception& e) {
+                    failure(plan.sid, e);
+                    retry.push_back(plan.sid);
+                }
+            }
         }
         if (opt.json) {
-            if (resumed.size() == 1)
-                std::cout << dump(resumed.front(), 2) << "\n";
-            else
-                std::cout << dump({{"boards", resumed}}, 2) << "\n";
+            std::cout << dump({{"boards", resumed}, {"failed", failed}, {"retry", retry}}, 2) << "\n";
         } else {
             for (const auto& b : resumed) print_board_line(b);
+            if (!retry.empty()) {
+                std::cerr << "retry: kilncode board resume";
+                for (const auto& id : retry) std::cerr << " " << id.get<std::string>();
+                std::cerr << "\n";
+            }
         }
-        return 0;
+        return failed.empty() ? 0 : 1;
     }
 
     throw Error("unknown board subcommand: " + sub +

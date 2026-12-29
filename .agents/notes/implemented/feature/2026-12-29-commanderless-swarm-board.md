@@ -1,13 +1,15 @@
 # Agent Note: 无指挥官蜂群看板模式，而非为多仓库各自启动独立指挥官
 
 Status: implemented
-Touches: CMakeLists.txt, config/defaults.json, src/core/**, src/corps/**, src/swarm/**, src/security/**, src/harness/**, src/event/**, src/plugin/**, src/tools/**, src/tui/**, src/web/**, src/main.cpp, ui/overview.*, tests/swarm_board.py, tests/overview.*, tests/dashboard.py, tests/contracts.py, docs/**, README.md, README.zh-CN.md
+Touches: CMakeLists.txt, config/defaults.json, src/core/**, src/corps/**, src/swarm/**, src/security/**, src/harness/**, src/event/**, src/plugin/**, src/tools/**, src/tui/**, src/web/**, src/main.cpp, ui/overview.*, tests/swarm_board.py, tests/board_*.py, tests/overview.*, tests/dashboard.py, tests/contracts.py, docs/**, README.md, README.zh-CN.md
 
 ## Problem
 
 原有 kilncode 采用[兵团与蜂群的层级边界](../architecture/2026-12-27-corps-and-waves.md)：每个仓库须先启动独立的 kilncode 指挥官，跨项目协作依赖多个指挥官之间互发消息。当开发者想同时修改多个关联仓库，或让订阅制第三方 Agent（如 Claude Code、Codex）担任顶层规划大脑、同时调用 kilncode 里配置的执行模型并发干活时，每个仓库额外拉起一层指挥官启动与协调过重，外部 Agent 缺少安全的并发派工与精要看板入口，人类也缺少一屏只读看清本机军团/兵团与纯蜂群态势的视图。
 
 ## Decision
+
+看板的执行目标在续接和派工时重新核对。等待标准输入期间释放看板锁，重新加锁后验证原始元数据。停止按发现时记录的工作区定位，避免依赖已经移动的仓库。批量续接先取得非阻塞锁、验证路由和状态，再分别写入，部分失败显式返回可重试的会话。恢复以父日志中的波次和成员为准，用文件账本补充已发生的改动，只补缺失的终态，保存快照后清理对应波次的临时目录。
 
 在保持原有普通兵团隔离边界完全不变的前提下，新增独立的**无指挥官蜂群看板模式**与**内置全局只读态势总览页**：
 
