@@ -181,6 +181,8 @@ class Swarm(CLI):
                     client.settimeout(6)
                     os.kill(proc.pid, signal.SIGSTOP)
                     try:
+                        _, status = os.waitpid(proc.pid, os.WUNTRACED)
+                        self.assertTrue(os.WIFSTOPPED(status))
                         proceed.set()
                         self.wait(lambda: (self.root / "ready").exists())
                         client.connect(leader["socket"])
