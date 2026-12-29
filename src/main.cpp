@@ -297,15 +297,23 @@ int cli(int argc, char** argv) {
         opt.id = a.front();
         a.erase(a.begin());
         check_id(opt.id);
-        if (find_swarm_board(paths, opt.id, true).has_value()) {
+        auto try_resume_board = [&]() -> int {
             if (!model.empty() || !provider.empty() || !cli_commander.empty() ||
                 !cli_commander_effort.empty() || opt.headless || steps_set)
                 throw Error("resuming a swarm board supports --executor, --executor-effort, "
                             "--mode, --max-concurrent-units, and --json");
             return resume_swarm_board(paths, opt.id, join(a), cli_permission, cli_executor,
                                       cli_executor_effort, slots, opt.json);
+        };
+        if (auto board = find_swarm_board(paths, opt.id, true);
+            board && board->value("session_id", "") == opt.id)
+            return try_resume_board();
+        try {
+            saved = find_corps(paths, opt.id, true);
+        } catch (const UnknownCorps&) {
+            if (find_swarm_board(paths, opt.id, true).has_value()) return try_resume_board();
+            throw;
         }
-        saved = find_corps(paths, opt.id, true);
         if (saved.at("online")) throw Error("corps is already online: " + opt.id);
         paths = Paths(saved.at("root").get<std::string>());
         opt.session_id = saved.value("session_id", "");

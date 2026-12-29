@@ -1,4 +1,5 @@
 #include "corps/commander.hpp"
+#include "swarm/swarm_board.hpp"
 #include "tui/screen.hpp"
 #include "tui/delivery.hpp"
 #include <algorithm>
@@ -1048,6 +1049,10 @@ int start(Settings cfg, Options options) {
         for (auto& row : discover(cfg.paths)) {
             if (row.at("corps_id") == options.id)
                 throw Error("corps ID already assigned; use kilncode resume " + options.id);
+        }
+        for (const auto& row : discover_swarms(cfg.paths, true, false)) {
+            if (row.value("name", "") == options.id || row.value("session_id", "") == options.id)
+                throw Error("corps ID already assigned to a swarm board: " + options.id);
         }
     }
     Fd ownership;

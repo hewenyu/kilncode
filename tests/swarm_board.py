@@ -1,6 +1,9 @@
 """Commanderless swarm board lifecycle, exclusivity, safety harness, and CLI integration."""
+import fcntl
 import json
 from pathlib import Path
+import re
+import signal
 import subprocess
 import threading
 import time
@@ -461,14 +464,14 @@ class SwarmBoard(CLI):
         self.assertFalse((self.root / "owned.txt").exists())
 
     def test_auto_mode_cli_approval_and_unanswered_approval_timeout(self):
-        # Part A: CLI `board approve` resolves pending approval cleanly.
+        # Part A: CLI `board approve` resolves pending approval cleanly and holds NO heavy lease while waiting.
         b_ok = json.loads(
             self.cli("board", "open", "--mode", "auto", "--approval-timeout", "15", "--json").stdout
         )
         sid_ok = b_ok["session_id"]
         reject_audit = answer(text='{"decision":"reject","reason":"requires human approval"}')
         self.sequence(
-            answer(call("edit_file", {"path": "guarded.txt", "new_str": "approved\n"})),
+            answer(call("shell", {"command": "printf approved > guarded.txt", "lease": "build-test"})),
             reject_audit,
             answer(text="wrote guarded file"),
         )
@@ -486,6 +489,11 @@ class SwarmBoard(CLI):
                 snap = json.loads(self.cli("board", "read", sid_ok, "--json").stdout)
                 self.assertEqual(snap["status"], "awaiting_approval")
                 self.assertFalse((self.root / "guarded.txt").exists())
+                # Approval MUST occur before acquiring any heavy resource lease (build-test.lock is free).
+                lease_path = next((self.home / "workspaces").rglob("run/leases")) / "build-test.lock"
+                with lease_path.open("a+") as lf:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
                 self.cli("board", "approve", sid_ok, aid, "allow_once", "--json")
                 out, err = proc.communicate(timeout=10)
             finally:
@@ -495,7 +503,7 @@ class SwarmBoard(CLI):
         self.assertEqual(proc.returncode, 0, err)
         res_ok = json.loads(out)
         self.assertEqual((res_ok["state"], res_ok["completed_workers"]), ("stopped", 1))
-        self.assertEqual((self.root / "guarded.txt").read_text(), "approved\n")
+        self.assertEqual((self.root / "guarded.txt").read_text(), "approved")
 
         # Part B (Negative control): unanswered approval auto-rejects cleanly on timeout (never hangs).
         b_to = json.loads(
@@ -569,6 +577,127 @@ class SwarmBoard(CLI):
         )
         self.assertEqual((res["state"], res["completed_workers"]), ("stopped", 1))
         self.assertEqual(res["reports"][0]["name"], "from-file")
+
+    def test_cross_namespace_name_collision_and_resume_priority(self):
+        board = json.loads(self.cli("board", "open", "--name", "shared-id", "--json").stdout)
+        sid = board["session_id"]
+        # Ordinary corps cannot collide with a swarm board's display name or session_id.
+        self.assertIn("already assigned to a swarm board",
+                      self.cli("--name", "shared-id", "say hi", code=1).stderr)
+        self.assertIn("already assigned to a swarm board",
+                      self.cli("--name", sid, "say hi", code=1).stderr)
+        # Another swarm board cannot claim an existing board's session_id as its --name.
+        self.assertIn("already assigned to a swarm board",
+                      self.cli("board", "open", "--name", sid, code=1).stderr)
+        # Conversely, a swarm board cannot claim an ordinary corps's ID.
+        self.sequence(answer(text="corps hi"), answer(text="corps resumed"))
+        self.cli("--name", "corp-only", "init")
+        self.assertIn("already assigned to a corps",
+                      self.cli("board", "open", "--name", "corp-only", code=1).stderr)
+        # Resuming the ordinary corps works normally and is never hijacked by swarm board lookup.
+        self.assertIn("corps resumed", self.cli("resume", "corp-only", "continue").stdout)
+
+    def test_failed_wave_validation_leaves_board_meta_and_log_untouched(self):
+        board = json.loads(self.cli("board", "open", "--name", "clean-fail", "--json").stdout)
+        sid = board["session_id"]
+        meta_path = next((self.home / "workspaces").rglob(f"swarms/{sid}.meta.json"))
+        log_path = next((self.home / "workspaces").rglob(f"sessions/{sid}.jsonl"))
+        meta_before = meta_path.read_bytes()
+        log_before = log_path.read_bytes()
+
+        err = self.cli(
+            "board", "dispatch", sid, "--controller", "claude-leak", "--task", "secret-task",
+            "--unit", json.dumps({"name": "a", "task": "e1", "files": ["same.txt"]}),
+            "--unit", json.dumps({"name": "b", "task": "e2", "files": ["same.txt"]}),
+            code=1,
+        ).stderr
+        self.assertIn("conflicting file ownership", err)
+        # Neither metadata nor session log may be mutated when WaveScheduler validation fails.
+        self.assertEqual(meta_path.read_bytes(), meta_before)
+        self.assertEqual(log_path.read_bytes(), log_before)
+        pub = json.loads(self.cli("board", "read", sid, "--json").stdout)
+        self.assertEqual((pub["state"], pub["controller"]["owner"], pub["goal"]), ("open", "", ""))
+
+    def test_non_json_keep_open_prints_lease_token_and_sigterm_exits_130(self):
+        board = json.loads(self.cli("board", "open", "--name", "human-keep", "--json").stdout)
+        sid = board["session_id"]
+        self.sequence(answer(text="step one done"))
+        out = self.cli(
+            "board", "dispatch", sid, "--controller", "human-op", "--keep-open",
+            "--unit", json.dumps({"name": "w1", "task": "step one"}),
+        ).stdout
+        match = re.search(r"lease_token:\s*([0-9a-f]{64})", out)
+        self.assertIsNotNone(match, out)
+        token = match.group(1)
+        done = json.loads(
+            self.cli("board", "complete", sid, "--controller", "human-op", "--token", token, "--json").stdout
+        )
+        self.assertEqual(done["state"], "stopped")
+
+        # SIGTERM to a running dispatch cleanly stops workers, sets stopped, and exits 130.
+        b2 = json.loads(self.cli("board", "open", "--name", "term-test", "--json").stdout)
+        sid2 = b2["session_id"]
+        self.sequence(
+            answer(call("shell", {"command": "touch term-started; sleep 10; touch term-leaked"})),
+            answer(text="unreachable"),
+        )
+        with subprocess.Popen(
+            [BIN, "board", "dispatch", sid2, "--controller", "c1",
+             "--unit", json.dumps({"name": "sleeper", "task": "wait"}), "--json"],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                self.wait(lambda: (self.root / "term-started").exists())
+                proc.send_signal(signal.SIGTERM)
+                _, err = proc.communicate(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        self.assertEqual(proc.returncode, 130, err)
+        self.assertEqual(json.loads(self.cli("board", "read", sid2, "--json").stdout)["state"], "stopped")
+        time.sleep(0.25)
+        self.assertFalse((self.root / "term-leaked").exists())
+
+    def test_readonly_discovery_normalizes_crashed_closing_runner_and_open_prevalidates_repos(self):
+        # Crashed runner in status="closing" must be normalized to stopped without disk writes.
+        board = json.loads(self.cli("board", "open", "--name", "crash-closing", "--json").stdout)
+        sid = board["session_id"]
+        meta_path = next((self.home / "workspaces").rglob(f"swarms/{sid}.meta.json"))
+        raw = json.loads(meta_path.read_text())
+        raw.update(online=True, pid=999999, board_state="running", status="closing",
+                   controller="crashed-op", lease_token_hash="deadbeef")
+        meta_path.write_text(json.dumps(raw) + "\n")
+        before_bytes = meta_path.read_bytes()
+
+        pub = json.loads(self.cli("board", "read", sid, "--json").stdout)
+        self.assertEqual(pub["state"], "stopped")
+        self.assertEqual(pub["status"], "stopped")
+        self.assertFalse(pub["active"])
+        self.assertFalse(pub["online"])
+        self.assertFalse(pub["controller"]["taken_over"])
+        self.assertEqual(pub["controller"]["owner"], "")
+        self.assertEqual(meta_path.read_bytes(), before_bytes)
+
+        # Opening across valid + invalid repo creates zero partial boards and no stray CWD workspace.
+        fresh_home = self.base / "isolated-home"
+        valid_repo = self.base / "only-valid-repo"
+        valid_repo.mkdir()
+        env = dict(self.env, KILNCODE_HOME=str(fresh_home))
+        bad = subprocess.run(
+            [BIN, "board", "open", "--repo", str(valid_repo), "--repo", str(self.base / "no-such-repo")],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(bad.returncode, 1)
+        self.assertFalse(list(fresh_home.rglob("*.meta.json")))
+
+        good = subprocess.run(
+            [BIN, "board", "open", "--repo", str(valid_repo), "--json"],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(good.returncode, 0, good.stderr)
+        ws_dirs = [p for p in (fresh_home / "workspaces").iterdir() if p.is_dir()]
+        self.assertEqual(len(ws_dirs), 1)
 
 
 if __name__ == "__main__":
