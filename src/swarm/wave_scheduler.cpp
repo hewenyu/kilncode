@@ -852,6 +852,13 @@ void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
     auto& approvals = approvals_;
     size_t remaining = ctx.jobs.size();
     while (remaining) {
+        // Process each worker's bounded batch before answering snapshots or rendering.
+        // A busy host can wake with both progress and an observer request queued.
+        for (size_t i = 0; i < ctx.jobs.size(); ++i) {
+            auto& job = ctx.jobs[i];
+            if (job.pid >= 0)
+                consume_job_frames(job, host_.active_units()[i], ctx.seen_approvals);
+        }
         host_.pulse();
         std::vector<pollfd> fds;
         fds.reserve(remaining);
@@ -859,7 +866,6 @@ void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
             auto& job = ctx.jobs[i];
             if (job.pid < 0) continue;
             auto& row = host_.active_units()[i];
-            consume_job_frames(job, row, ctx.seen_approvals);
             job.flush_outbound();
             if (host_.cancelled())
                 job.cancel(host_.paused() ? "paused" : "interrupted");

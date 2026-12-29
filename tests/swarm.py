@@ -209,7 +209,13 @@ class Swarm(CLI):
         try:
             # The entire batch is logged up front. The future read must not replace the running tool.
             self.wait(lambda: (self.root / "ready").exists())
-            active, = self.rpc("progress")["active_units"]
+            # The shell can signal readiness before the leader consumes its state frame.
+            def shell_snapshot():
+                active, = self.rpc("progress")["active_units"]
+                self.assertNotEqual(active.get("tool"), "read_file")
+                return active if active.get("tool") == "shell" else None
+
+            active = self.wait(shell_snapshot)
             self.assertEqual((active["status"], active.get("tool"), active.get("path")),
                              ("tool_running", "shell", "first.txt"))
             self.assertEqual(active["task"], "verify totals")
