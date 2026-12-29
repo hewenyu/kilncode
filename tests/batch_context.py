@@ -59,10 +59,11 @@ class BatchContext(CLI):
         unknown = ["!" + name for name in known]
         self.assertTrue(set(unknown).isdisjoint(self.models))
         single, hits, misses = [], [], []
-        for _ in range(5):
+        for i in range(6):
             single.append(self.load(unknown[:1]))
-            hits.append(self.load(known))
-            misses.append(self.load(unknown))
+            pair = [(hits, known), (misses, unknown)]
+            for samples, ids in (reversed(pair) if i % 2 else pair):
+                samples.append(self.load(ids))
         times = [median(group) * 1000 for group in (single, hits, misses)]
         print("models CPU ms, one miss %.2f, 500 early hits %.2f, 500 misses %.2f" % tuple(times))
         self.assertLess(times[2], 1.6 * times[1])
