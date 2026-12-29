@@ -56,6 +56,8 @@ Responses 将同一次调用的 `output_index`、`item.id`（或 `item_id`）和
       run/<代号>.{meta.json,sock,lock,inbox.jsonl,whitelist.json,policy.lock,stderr.log}
       run/<代号>.wave-01/     # 活跃波次执行者的临时信箱目录，结案或恢复后清理
       run/leases/{journal.lock,scan.lock,<sha256>.lock,git-write.lock,pkg-install.lock,build-test.lock}
+      swarms/<session_id>.{meta.json,lock,sock,whitelist.json,policy.lock}  # 无指挥官蜂群看板（与普通兵团隔离）
+      swarms/<session_id>.wave-01/  # 无指挥官波次临时目录，结案或恢复后清理
 ```
 
 会话是单写者追加日志。除规格列出的核心事件外，`model_request` 保存重建请求所需的参数，`context_note` 保存战情板、收件箱和钩子输入，`upstream_retry`、`unit_error`、`turn_error` 记录异常。指令或工具表改变时追加 `session_meta`。`kilncode context <代号> --step N` 据此重建当时的模型输入，不含 HTTP 密钥。原始日志含用户代码与提供方返回的不透明块，本机持久保存，控制订阅不推送 `provider_opaque`。
@@ -104,6 +106,8 @@ Responses 将同一次调用的 `output_index`、`item.id`（或 `item_id`）和
 
 执行顺序为前置钩子、权限判定与审批（`auto` 模式下工作区钩子同样需经授权）、资源租约、实际工具、文件变更记录、后置钩子。等待审批前不会占有工具所需的重操作租约。Shell 和插件用独立进程组。执行者通过现有通信通道登记和注销子进程组。取消时指挥官同时向执行者及其已登记的组发 SIGTERM，共用 1.5 秒宽限期，再对残留组发 SIGKILL。执行者失败的详细原因通过结构化结果回到指挥官。即使只有部分成员成功，派工报告仍能按 JSON 读取。Responses 在失败的对象中加入 `tool_status`，Messages 使用原生的 `is_error`。
 
+**无指挥官蜂群看板与全局只读总览**　`WaveScheduler` 通过纯虚接口 `WaveHost` 解耦，`Corps` 与 `src/swarm/swarm_board.cpp` 的 `SwarmBoardRunner` 共用同一执行者派发、进程组回收与安全护栏。无指挥官蜂群数据存放在 `swarms/<session_id>.*`（以规范 `session_id` 为唯一标识，支持自动起名与显式 `--name`，与 `run/` 严格分离），状态流转为 `open -> running -> stopped -> closed -> open`。写调度实行单线排他（`LOCK_EX|LOCK_NB` + 仅存哈希的 `lease_token_hash`），派发默认采用用户配置的执行模型与 `full` 权限并在波次结束后自动停跑；选择 `auto` 时通过 `board approve` 裁决，无人响应经 `approval_timeout_sec` 自动拒绝且等待期间不占租约。成员失败保留现场与失败原因，同仓与普通兵团共享 CAS 锁、文件账本与按成员 `rollback`，`clean` 与 `gc_objects` 同步保护 `swarms/` 记录与对象。外部可用 `kilncode board list/read`、普通指挥官可用只读白名单工具 `board_read`（对 L2 执行者完全隐藏并拒绝）与零推理命令 `/boards [--all]` 公开观测，全过程 `reap=false` 零盘写并脱敏。`kilncode overview` 启动独立回环服务 `web_overview` 与内置 `ui/overview.{html,css,js}`，仅挂载 `GET`/`HEAD`（其余方法一律返回 HTTP `405`），一屏呈现本机军团/兵团与纯蜂群态势。
+
 内置 `read_file` 对目录返回排序后的清单，按大小写无关规则跳过 `.git`、`.env`、`.kiln-write-*` 等私有或临时条目。普通文件的已读版本按 LRU 保留 256 个。已有文件须先读再改，单文件限 1 MiB 文本。内置编辑用路径锁、纳秒级修改时间和 SHA-256 检查版本，支持 CRLF 匹配和同目录原子替换。防区检查在线实例锁并提示目录前缀归属。
 
 已有路径按磁盘目录项规范化。派工时，两个仅大小写不同的名称若指向两个已存在的独立文件，可分别分配和回滚。若它们指向同一文件，或尚不能确认是两个独立文件，拒绝重叠分配。回滚按实际路径分组，不按操作系统名称推断卷的大小写规则。
@@ -143,6 +147,8 @@ python3 tests/dashboard.py build/kilncode
 | `kernel` | 上游档位、协议互转、分段 SSE、五次停机、日志修复、压缩、文件边界 |
 | `collaboration` | 多终端、连续控制请求、跨项目回信、审批先决、锁与竞争写入、暂停和进程回收 |
 | `swarm` | 执行模型与档位锁定、并行派工、跨波次抢写、按执行者回滚、越权、超时、失败报告、返工编号与冷归档 |
+| `swarm_board` | 无指挥官多仓开板、单线接管互斥、自动停跑、`stop --all`、`resume`、同仓 CAS/回滚、`auto` 超时拒绝、第三指挥官 `board_read`/`/boards` 与 L2 隔离 |
+| `overview` | 全局只读总览回环鉴权、非 `GET`/`HEAD` `405` 能力隔离、零盘写发现、SSE 限流与脱敏 |
 | `extensions` | 加载与覆盖、常驻进程、钩子、模板与脚本生成 |
 | `web` | 同源验证、订阅、裁决、后台续接和关闭 |
 | `rollback` | 同名会话与执行者、旧账本、错序撤销、归档失败和中断补记 |
@@ -159,4 +165,4 @@ python3 tests/dashboard.py build/kilncode
 | `terminal_exit` | 退出别名、审批忽略鼠标、前台与无前台进程组的中止、任务菜单、流中草稿、挂起恢复、慢终端缩放与终端还原 |
 | `onboarding` | 空白配置、手写 YAML、缓存统计和后台续接 |
 | `tui_session` | 首次连接、缺密钥、窄屏启动、取消后复用、管道输出 |
-| `dashboard` | 列表和实时状态乱序、断流草稿、审批、模型及档位联动和窄屏布局 |
+| `dashboard` | 交互控制台（列表/状态乱序、断流草稿、审批、模型档位联动、窄屏）与全局只读总览页（态势计数、模式分布、只读 DOM/405 隔离、SSE 与窄屏） |

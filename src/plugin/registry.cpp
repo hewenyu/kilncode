@@ -77,8 +77,8 @@ int parse_timeout_field(const Json& obj, const char* key, int fallback) {
 bool reserved_tool(std::string_view name) {
     static constexpr std::array names = {
         "read_file",  "edit_file",       "shell",      "corps_list",  "corps_inspect",
-        "corps_send", "blackboard_post", "spawn_unit", "unit_send",   "unit_receive",
-        "corps_msg_in"};
+        "corps_send", "blackboard_post", "board_read", "spawn_unit",  "unit_send",
+        "unit_receive", "corps_msg_in"};
     return std::find(names.begin(), names.end(), name) != names.end();
 }
 

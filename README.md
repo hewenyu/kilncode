@@ -22,7 +22,7 @@ Let models work with built-in file reading, versioned file editing, and shell to
 - **Two-level parallel waves in one directory**: Dispatch parallel one-shot executors (`/swarm` / `spawn_unit`) that collaborate inside a wave without creating extra Git worktrees. Restrict members to exact file paths or leave them unrestricted under CAS version checks.
 - **Versioned edits and crash-safe rollback**: Built-in edits require `read_file` first and check nanosecond mtime and SHA-256 under per-path locks. Every managed and scanned change is journaled so `kilncode rollback` can undo a turn or a specific worker safely.
 - **Cross-protocol sessions and explicit reasoning levels**: Switch live between OpenAI Responses and Anthropic Messages over one canonical local JSONL log, with per-profile reasoning levels, extensible auth, and Fly.io Sprite Connectors support.
-- **Two permission modes and embedded web console**: Choose `full` or `auto` (whitelist + independent model auditor + first-wins terminal/web approval before acquiring resource leases). Run `kilncode ui` for a loopback-only browser dashboard.
+- **Two permission modes, commanderless swarm boards, and embedded web views**: Choose `full` or `auto` (whitelist + independent model auditor + first-wins terminal/web approval before acquiring resource leases). Drive multi-repo, zero-history worker waves directly from external agents via `kilncode board` with exclusive single-controller takeover and public read-only boards, launch `kilncode overview` for a strictly read-only global status wall, or run `kilncode ui` for the interactive loopback console.
 - **Forge plugins from real history**: Cluster repeated shell commands across commander and executor archives (`kilncode candidates`), generate reviewed tool plugins (`kilncode forge`), and hot-reload with `/reload`.
 
 ## Installation
@@ -164,13 +164,24 @@ In any terminal, run a parallel wave inside the current workspace (default limit
 
 All members of a wave use the executor model and effort you selected at dispatch. Tools and presets cannot override them. Changes apply to the next wave. Executors can message peers within their wave, cannot delegate further, and leave structured reports and file journals when done.
 
-Launch the local-only browser console at any time:
+Launch the local-only browser views at any time:
 
 ```sh
-kilncode ui
+kilncode overview   # Embedded strictly read-only global status wall (corps + pure swarms)
+kilncode ui         # Interactive loopback console for ordinary corps
 ```
 
-Open the printed loopback URL (which contains a per-run token—do not share it) to monitor projects, active waves, and diffs, switch models or reasoning levels, resolve approvals, or resume offline commanders. Closing the browser leaves running commanders untouched.
+For multi-repo work or external top-level orchestrators (such as Claude Code or Codex) without launching per-repo KilnCode commanders, open commanderless swarm boards and dispatch short-lived zero-history workers directly under KilnCode's CAS, journal, rollback, and concurrency guardrails:
+
+```sh
+kilncode board open --repo ~/src/api --repo ~/src/web --task "Sync contract" --json
+kilncode board dispatch <session_id> --controller claude --units-json '[{"name":"api","task":"Update schema"}]' --json
+kilncode board list --all --json      # Public read-only view (also `/boards --all` and `board_read` in a commander)
+kilncode board stop --all --json      # One-command stop and close for all active commanderless swarms
+kilncode resume <session_id>          # Reuse existing resume validation without rerunning completed waves
+```
+
+Open the printed loopback URL (which contains a per-run token—do not share it) to monitor projects, active waves, and diffs (`kilncode overview` is strictly read-only and rejects all mutations with HTTP 405; `kilncode ui` lets you switch models or reasoning levels, resolve approvals, or resume offline commanders). Closing the browser leaves running commanders untouched.
 
 ## Models, Reasoning & Plugins
 

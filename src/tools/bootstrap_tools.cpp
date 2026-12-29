@@ -1,4 +1,5 @@
 #include "corps/commander.hpp"
+#include "swarm/swarm_board.hpp"
 #include <algorithm>
 #include <iostream>
 #include <sys/file.h>
@@ -186,6 +187,13 @@ Json ToolDispatcher::schemas() const {
         add("blackboard_post",
             "Post a concise team-wide decision, blocker, bug, or territory update.",
             object({{"content", str("Update")}, {"kind", str("Category")}}, {"content"}));
+        add("board_read",
+            "Read public commanderless swarm board(s) as a concise redacted summary without "
+            "waking any commander. Pass target (session_id or unique name) for one board, or "
+            "all=true to list boards across all workspaces.",
+            object({{"all", {{"type", "boolean"}}},
+                    {"target", str("Optional board session_id or unique name")},
+                    {"limit", integer(20)}}));
         auto task = object({{"name", str("Short unique name")},
                             {"task", str("Self-contained task, constraints and expected report")},
                             {"context", str("Relevant local context only")},
@@ -247,7 +255,8 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
     } else {
         text += "\nYour commander ID is " + corps_.options().id +
                 ". Coordinate across projects with corps_list(all=true), corps_inspect and "
-                "corps_send. Use the blackboard sparingly."
+                "corps_send. Use the blackboard sparingly. Inspect public commanderless swarm "
+                "boards read-only with board_read."
                 "\nDeclare required_tools when delegating. Units with files (including []) cannot "
                 "run commands. Run their tests yourself and keep existing file restrictions.";
         text += "\nInstalled presets: ";
@@ -414,6 +423,35 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
     if (name == "blackboard_post") {
         corps_.post_board(a.at("content"), a.value("kind", "notice"));
         return {"posted"};
+    }
+    if (name == "board_read") {
+        const size_t limit = static_cast<size_t>(a.value("limit", 10));
+        if (a.contains("target")) {
+            const auto target = a.at("target").get<std::string>();
+            if (target.empty()) throw Error("target must not be empty");
+            auto found = find_swarm_board(cfg.paths, target, /*reap=*/false);
+            if (!found) throw Error("unknown swarm board: " + target);
+            auto pub = sanitize_swarm_public(*found, &cfg, limit, /*include_pending_ids=*/false);
+            auto out = dump(pub);
+            if (out.size() > output_limit) {
+                pub["reports"] = Json::array();
+                pub["omitted"] = Json::array({"reports"});
+                out = dump(pub);
+            }
+            return {std::move(out)};
+        }
+        auto raw_rows = discover_swarms(cfg.paths, a.value("all", false), /*reap=*/false);
+        Json page = Json::array();
+        size_t used = 2;
+        for (const auto& row : raw_rows) {
+            auto pub = sanitize_swarm_public(row, &cfg, std::min<size_t>(limit, 5),
+                                             /*include_pending_ids=*/false);
+            const auto size = dump(pub).size() + 1;
+            if (used + size > output_limit - 128 && !page.empty()) break;
+            used += size;
+            page.push_back(std::move(pub));
+        }
+        return {dump({{"boards", std::move(page)}, {"total", raw_rows.size()}})};
     }
     auto* plugin = plugins.find(name);
     if (!plugin) throw Error("unknown tool: " + name);

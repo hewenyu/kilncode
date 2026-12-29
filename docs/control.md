@@ -18,11 +18,14 @@
 | 留言或复查 | `/msg ci 更新了部署契约`、`/inbox` | `kilncode show ci` |
 | 声明、取消防区 | `/claim src/* include/*`、`/claim -` | `kilncode status ci` 可查看 |
 | 共享简报 | `/post 制品格式已确定`、`/board` | 使用 `blackboard_post` 工具 |
+| 公开蜂群看板（只读） | `/boards [--all]` | `kilncode board list [--all]`、`kilncode board read <session_id\|名称>` |
+| 无指挥官蜂群调度 | — | `kilncode board open\|takeover\|dispatch\|complete\|approve\|stop\|close\|resume` |
+| 全局只读态势总览 | — | `kilncode overview [--port 端口]` |
 | 调度控制 | `/pause [代号]`、`/resume [代号]`、`/abort 代号` | 通过 `rpc` 发送 `control` |
 | 账本与回滚 | `/journal [代号]`（无参默认当前兵团）、`/rollback [轮次]` | `kilncode journal [代号]`（无参查全项目）、`kilncode rollback 代号 [轮次]` |
 | 插件与清理 | `/forge 哈希 插件名`、`/clean [代号]` | `kilncode forge 哈希 插件名`、`kilncode clean [代号]` |
 
-`/status`、`/corps` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信按原消息编号写入收件箱，即使发件人的控制连接暂时不可用也能投递。写入失败时保留待发内容，在续接时重试。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
+`/status`、`/corps`、`/boards` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令，`board_read` 只读查询公开的无指挥官蜂群看板（`auto` 模式下默认白名单放行，对 L2 执行者完全禁用）。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信按原消息编号写入收件箱，即使发件人的控制连接暂时不可用也能投递。写入失败时保留待发内容，在续接时重试。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
 
 ## 输入与任务控制
 
@@ -84,8 +87,41 @@ with socket.socket(socket.AF_UNIX) as client:
         print(event["type"], event.get("status", ""), flush=True)
 ```
 
-## 图形控制台
+## 无指挥官蜂群看板
 
-运行 `kilncode ui`，或指定 `--port 8321`。服务只监听 IPv4 环回地址，随机生成访问凭据。网址片段不会发给 HTTP 服务，页面读取后将其移入当前标签页的会话存储并清除网址片段。请使用启动时的完整链接。
+无需在每个仓库启动 kilncode 指挥官时，可直接用 `kilncode board` 在 1 个或多个仓库开启无指挥官蜂群看板，由开发者本人或外部 Agent（如 Claude Code、Codex）担任总指挥官并调用 kilncode 已配置的执行模型并发干活：
+
+```sh
+# 在多个仓库提前开板（默认自动起名、full 模式、以 session_id 唯一标识）
+kilncode board open --repo ~/src/api --repo ~/src/web --task "同步接口契约" --json
+
+# 单线接管并派发零历史短平快成员（完成后默认自动停跑为 stopped）
+kilncode board dispatch <session_id> --controller claude-main \
+  --units-json '[{"name":"api","task":"更新响应字段","files":["src/api.ts"]}]' --json
+
+# 公开只读查看全机看板（不抢锁、不写盘、自动脱敏）
+kilncode board list --all --json
+kilncode board read <session_id> --json
+
+# 若主动启用 --mode auto 且触发拦截，可用命令行裁决（无人响应按 --approval-timeout 自动拒绝）
+kilncode board approve <session_id> <approval_id> allow_once
+
+# 一键停止并关闭所有活跃无指挥官蜂群（不影响运行中的普通兵团）
+kilncode board stop --all --json
+
+# 沿用既有 resume 逻辑按 session_id 续接（不重跑已完成波次）
+kilncode resume <session_id>
+kilncode board resume <session_id_1> <session_id_2> --json
+```
+
+- **单线排他**：同一看板同一时刻仅允许单一接管者持有写调度权；多波次协作可用 `board takeover` 或 `dispatch --keep-open` 持有一次性 `lease_token`，完成后调用 `board complete` 停跑。
+- **只读与隔离**：任何外部命令、旁观者或普通指挥官（`/boards [--all]` 与 `board_read` 工具）均可安全只读公开看板；普通兵团的 `corps_send`、`/pause`、`/abort` 无法越界干预无指挥官看板或其他普通兵团内部波次。
+- **账本与回滚**：同仓库下与普通兵团共享文件版本锁和 `file_journal.jsonl`，支持 `kilncode journal <session_id|成员>` 与 `kilncode rollback <session_id|成员>`。
+
+## 图形控制台与全局只读总览
+
+运行 `kilncode overview [--port 端口]` 可随时启动**内置全局只读态势总览页**（无需预先配置模型即可运行）。页面仅监听 `127.0.0.1`、仅允许 `GET`/`HEAD` 请求（任意非 `GET`/`HEAD` 请求即使携带有效 `X-Kiln-Token` 亦返回 HTTP `405`），后端使用只读无写盘发现（`reap=false`），无任何写控制或命令行执行入口，用于一屏查看本机运行中的军团/兵团与纯蜂群数量、模式分布（默认/兵团、多战团、纯蜂群与同仓共存）、指挥官动态及公开蜂群看板。
+
+需要交互式控制单个或多个普通兵团时，运行 `kilncode ui`，或指定 `--port 8321`。服务只监听 IPv4 环回地址，随机生成访问凭据。网址片段不会发给 HTTP 服务，页面读取后将其移入当前标签页的会话存储并清除网址片段。请使用启动时的完整链接。
 
 控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。服务校验唯一 `Host`、`Origin`、`Sec-Fetch-Site`（仅接受缺省、`same-origin` 或 `none`），所有 API 请求使用常量时间比对 `X-Kiln-Token`。`/api/events` 同时最多允许 16 条并发 SSE 流（超出返回 HTTP `429`），多标签页通过 Web Locks 与 `BroadcastChannel` 共享单条连接以免耗尽浏览器连接或服务端线程。网页还支持 `journal`（按兵团真实工作区路径解析，兼容 `-C` 与相对 `KILNCODE_HOME`，待确认冲突时仍只读返回已提交记录）、`board`、`resume`，以及对历史兵团的 `tail_turns`（`limit` 限 `1..50`）。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程，并将标准错误重定向至 `run/<代号>.stderr.log`（随 `kilncode clean` 一并清理）以便排查启动失败；启动超时会终止并回收子进程组。通过 `-C` 从其他目录启动时，后台进程继承解析后的绝对状态目录。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。单次 CLI 调用也支持显式 `run` 子命令与 `--max-steps N` 步数上限（退出码 `0` 正常、`1` 错误、`3` 五次尝试后停机、`130` 中断）。
