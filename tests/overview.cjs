@@ -144,6 +144,61 @@ async function authChannelAndHygiene(browser, target) {
       afterNewer: "7",
       afterStale: "7",
     });
+    // Hold a snapshot across repeated refresh requests. An SSE update must survive
+    // the older HTTP response and the UI must expose incomplete snapshots.
+    const observations = await authed.evaluate(async () => {
+      const current = lastData;
+      const frame = (revision, count) => ({
+        ...current, revision, generated_ms: current.generated_ms + revision,
+        summary: {...current.summary, active_swarms: count, omitted_records: 1},
+        swarms: [{name: "pending", state: "running", active_workers: 1, session_id: "open-1",
+          active_units: [{name: "api-worker", status: "running", wave_index: 3, task: "validate",
+            tool: "edit_file", path: "src/unique-path.py"}]}],
+        corps: [{corps_id: "waves", units_omitted: 2, active_workers: 1, units: [
+          {name: "tester", status: "running", wave_index: 2, active: true, unit_id: "a-2"},
+          {name: "tester", status: "done", wave_index: 1, active: false, unit_id: "a-1"},
+        ]}],
+      });
+      const rev = current.revision + 100;
+      let unblock;
+      const pending = new Promise(resolve => { unblock = resolve; });
+      let calls = 0;
+      window.fetch = async () => {
+        calls++;
+        await pending;
+        return {ok: true, status: 200, json: async () => frame(rev, 2)};
+      };
+      const requests = [refresh(), refresh(), refresh()];
+      const inFlight = calls;
+      handleEvent({snapshot: frame(rev + 1, 3)});
+      unblock();
+      await Promise.all(requests);
+      const selector = s => document.querySelector(s)?.textContent || "";
+      const swarm = selector(".swarm-card");
+      const corps = selector(".corps-card");
+      const count = selector("#count-active-swarms");
+      const banner = selector("#banner");
+      const search = document.querySelector("#search");
+      search.value = "unique-path";
+      search.dispatchEvent(new Event("input"));
+      const matches = document.querySelectorAll(".swarm-card").length;
+      search.value = "";
+      search.dispatchEvent(new Event("input"));
+      handleEvent({snapshot: {...frame(rev + 2, 1), summary: {omitted_records: 0}}});
+      const cleared = document.querySelector("#banner").hidden;
+      window.fetch = async () => { throw new Error("connection unavailable"); };
+      sseOnline = true;
+      await refresh();
+      const state = selector("#live-text");
+      return {inFlight, count, matches, cleared, visible: swarm.includes("api-worker") &&
+          swarm.includes("edit_file") && swarm.includes("unique-path"),
+        waves: corps.includes("第 1 波") && corps.includes("第 2 波") && corps.includes("另有 2"),
+        omitted: banner.includes("1") && banner.includes("记录"), stale: state.includes("延迟")};
+    });
+    assert.deepEqual(observations, {
+      inFlight: 1, count: "3", matches: 1, cleared: true, visible: true,
+      waves: true, omitted: true, stale: true,
+    });
   } finally {
     await ctx.close();
   }

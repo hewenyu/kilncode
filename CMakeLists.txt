@@ -151,7 +151,7 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contracts.py")
-    foreach(suite cli_args clean_scope board_cli board_resume board_input board_stop board_interrupted board_outcome board_messages board_paging kernel collaboration swarm swarm_board extensions web overview rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context activity)
+    foreach(suite cli_args clean_scope board_cli board_resume board_input board_stop board_interrupted board_outcome board_messages board_paging overview_live overview_partial overview_waves batch_context kernel collaboration swarm swarm_board extensions web overview rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context activity)
         add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)
