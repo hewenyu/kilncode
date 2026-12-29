@@ -40,6 +40,50 @@ Json clip_json_strings(const Json& value, size_t max_str = 2048) {
     }
     return value;
 }
+
+Json board_for_tool(const Json& raw, const Settings& cfg, size_t limit, size_t budget) {
+    auto board = sanitize_swarm_public(raw, &cfg, limit, /*include_pending_ids=*/false);
+    auto& reports = board.at("reports");
+    const auto total =
+        board.value("completed_workers", size_t{}) + board.value("failed_workers", size_t{});
+    board["reports_omitted"] = total - reports.size();
+    board["changes_omitted"] = board.at("changes_count").get<size_t>() - board.at("changes").size();
+    if (dump(board).size() <= budget) return board;
+
+    // Drop duplicate path lists before sacrificing any report summaries.
+    board["changes_omitted"] = board.at("changes_count");
+    board["changes"].clear();
+    if (dump(board).size() <= budget) return board;
+    for (auto& report : reports) {
+        auto& paths = report.at("changes");
+        report["changes_omitted"] = report.value("changes_omitted", size_t{}) + paths.size();
+        paths.clear();
+    }
+    if (dump(board).size() <= budget) return board;
+
+    // Reserve the board's identity, state and counts, then fill with the newest reports.
+    auto recent = std::move(reports);
+    reports = Json::array();
+    board["reports_omitted"] = total;
+    const auto latest = recent.empty() ? 0 : dump(recent.back()).size() + 1;
+    if (dump(board).size() + latest > budget) {
+        board["compact"] = true;
+        board["active_units_omitted"] = board.at("active_units").size();
+        board["active_units"].clear();
+        for (auto field :
+             {"executor", "executor_model", "root", "goal", "label", "progress_summary"})
+            board.erase(field);
+    }
+    size_t used = dump(board).size();
+    for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+        used += dump(*it).size() + 1;
+        if (used > budget) break;
+        reports.push_back(std::move(*it));
+    }
+    std::reverse(reports.begin(), reports.end());
+    board["reports_omitted"] = total - reports.size();
+    return board;
+}
 } // namespace
 
 void ToolDispatcher::validate(const Json& schema, const Json& data, const std::string& at,
@@ -162,7 +206,10 @@ Json ToolDispatcher::schemas() const {
                  {{"type", "string"}, {"enum", {"git-write", "pkg-install", "build-test"}}}}},
                {"command"}));
     if (unit.active()) {
-        add("unit_send", "Send a note inside this wave to another named unit or leader.",
+        add("unit_send",
+            "Send a note to another named unit in this wave. Notes to leader go to the commander "
+            "or board dispatch caller in the size-limited wave result. Excess notes may be omitted. "
+            "Include blockers in your final report.",
             object({{"to", str("Unit name or leader")}, {"content", str("Note")}},
                    {"to", "content"}));
         add("unit_receive",
@@ -188,12 +235,14 @@ Json ToolDispatcher::schemas() const {
             "Post a concise team-wide decision, blocker, bug, or territory update.",
             object({{"content", str("Update")}, {"kind", str("Category")}}, {"content"}));
         add("board_read",
-            "Read public commanderless swarm board(s) as a concise redacted summary without "
-            "waking any commander. Pass target (session_id or unique name) for one board, or "
-            "all=true to list boards across all workspaces.",
+            "Read public redacted swarm boards without waking a commander. Pass target for one "
+            "board. Otherwise list active boards first, newest updates first, across all projects "
+            "if all=true. Pass next_offset as offset for the next page (1-based). Use limit to "
+            "set the maximum recent reports per board (default 10).",
             object({{"all", {{"type", "boolean"}}},
                     {"target", str("Optional board session_id or unique name")},
-                    {"limit", integer(20)}}));
+                    {"limit", integer(20)},
+                    {"offset", integer(1000000)}}));
         auto task = object({{"name", str("Short unique name")},
                             {"task", str("Self-contained task, constraints and expected report")},
                             {"context", str("Relevant local context only")},
@@ -425,33 +474,46 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
         return {"posted"};
     }
     if (name == "board_read") {
-        const size_t limit = static_cast<size_t>(a.value("limit", 10));
+        const auto limit = a.value("limit", size_t{10});
         if (a.contains("target")) {
+            if (a.contains("offset")) throw Error("offset applies only to board lists");
             const auto target = a.at("target").get<std::string>();
             if (target.empty()) throw Error("target must not be empty");
             auto found = find_swarm_board(cfg.paths, target, /*reap=*/false);
             if (!found) throw Error("unknown swarm board: " + target);
-            auto pub = sanitize_swarm_public(*found, &cfg, limit, /*include_pending_ids=*/false);
-            auto out = dump(pub);
-            if (out.size() > output_limit) {
-                pub["reports"] = Json::array();
-                pub["omitted"] = Json::array({"reports"});
-                out = dump(pub);
-            }
-            return {std::move(out)};
+            return {dump(board_for_tool(*found, cfg, limit, output_limit))};
         }
-        auto raw_rows = discover_swarms(cfg.paths, a.value("all", false), /*reap=*/false);
-        Json page = Json::array();
-        size_t used = 2;
-        for (const auto& row : raw_rows) {
-            auto pub = sanitize_swarm_public(row, &cfg, std::min<size_t>(limit, 5),
-                                             /*include_pending_ids=*/false);
-            const auto size = dump(pub).size() + 1;
-            if (used + size > output_limit - 128 && !page.empty()) break;
-            used += size;
-            page.push_back(std::move(pub));
+        auto rows = discover_swarms(cfg.paths, a.value("all", false), /*reap=*/false);
+        auto active = [](const Json& row) {
+            auto state = row.value("board_state", "open");
+            return state == "open" || state == "running";
+        };
+        std::sort(rows.begin(), rows.end(), [&](const Json& x, const Json& y) {
+            if (active(x) != active(y)) return active(x);
+            auto tx = x.value("updated_ms", int64_t{}), ty = y.value("updated_ms", int64_t{});
+            if (tx != ty) return tx > ty;
+            return x.at("session_id") < y.at("session_id");
+        });
+
+        const auto offset = a.value("offset", size_t{1});
+        Json page = {{"boards", Json::array()}, {"total", rows.size()}, {"offset", offset},
+                     {"next_offset", rows.size()}, {"boards_omitted", rows.size()}};
+        // Reserve the full envelope, including the longest possible cursor and remaining count.
+        const auto budget = output_limit - dump(page).size();
+        size_t used = 0;
+        size_t index = std::min(offset - 1, rows.size());
+        for (; index < rows.size(); ++index) {
+            auto board = board_for_tool(rows[index], cfg, limit, budget);
+            used += dump(board).size() + (page["boards"].empty() ? 0 : 1);
+            if (used > budget) break;
+            page["boards"].push_back(std::move(board));
         }
-        return {dump({{"boards", std::move(page)}, {"total", raw_rows.size()}})};
+        page["boards_omitted"] = rows.size() - index;
+        if (index < rows.size())
+            page["next_offset"] = index + 1;
+        else
+            page.erase("next_offset");
+        return {dump(page)};
     }
     auto* plugin = plugins.find(name);
     if (!plugin) throw Error("unknown tool: " + name);

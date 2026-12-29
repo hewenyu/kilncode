@@ -261,7 +261,7 @@ class Overview(CLI):
                 {"name": "ok-unit", "task": "write ok file", "files": ["ok.txt"]},
                 {"name": "fail-unit", "task": "run failing shell check"},
             ]),
-            "--json",
+            "--json", code=4,
         )
 
         # Closed swarm in repo_swarms.

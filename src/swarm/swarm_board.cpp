@@ -354,6 +354,11 @@ std::unique_ptr<Settings> make_scrubber(const Paths& base_paths, const std::stri
     }
 }
 
+void print_lease_hint() {
+    std::cout << "  继续派工请传 --token，保留接管权需每次传 --keep-open。"
+                 "结束接管用 kilncode board complete。\n";
+}
+
 void print_board_line(const Json& b) {
     const auto state = b.value("state", "open");
     const auto status = b.value("status", state);
@@ -403,9 +408,19 @@ class SwarmBoardRunner final : public WaveHost {
 
     void emit(const Json& event) {
         if (!server_) return;
-        if (event.contains("provider_opaque")) {
+        // Observers may see progress but are not the recipients of controller notes.
+        bool leader_note = false;
+        if (event.contains("payload") && event.at("payload").contains("arguments")) {
+            const auto& payload = event.at("payload");
+            const auto& args = payload.at("arguments");
+            leader_note = (payload.value("name", "") == "unit_send" ||
+                           payload.value("tool_name", "") == "unit_send") &&
+                          args.contains("to") && args.at("to") == "leader";
+        }
+        if (leader_note || event.contains("provider_opaque")) {
             auto cleaned = event;
             cleaned.erase("provider_opaque");
+            if (leader_note) cleaned["payload"]["arguments"].erase("content");
             server_->publish(cleaned);
         } else {
             server_->publish(event);
@@ -1093,6 +1108,10 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
                  {"changes", std::move(changes)},
                  {"risks", std::move(risks)},
                  {"finished_ms", r.value("finished_ms", int64_t{})}});
+            const auto shown = reports.back().at("changes").size();
+            if (r.contains("changes") && r.at("changes").is_array() &&
+                r.at("changes").size() > shown)
+                reports.back()["changes_omitted"] = r.at("changes").size() - shown;
         }
     }
 
@@ -1357,11 +1376,13 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
 
         auto pub = sanitize_swarm_public(meta, &cfg, 20, false);
         pub["lease_token"] = lease_token;
+        pub["next_action"] = "dispatch_or_complete";
         if (opt.json)
             std::cout << dump(pub, 2) << "\n";
         else {
             print_board_line(pub);
             std::cout << "  lease_token: " << lease_token << "\n";
+            print_lease_hint();
         }
         return 0;
     }
@@ -1498,18 +1519,41 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
         if (opt.keep_open && !issued_token.empty() && runner.meta().value("board_state", "") == "running")
             pub["lease_token"] = issued_token;
         if (wave_report.is_object()) {
+            // Return notes only to this dispatch. Never copy them into board metadata.
             pub["wave_result"] = {{"wave", wave_report.value("wave", "")},
                                   {"ok", result.status == "ok"},
-                                  {"reports", wave_report.value("reports", Json::array())}};
+                                  {"reports", wave_report.value("reports", Json::array())},
+                                  {"messages", wave_report.value("messages", Json::array())},
+                                  {"messages_omitted", wave_report.value("messages_omitted", 0)}};
+            runner.settings().scrub(pub["wave_result"]["messages"]);
         }
+        const bool claimed = pub.at("state") == "running";
+        const bool aborted = runner.closed_by_stop() || interrupted || terminating;
+        const bool ok = result.status == "ok";
+        pub["next_action"] = claimed ? "dispatch_or_complete" : "resume";
         if (opt.json) {
             std::cout << dump(pub, 2) << "\n";
         } else {
             print_board_line(pub);
+            if (pub.contains("wave_result")) {
+                const auto& wave = pub.at("wave_result");
+                for (const auto& note : wave.at("messages"))
+                    std::cout << "  " << printable(note.value("from", "")) << " → leader  "
+                              << one_line(note.value("content", ""), output_limit) << "\n";
+                if (auto omitted = wave.value("messages_omitted", 0))
+                    std::cout << "  messages_omitted: " << omitted << "\n";
+            }
             if (pub.contains("lease_token"))
                 std::cout << "  lease_token: " << pub.at("lease_token").get<std::string>() << "\n";
+            if (!ok && !aborted) std::cerr << "本波有成员失败，请用 kilncode board read "
+                                          << runner.session_id() << " 核对结果和改动。\n";
+            if (claimed)
+                print_lease_hint();
+            else
+                std::cout << "  继续任务用 kilncode board resume " << runner.session_id() << "\n";
         }
-        return (runner.closed_by_stop() || interrupted || terminating) ? 130 : 0;
+        if (aborted) return 130;
+        return ok ? 0 : 4;
     }
 
     if (sub == "approve") {

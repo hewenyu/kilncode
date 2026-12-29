@@ -33,11 +33,13 @@ inline std::string board_help(std::string_view sub) {
         usage += "<看板> [--limit N]\n";
     else if (sub == "takeover")
         usage += "<看板> --controller 接管者\n"
-                 "  保存返回的 lease_token，后续派工或结束时用作 --token。\n";
+                 "  保存返回的 lease_token，后续派工或结束时用作 --token。\n"
+                 "  每次继续保留接管权都要在 dispatch 中传 --keep-open，否则本波结束后停跑。\n";
     else if (sub == "dispatch")
         usage += R"(<看板> --controller 接管者 [--token 令牌] [--keep-open]
   选用 --unit JSON（可重复）、--units-json JSON 或 --units-file 路径（- 读标准输入）。
-  已接管时传入 --token。默认完成后停跑，--keep-open 保留接管权。
+  已接管时传入 --token。默认完成后停跑，需继续接管时每次派工都要传 --keep-open。
+  退出码  0 全部成功  1 请求错误  4 有成员失败  130 中断
   示例  kilncode board dispatch demo --controller ops --unit '{"task":"检查接口","files":[]}' --json
 )";
     else if (sub == "complete")
