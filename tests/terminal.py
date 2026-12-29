@@ -201,6 +201,28 @@ class Terminal(CLI):
         self.w.expect("draft received")
         self.assertEqual(self.tasks(), ["run", "草原文\n" + "line\n" * 1200 + "件稿"])
 
+    def test_ctrl_c_closes_tool_details_before_the_editor_returns(self):
+        # Keep the tool active so a prompt cannot silently re-enable editor keys.
+        self.sequence(answer(call("shell", {"command":
+                          "touch ready; until test -e release; do sleep .05; done"})),
+                      answer(text="completed normally"))
+        self.w.send("run")
+        try:
+            self.wait((self.root / "ready").exists)
+            interrupt = termios.tcgetattr(self.w.master)[6][termios.VINTR]
+            self.type("draft\024")
+            self.w.expect("执行详情", timeout=2)
+            self.type("ignored\003")
+            self.w.expect("Esc 中止", timeout=2)
+            # Closing the reader restores normal signal handling during tools.
+            self.assertEqual(termios.tcgetattr(self.w.master)[6][termios.VINTR], interrupt)
+        finally:
+            (self.root / "release").touch()
+        self.w.expect("completed normally")
+        self.w.expect("term › draft")
+        self.type("\025")
+        self.assertEqual(self.tasks(), ["run"])
+
     def test_shell_details_scroll_during_next_tool_without_editing_typeahead(self):
         listing = "i=1; while [ $i -le 70 ]; do printf 'row-%03d\\n' $i; i=$((i+1)); done"
         blocking = "touch ready; while [ ! -f done ]; do sleep .05; done"
