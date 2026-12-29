@@ -47,7 +47,7 @@ const std::vector<MenuItem>& slash_commands() {
         {"/resume", "/resume [代号]", "解除暂停"},
         {"/abort", "/abort <代号>", "中止当前操作"},
         {"/rollback", "/rollback [轮次]", "撤销文件改动"},
-        {"/clean", "/clean [代号]", "清理已离线的历史"},
+        {"/clean", "/clean <代号> | /clean --all", "清理本工作区离线历史，批量需确认"},
         {"/quit", "/quit", "退出会话"},
     };
     return items;
@@ -1264,6 +1264,7 @@ bool Corps::command(const std::string& line) {
         std::cerr << "  " << printable(files_.rollback(opt_.id, turn).content) << "\n";
     } else if (cmd == "/journal" || cmd == "/forge" || cmd == "/clean") {
         Options query;
+        std::function<bool()> confirm_clean;
         query.command = cmd.substr(1);
         if (cmd == "/journal") {
             auto who = next_word(input);
@@ -1276,12 +1277,19 @@ bool Corps::command(const std::string& line) {
             query.args = {hash, name};
         } else {
             auto who = next_word(input);
-            if (!who.empty()) {
+            if (who.empty() || !next_word(input).empty())
+                throw Error("用法 /clean <代号> 或 /clean --all");
+            if (who == "--all") {
+                query.clean_all = true;
+                confirm_clean = [this] {
+                    return read_field("输入 yes 确认清理", [this] { check(); }) == "yes";
+                };
+            } else {
                 if (who == opt_.id) throw Error("cannot clean the active corps");
                 query.args.push_back(who);
             }
         }
-        history(cfg_, query);
+        history(cfg_, query, confirm_clean);
     } else if (cmd == "/stats" || cmd == "/scripts" || cmd == "/show" || cmd == "/context" ||
                cmd == "/candidates") {
         Options query;

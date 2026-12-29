@@ -17,7 +17,7 @@ class Kernel(CLI):
         self.config(self.data)
 
     def test_collaboration_commands_preserve_multiline_paste(self):
-        self.cli("--name", "peer", "initial")
+        self.cli("run", "--name", "peer", "initial")
         win = self.window("author")
         space = next(p for p in (self.home / "workspaces").iterdir() if p.is_dir())
         for command in ("/msg peer", "/urgent peer", "@peer", "/post"):
@@ -37,9 +37,9 @@ class Kernel(CLI):
         self.assertEqual(route["routing"]["commander"]["reasoning_level"], "max")
         self.assertIsNone(route["routing"]["executor"]["reasoning_level"])
         self.assertEqual(route["candidates"]["commander"][0]["levels"], ["high", "max"])
-        self.assertIn("high, max", self.cli("--commander-effort", "low", "stop", code=1).stderr)
-        self.assertIn("candidate", self.cli("--executor", "locked", "stop", code=1).stderr)
-        self.assertIn("missing KILNCODE_API_KEY", self.cli("no key", code=1,
+        self.assertIn("high, max", self.cli("run", "--commander-effort", "low", "stop", code=1).stderr)
+        self.assertIn("candidate", self.cli("run", "--executor", "locked", "stop", code=1).stderr)
+        self.assertIn("missing KILNCODE_API_KEY", self.cli("run", "no key", code=1,
                                                             env={"KILNCODE_API_KEY": ""}).stderr)
         for layer in [
             {"roles": {"commander": {"default_reasoning": "low"}}},
@@ -147,7 +147,7 @@ class Kernel(CLI):
                       stream({"type": "response.output_item.done", "item": call(
                           "edit_file", {"path": "unsafe", "new_str": "not reached"})}),
                       answer(text="recovered"))
-        self.assertIn("HALTED", self.cli("--name", "red", "keep work", code=3).stderr)
+        self.assertIn("HALTED", self.cli("run", "--name", "red", "keep work", code=3).stderr)
         self.assertFalse((self.root / "unsafe").exists())
         self.assertEqual(len(self.api.requests), 5)
         row = self.rows()[0]
@@ -163,14 +163,14 @@ class Kernel(CLI):
         self.assertEqual(self.rows()[0]["status"], "idle")
         self.assertEqual([e["type"] for e in self.events()].count("user_input"), 1)
         self.sequence((400, {"error": {"message": "invalid input " + KEY}}))
-        self.cli("bad request", code=1)
+        self.cli("run", "bad request", code=1)
         self.assertEqual(len(self.api.requests), 7)
 
     def test_compaction_preserves_raw_data_and_repairs_crash_tail(self):
         high = answer(text="preserve this")
         high["usage"]["input_tokens"] = 180000
         self.sequence(high, answer(text="replayed"), answer(text="after crash"))
-        self.cli("--name", "blue", "initial prompt")
+        self.cli("run", "--name", "blue", "initial prompt")
         events = self.events()
         self.assertEqual(events[-1]["type"], "compaction")
         self.assertEqual(events[-1]["payload"]["trigger"], "threshold")
@@ -199,8 +199,8 @@ class Kernel(CLI):
                              {"type": "response.completed", "response": answer(text=KEY)}),
                       answer(call("shell", {"command": "printenv KILNCODE_API_KEY || echo removed"})),
                       answer(text="ok"))
-        self.assertIn("[REDACTED]", self.cli("one").stdout)
-        self.cli("two")
+        self.assertIn("[REDACTED]", self.cli("run", "one").stdout)
+        self.cli("run", "two")
         self.assertIn("removed", outputs(self.api.requests[-1][2])[0])
         for path in self.home.rglob("*"):
             if path.is_file():
@@ -217,7 +217,7 @@ class Kernel(CLI):
         self.sequence(stream(*chunks, end),
                       stream(*chunks, {"type": "response.function_call_arguments.done", "output_index": 0}, end),
                       answer(text="ready"))
-        self.cli("try delta input")
+        self.cli("run", "try delta input")
         self.assertEqual((self.root / "added").read_text(), "created")
         events = [e["type"] for e in self.events()]
         self.assertEqual(events.count("upstream_retry"), 1)
@@ -233,7 +233,7 @@ class Kernel(CLI):
                              call("edit_file", {"path": "unsafe/unwanted", "new_str": "bad"}, "c"),
                              call("edit_file", {"path": "script.sh", "old_str": "old", "new_str": "new"}, "d")),
                       answer(text="blocked"))
-        self.cli("invalid", code=1)
+        self.cli("run", "invalid", code=1)
         self.assertFalse((self.base / "unwanted").exists())
         self.assertEqual(path.read_text(), "#!/bin/sh\necho old\n")
         out = outputs(self.api.requests[1][2])
@@ -244,7 +244,7 @@ class Kernel(CLI):
         self.sequence(answer(call("read_file", {"path": "script.sh"})),
                       answer(call("edit_file", {"path": "script.sh", "old_str": "old", "new_str": "new"})),
                       answer(text="done"))
-        self.cli("--name", "edit", "update")
+        self.cli("run", "--name", "edit", "update")
         self.assertEqual(path.stat().st_mode & 0o777, 0o755)
         self.assertIn("echo new", path.read_text())
         body = self.api.requests[-1][2]
@@ -262,8 +262,8 @@ class Kernel(CLI):
         res = answer(text="cache test")
         res["usage"].update(input_tokens=100000, input_tokens_details={"cached_tokens": 85000})
         self.sequence(msg, res)
-        self.cli("--commander", "budget", "--name", "a", "one")
-        self.cli("--commander", "pair", "--name", "b", "two")
+        self.cli("run", "--commander", "budget", "--name", "a", "one")
+        self.cli("run", "--commander", "pair", "--name", "b", "two")
         self.assertEqual(self.events("a")[-1]["type"], "compaction")
         self.assertEqual(self.events("a")[-2]["token_usage"]["input"], 163011)
         self.assertEqual(self.events("b")[-1]["type"], "assistant_output")
@@ -276,14 +276,14 @@ class Kernel(CLI):
     def test_auto_compaction_preserves_current_task_verbatim(self):
         self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
         prompt = "keep this whole task\n" + "x" * 22100 + "\nUNIQUE CONSTRAINT AT THE END"
-        self.cli("--name", "fresh", prompt)
+        self.cli("run", "--name", "fresh", prompt)
         self.assertEqual(self.api.requests[0][2]["input"][-1]["content"], prompt)
         self.assertEqual(self.context("fresh", 1), self.api.requests[0][2])
-        self.cli("--name", "history", "first")
+        self.cli("run", "--name", "history", "first")
         self.cli("resume", "history", prompt)
         self.assertEqual(self.api.requests[-1][2]["input"][-1]["content"], prompt)
         self.assertTrue(any(e["type"] == "compaction" for e in self.events("history")))
-        self.assertIn("context_limit", self.cli("x" * 38000, code=1).stderr)
+        self.assertIn("context_limit", self.cli("run", "x" * 38000, code=1).stderr)
         self.assertEqual(len(self.api.requests), 3)
 
     def test_misreported_token_usage_does_not_disable_compaction(self):
@@ -293,7 +293,7 @@ class Kernel(CLI):
         # The fixture claims seven input tokens no matter how many large results it receives.
         self.sequence(*(answer(call("read_file", {"path": "log.txt"}, f"read_{i}")) for i in range(16)),
                       answer(text="reviewed"), answer(text="continued"))
-        self.cli("--name", "rolling", "retain this exact constraint")
+        self.cli("run", "--name", "rolling", "retain this exact constraint")
         self.cli("resume", "rolling", "verify again")
         events = self.events("rolling")
         self.assertGreaterEqual(sum(e["type"] == "compaction" for e in events), 4)
@@ -319,15 +319,16 @@ class Kernel(CLI):
                         "KILNCODE_BASE_URL": None, "ANTHROPIC_AUTH_TOKEN": "mock-fallback-tok-1234",
                         "KILN_BASE_URL": url}
         self.sequence(answer(text="fallback ok"))
-        self.assertIn("fallback ok", self.cli("hello", env=fallback_env).stdout)
+        self.assertIn("fallback ok", self.cli("run", "hello", env=fallback_env).stdout)
         self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer mock-fallback-tok-1234")
         self.sequence(anthropic(text="msg fallback ok"))
-        self.assertIn("msg fallback ok", self.cli("--commander", "flash-messages", "hello", env=fallback_env).stdout)
+        self.assertIn("msg fallback ok",
+                      self.cli("run", "--commander", "flash-messages", "hello", env=fallback_env).stdout)
         self.assertEqual(self.api.requests[-1][0], "/v1/messages")
         self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer mock-fallback-tok-1234")
         self.assertIsNone(self.api.requests[-1][1].get("x-api-key"))
         # Explicit empty KILNCODE_API_KEY still fails instead of falling back.
-        self.cli("blocked", code=1, env={**fallback_env, "KILNCODE_API_KEY": ""})
+        self.cli("run", "blocked", code=1, env={**fallback_env, "KILNCODE_API_KEY": ""})
 
         # 2. Custom header, query, header_envs, custom endpoint_path, and inline secret rejection.
         bad = {"profiles": {"bad": {"protocol": "openai_responses", "model": "m",
@@ -373,25 +374,25 @@ class Kernel(CLI):
                       answer(text="sprite direct ok"), anthropic(text="sprite auto ok"))
         extra_env = {"MOCK_GW_KEY": "mock-gw-secret-999", "MOCK_ORG_KEY": "mock-org-secret-888",
                      "MOCK_AUTH_TOKEN": "mock-auto-tok-777"}
-        self.cli("--commander", "hdr", "t1", env=extra_env)
+        self.cli("run", "--commander", "hdr", "t1", env=extra_env)
         p, h, _ = self.api.requests[-1]
         self.assertEqual(p, "/custom/msg")
         self.assertEqual(h["X-Custom-Key"], "mock-gw-secret-999")
         self.assertEqual(h["X-Org"], "mock-org-secret-888")
         self.assertEqual(h["X-App"], "kiln")
         self.assertIsNone(h.get("Authorization"))
-        self.cli("--commander", "qry", "t2", env=extra_env)
+        self.cli("run", "--commander", "qry", "t2", env=extra_env)
         self.assertEqual(self.api.requests[-1][0], "/responses?token=mock-gw-secret-999")
-        self.cli("--commander", "auto_tok", "t2b", env=extra_env)
+        self.cli("run", "--commander", "auto_tok", "t2b", env=extra_env)
         p, h, _ = self.api.requests[-1]
         self.assertEqual(p, "/v1/messages")
         self.assertEqual(h["Authorization"], "Bearer mock-auto-tok-777")
         self.assertIsNone(h.get("x-api-key"))
-        self.cli("--commander", "sprite_direct", "t3")
+        self.cli("run", "--commander", "sprite_direct", "t3")
         p, h, _ = self.api.requests[-1]
         self.assertEqual(p, "/gw/openrouter/conn_1/v1/responses")
         self.assertIsNone(h.get("Authorization"))
-        self.cli("--commander", "sprite_auto", "t4")
+        self.cli("run", "--commander", "sprite_auto", "t4")
         p, h, _ = self.api.requests[-1]
         self.assertEqual(p, "/auto-gw/v1/messages")
         self.assertEqual(h["Sprites-Api-Version"], "2026-12-01")
@@ -413,7 +414,7 @@ class Kernel(CLI):
             dict(answer(text="finished"), usage={"input_tokens": 7000, "output_tokens": 100}),
             answer(text="continued"))
         goal = "UNIQUE_END_OF_TURN_GOAL_MARKER"
-        self.cli("--name", "tail", goal, code=1)
+        self.cli("run", "--name", "tail", goal, code=1)
         first_body = self.api.requests[0][2]
         self.assertEqual(first_body.get("include"), ["reasoning.encrypted_content"])
         self.assertEqual(first_body.get("max_output_tokens"), 16384)
@@ -446,7 +447,7 @@ class Kernel(CLI):
             answer(call("read_file", {"path": "crlf.txt"}, "f2")),
             answer(call("edit_file", {"path": "crlf.txt", "old_str": "one\ntwo", "new_str": "alpha\nbeta"}, "e2")),
             answer(text="turn2 done"))
-        self.cli("--name", "ux1", "first edit")
+        self.cli("run", "--name", "ux1", "first edit")
         self.assertIn("sub/", outputs(self.api.requests[1][2])[0])
         self.assertNotIn(".env", outputs(self.api.requests[1][2])[0])
         self.assertEqual(crlf.read_bytes(), b"one\r\ntwo\r\n")
@@ -470,16 +471,16 @@ class Kernel(CLI):
         self.assertEqual([r["corps_id"] for r in self.rows()], ["uxcmd"])
 
     def test_clean_checks_instance_lock_during_resume(self):
-        self.cli("--name", "keep", "first")
+        self.cli("run", "--name", "keep", "first")
         sock = Path(self.rows()[0]["socket"])
         meta, lock = sock.with_suffix(".meta.json"), sock.with_suffix(".lock")
         offline, inode = meta.read_bytes(), lock.stat().st_ino
-        self.cli("--name", "old", "obsolete")
+        self.cli("run", "--name", "old", "obsolete")
         win = self.window("keep", resume=True)
         # Recreate the pre-publication window: resume owns the lock and log,
         # but the last visible snapshot still says offline with pid=0.
         meta.write_bytes(offline)
-        self.assertEqual(json.loads(self.cli("clean", "--json").stdout), {"cleaned": ["old"]})
+        self.assertEqual(json.loads(self.cli("clean", "--all", "--json").stdout), {"cleaned": ["old"]})
         self.assertIn("cannot clean", self.cli("clean", "keep", code=1).stderr)
         self.assertTrue(sock.is_socket())
         win.send("continued")
@@ -494,7 +495,7 @@ class Kernel(CLI):
     @unittest.skipUnless(hasattr(fcntl, "F_SETLEASE") and Path("/proc/self/fd").is_dir(),
                          "needs Linux file leases and procfs")
     def test_clean_waits_for_resume_to_publish_online(self):
-        self.cli("--name", "keep", "first")
+        self.cli("run", "--name", "keep", "first")
         run = Path(self.rows()[0]["socket"]).parent
         log = run.parent / "sessions" / "keep.jsonl"
         names = self.home / "workspaces" / ".names.lock"
@@ -537,7 +538,7 @@ class Kernel(CLI):
         self.assertTrue(self.events("keep"))
 
     def test_clean_does_not_report_failed_removal_as_success(self):
-        self.cli("--name", "keep", "first")
+        self.cli("run", "--name", "keep", "first")
         inbox = Path(self.rows()[0]["socket"]).with_suffix(".inbox.jsonl")
         inbox.mkdir()
         (inbox / "blocker").touch()
@@ -548,7 +549,7 @@ class Kernel(CLI):
         inbox.rmdir()
         partial = inbox.with_name(inbox.name + ".saved.partial")
         partial.touch()
-        self.assertEqual(json.loads(self.cli("clean", "--json").stdout), {"cleaned": ["keep"]})
+        self.assertEqual(json.loads(self.cli("clean", "--all", "--json").stdout), {"cleaned": ["keep"]})
         self.assertFalse(partial.exists())
 
     def start_paste(self):
@@ -616,13 +617,13 @@ class Kernel(CLI):
         self.sequence(answer(call("shell", {"command": f"python3 -c 'import sys,time; sys.stdout.write(\"x\"*{pad}+\"{secret}\"); sys.stdout.flush(); time.sleep(5)'",
                                             "timeout_sec": 1})),
                       answer(text="ok"))
-        self.cli("--name", "clipsec", "check timeout", env=env, code=1)
+        self.cli("run", "--name", "clipsec", "check timeout", env=env, code=1)
         self.assertNotIn(secret, self.cli("show", "clipsec", "--json", env=env).stdout)
         self.assertNotIn(secret[:12], self.cli("show", "clipsec", "--json", env=env).stdout)
         # Literal corps named "last" resolves to itself instead of a newer corps.
         self.sequence(answer(text="from last"), answer(text="from newer"))
-        self.cli("--name", "last", "first")
-        self.cli("--name", "newer", "second")
+        self.cli("run", "--name", "last", "first")
+        self.cli("run", "--name", "newer", "second")
         last_ev = json.loads("[" + ",".join(self.cli("show", "last", "--json").stdout.splitlines()) + "]")
         self.assertEqual(last_ev[0]["corps_id"], "last")
 
@@ -632,7 +633,7 @@ class Kernel(CLI):
         slash_env = {"KILNCODE_HOME": slash_home}
         self.cli("provider", "add", "lab", "--model", "demo", "--api-key-env", "KILNCODE_API_KEY",
                  "--base-url", self.env["KILNCODE_BASE_URL"], env=slash_env)
-        self.cli("--name", "slash", "hi", env=slash_env)
+        self.cli("run", "--name", "slash", "hi", env=slash_env)
         self.assertEqual((self.base / "new-slash-home").stat().st_mode & 0o777, 0o700)
         # CJK error tail compaction stays valid UTF-8 and completed goal stays chronological.
         self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
@@ -641,7 +642,7 @@ class Kernel(CLI):
             answer(call("shell", {"command": f"python3 -c 'import sys; sys.stdout.write(\"{cjk_err}\"); sys.exit(1)'"})),
             dict(answer(text="已处理第一轮任务"), usage={"input_tokens": 7000, "output_tokens": 100}),
             answer(text="第二轮完成"))
-        self.cli("--name", "cjk", "第一轮删除临时文件", code=1)
+        self.cli("run", "--name", "cjk", "第一轮删除临时文件", code=1)
         events = self.events("cjk")
         comp = next(e for e in events if e["type"] == "compaction")
         self.assertTrue(comp["payload"].get("goal_completed"))
@@ -671,7 +672,7 @@ class Kernel(CLI):
         calls += [call("edit_file", {"path": p, "new_str": "x"}, f"e{i}") for i, p in enumerate(blocked)]
         calls.append(call("read_file", {"path": ".env.example"}, "sample"))
         self.sequence(answer(*calls), answer(text="checked"))
-        self.cli("--name", "priv", "check private paths", code=1)
+        self.cli("run", "--name", "priv", "check private paths", code=1)
         outs = outputs(self.api.requests[1][2])
         for out in outs[:-1]:
             self.assertIn("outside the allowed workspace", out)
@@ -686,7 +687,7 @@ class Kernel(CLI):
                 answer(call("read_file", {"path": "caseprobe.txt"}, "c1")),
                 answer(call("edit_file", {"path": "CASEPROBE.TXT", "old_str": "before", "new_str": "after"}, "c2")),
                 answer(text="updated"))
-            self.cli("--name", "apfs", "edit through mixed case")
+            self.cli("run", "--name", "apfs", "edit through mixed case")
             self.assertEqual(probe.read_text(), "after\n")
             rows = json.loads(self.cli("journal", "apfs", "--json").stdout)
             self.assertEqual([r["path"] for r in rows], ["CaseProbe.txt"])
@@ -706,7 +707,7 @@ class Kernel(CLI):
             "KILN_BASE_URL": None,
             "ANTHROPIC_AUTH_TOKEN": "mock-anthropic-tok-9999",
         }
-        err = self.cli("hello", code=1, env=unconfigured_env).stderr
+        err = self.cli("run", "hello", code=1, env=unconfigured_env).stderr
         self.assertIn("/provider", err)
         self.assertEqual(self.api.requests, [])
         models = json.loads(self.cli("models", env=unconfigured_env).stdout)
@@ -715,7 +716,7 @@ class Kernel(CLI):
         # F-04 positive: explicitly configuring base_url in ~/.kilncode/config.yaml allows fallback.
         (clean_home / "config.yaml").write_text(json.dumps(mock_routes(url)))
         self.sequence(answer(text="explicit config ok"))
-        self.assertIn("explicit config ok", self.cli("hello", env=unconfigured_env).stdout)
+        self.assertIn("explicit config ok", self.cli("run", "hello", env=unconfigured_env).stdout)
         self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer mock-anthropic-tok-9999")
 
         # F-48/effort parity: resolved_auth_env() respects explicitly cleared first key_envs entry.
@@ -732,7 +733,7 @@ class Kernel(CLI):
         parity_env = {"MOCK_FIRST_KEY": "", "MOCK_SECOND_KEY": "mock-second-5678"}
         route = json.loads(self.cli("models", env=parity_env).stdout)
         self.assertEqual(route["routing"]["commander"]["auth_source"], "MOCK_FIRST_KEY")
-        self.assertIn("missing MOCK_FIRST_KEY", self.cli("blocked", code=1, env=parity_env).stderr)
+        self.assertIn("missing MOCK_FIRST_KEY", self.cli("run", "blocked", code=1, env=parity_env).stderr)
 
     def test_shell_prefixes_block_all_bypass_vectors_and_private_paths(self):
         cfg = profiles(self.env["KILNCODE_BASE_URL"])
@@ -811,7 +812,7 @@ class Kernel(CLI):
     def test_config_trust_resume_mode_home_dotfiles_ids_and_cli_flags(self):
         url = self.env["KILNCODE_BASE_URL"]
         # 1. F-14a: resume without --mode must never downgrade global auto to full.
-        self.cli("--name", "keepauto", "initial")
+        self.cli("run", "--name", "keepauto", "initial")
         meta_path = Path(self.rows("keepauto")[0]["socket"]).with_suffix(".meta.json")
         meta = json.loads(meta_path.read_text())
         self.assertEqual(meta["permission_mode"], "full")
@@ -889,7 +890,7 @@ class Kernel(CLI):
                       self.cli("models", code=1, env={"KILNCODE_HOME": str(dangling_home)}).stderr)
 
         # 6. F-16: identifier() rejects leading '-'.
-        self.assertIn("invalid corps ID", self.cli("--name", "-bad", "hi", code=1).stderr)
+        self.assertIn("invalid corps ID", self.cli("run", "--name", "-bad", "hi", code=1).stderr)
         self.assertIn("invalid corps ID", self.cli("status", "--", "--version", code=1).stderr)
         bad_id_cfg = profiles(url)
         bad_id_cfg["profiles"]["-bad"] = {
@@ -921,7 +922,7 @@ class Kernel(CLI):
         # 8. F-60: KILNCODE_HOME="/" rejected; C1 control chars scrubbed while UTF-8 CJK preserved.
         self.assertIn("outside KILNCODE_HOME", self.cli("models", code=1, env={"KILNCODE_HOME": "/"}).stderr)
         self.sequence(answer(text="成功\u009b31mOK"))
-        out = self.cli("c1 check").stdout
+        out = self.cli("run", "c1 check").stdout
         self.assertIn("成功?31mOK", out)
         self.assertNotIn("\u009b", out)
 
@@ -1027,7 +1028,7 @@ class Kernel(CLI):
         json_esc = 'tok+abc/def\\"ghi\\\\jkl'
         self.sequence(answer(text=f"leaked1={lower_pct} leaked2={json_esc}"))
         sec_env = {**self.env, "KILNCODE_API_KEY": special_secret}
-        p = self.cli("--name", "secvar", "check variants", env=sec_env)
+        p = self.cli("run", "--name", "secvar", "check variants", env=sec_env)
         self.assertNotIn(lower_pct, p.stdout)
         self.assertNotIn(json_esc, p.stdout)
         self.assertIn("[REDACTED]", p.stdout)

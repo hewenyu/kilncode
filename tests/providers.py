@@ -38,7 +38,7 @@ class Providers(CLI):
             self.assertEqual([m["profile"] for m in result["candidates"][role]], ["custom"])
             self.assertEqual(result["routing"][role]["profile"], "custom")
         self.assertEqual(result["routing"]["auditor"]["profile"], "custom")
-        self.cli("--commander", "custom", "hello")
+        self.cli("run", "--commander", "custom", "hello")
         path, headers, body = self.api.requests[0]
         self.assertEqual((path, headers["Authorization"], body["model"]),
                          ("/gateway/v1/responses", "Bearer temporary-mock-value", "team-model"))
@@ -49,7 +49,7 @@ class Providers(CLI):
         self.cli(*self.add("second", model="chosen"))
         self.sequence(answer(call("shell", {"command": "printf hello"})),
                       answer(text='{"decision":"allow","reason":"ok"}'), answer(text="done"))
-        self.cli("--mode", "auto", "--commander", "second", "--executor", "second", "inspect")
+        self.cli("run", "--mode", "auto", "--commander", "second", "--executor", "second", "inspect")
         self.assertEqual([b["model"] for _, _, b in self.api.requests], ["chosen"] * 3)
 
     def test_executor_candidates_do_not_pin_the_implicit_auditor(self):
@@ -81,7 +81,7 @@ class Providers(CLI):
             self.assertEqual(saved["routing"][role]["profile"], global_cfg["roles"][role]["default"])
         self.sequence({"type": "message", "content": [{"type": "text", "text": "ok"}],
                        "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}})
-        self.cli("--commander", "custom", "hello", cwd=self.base)
+        self.cli("run", "--commander", "custom", "hello", cwd=self.base)
         path, headers, _ = self.api.requests[0]
         self.assertEqual((path, headers["x-api-key"]), ("/gateway/v1/messages", "temporary-mock-value"))
 

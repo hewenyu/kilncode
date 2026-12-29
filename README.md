@@ -106,7 +106,7 @@ To keep credentials in the environment, set `TEAM_API_KEY` in your shell and pas
 kilncode provider add team --base-url https://api.example.com/v1 \
   --model team-model --api-key-env TEAM_API_KEY --protocol responses
 kilncode models
-kilncode --provider team --model team-model --mode auto "Review recent changes"
+kilncode run --provider team --model team-model --mode auto "Review recent changes"
 ```
 
 For Anthropic Messages, use `--protocol messages`. `--model` looks for the exact upstream model ID before trying a local profile name. Use `--provider` to narrow the search or `--profile` to select a specific local profile. If the model supports it, add `--effort high` or `-c model_reasoning_effort=high` for a one-run override.
@@ -204,6 +204,8 @@ kilncode forge "$HASH" check_project
 ## Recovery & Rollback
 
 - Use `kilncode journal dev` to review diffs and `kilncode rollback dev` (or specify `dev/wave-01/unit-1` and a turn ID) to undo the latest unrolled turn. Rollback refuses to overwrite files whose version changed or whose pre-image cannot be verified; interrupted rollbacks can be safely retried to finish only remaining paths.
+- Start a task with `kilncode run "review the diff"`, `kilncode -- "review the diff"`, or a pipe. An unknown command never starts a task. For board-specific usage, try `kilncode board dispatch --help`.
+- Use `kilncode clean --all` only to remove all offline history for this workspace. The terminal previews the targets and asks for confirmation. With `--json` or noninteractive input the explicit flag is sufficient.
 - `kilncode clean dev` removes offline sessions without undoing files. Reusing a corps name never rolls back a prior generation.
 - If a managed edit reports `journal pending`, fix state-directory permissions and run `kilncode journal --repair --json` to reconcile disk state against the pending record before retrying.
 - Built-in edits verify mtime and SHA-256 before writing. Assigning `files` to an executor restricts writes to those exact paths and removes the shell tool. Scan-tracked shell and writable plugins serialize per workspace while managed edits remain concurrent.

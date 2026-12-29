@@ -165,7 +165,7 @@ class TerminalExit(CLI):
         w = self.window("words")
         w.send("exit code 42")
         w.expect("成功")
-        self.cli("--name", "literal", "exit")
+        self.cli("run", "--name", "literal", "exit")
         for name, task in (("words", "exit code 42"), ("literal", "exit")):
             self.assertEqual([e["payload"]["text"] for e in self.events(name)
                               if e["type"] == "user_input"], [task])

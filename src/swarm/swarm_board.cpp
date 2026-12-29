@@ -170,13 +170,6 @@ Json unit_task_schema(const Settings& cfg) {
 }
 
 Json parse_units_input(const BoardOptions& opt, const Settings& cfg) {
-    const int sources = (!opt.units.empty() ? 1 : 0) + (!opt.units_json.empty() ? 1 : 0) +
-                        (!opt.units_file.empty() ? 1 : 0);
-    if (sources == 0)
-        throw Error("dispatch requires --unit JSON, --units-json JSON, or --units-file PATH");
-    if (sources > 1)
-        throw Error("choose only one of --unit, --units-json, or --units-file");
-
     Json raw_units = Json::array();
     if (!opt.units.empty()) {
         for (const auto& item : opt.units) {
@@ -1082,11 +1075,8 @@ int resume_swarm_board(const Paths& base_paths, const std::string& id_or_name,
 int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     const auto& sub = opt.subcommand;
     if (sub == "open") {
-        if (!opt.args.empty()) throw Error("unexpected positional argument for board open");
         std::vector<fs::path> targets =
             opt.repos.empty() ? std::vector<fs::path>{base_paths.root} : opt.repos;
-        if (targets.size() > 1 && !opt.name.empty())
-            throw Error("--name can only be used when opening a single repository");
         if (!opt.name.empty()) check_id(opt.name);
         const std::string mode = opt.permission.empty() ? "full" : opt.permission;
         if (mode != "full" && mode != "auto") throw Error("permission mode must be full or auto");
@@ -1196,7 +1186,6 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "list") {
-        if (!opt.args.empty()) throw Error("board list takes no positional arguments");
         auto raw_rows = discover_swarms(base_paths, opt.all, false);
         Json out = Json::array();
         for (const auto& row : raw_rows) {
@@ -1216,7 +1205,6 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "read") {
-        if (opt.args.size() != 1) throw Error("use kilncode board read <session_id|name>");
         auto found = find_swarm_board(base_paths, opt.args.front(), false);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
         auto scrubber = make_scrubber(base_paths, found->value("root", ""));
@@ -1230,8 +1218,6 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "takeover") {
-        if (opt.args.size() != 1)
-            throw Error("use kilncode board takeover <session_id|name> --controller <owner>");
         check_controller(opt.controller);
         auto found = find_swarm_board(base_paths, opt.args.front(), true);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
@@ -1279,11 +1265,7 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "complete") {
-        if (opt.args.size() != 1)
-            throw Error("use kilncode board complete <session_id|name> --controller <owner> "
-                        "--token <token>");
         check_controller(opt.controller);
-        if (opt.token.empty()) throw Error("complete requires --token");
         auto found = find_swarm_board(base_paths, opt.args.front(), true);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
         const auto sid = found->at("session_id").get<std::string>();
@@ -1325,9 +1307,6 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "dispatch") {
-        if (opt.args.size() != 1)
-            throw Error("use kilncode board dispatch <session_id|name> --controller <owner> "
-                        "(--unit JSON | --units-json JSON | --units-file PATH)");
         check_controller(opt.controller);
         auto found = find_swarm_board(base_paths, opt.args.front(), true);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
@@ -1346,6 +1325,7 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
         std::string next_controller = opt.controller;
         std::string next_lease_hash;
         if (state == "open") {
+            if (!opt.token.empty()) throw Error("--token requires an existing board takeover");
             issued_token = generate_lease_token();
             next_lease_hash = sha256(issued_token);
         } else if (state == "running") {
@@ -1422,9 +1402,6 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "approve") {
-        if (opt.args.size() != 3)
-            throw Error("use kilncode board approve <session_id|name> <approval_id> "
-                        "allow_once|allow_and_whitelist|reject [--note TEXT]");
         const auto& target = opt.args[0];
         const auto& approval_id = opt.args[1];
         const auto& decision = opt.args[2];
@@ -1452,7 +1429,6 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
 
     if (sub == "close" || sub == "stop") {
         if (opt.all) {
-            if (!opt.args.empty()) throw Error("board stop --all takes no board ID");
             auto rows = discover_swarms(base_paths, true, true);
             std::vector<Json> active;
             for (const auto& row : rows) {
@@ -1470,8 +1446,6 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
             }
             return 0;
         }
-        if (opt.args.size() != 1)
-            throw Error("use kilncode board " + sub + " <session_id|name> or --all");
         auto found = find_swarm_board(base_paths, opt.args.front(), true);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
         auto closed = stop_and_close_one(base_paths, *found);
@@ -1483,8 +1457,6 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "resume") {
-        if (opt.args.empty())
-            throw Error("use kilncode board resume <session_id|name> [session_id|name...]");
         Json resumed = Json::array();
         for (const auto& id : opt.args) {
             resumed.push_back(resume_one_board(base_paths, id, opt.task, opt.permission,

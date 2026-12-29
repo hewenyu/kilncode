@@ -102,7 +102,7 @@ KilnCode 首次启动时没有预选的提供商、模型或 API 地址。在可
 kilncode provider add team --base-url https://api.example.com/v1 \
   --model team-model --api-key-env TEAM_API_KEY --protocol responses
 kilncode models
-kilncode --provider team --model team-model --mode auto "检查最近的修改"
+kilncode run --provider team --model team-model --mode auto "检查最近的修改"
 ```
 
 Anthropic Messages 接口使用 `--protocol messages`。`--model` 优先匹配完整上游模型 ID，再查本地配置名。遇到重名时，可用 `--provider` 限定服务，或用 `--profile` 指定本地配置。若上游支持，可用 `--effort high` 或 `-c model_reasoning_effort=high` 覆盖本次推理强度。
@@ -200,6 +200,8 @@ kilncode forge "$HASH" check_project
 ## 冲突处理与回滚
 
 - 用 `kilncode journal dev` 核对当前会话的变更和补丁，`kilncode rollback dev` 撤销最近一轮尚未回滚的修改（也可指定 `dev/wave-01/unit-1` 与轮次号）。文件版本已变化或旧内容无法确认时会拒绝覆盖；撤销中断后可安全重试，只处理未完成路径。
+- 执行单次任务用 `kilncode run "检查修改"`、`kilncode -- "检查修改"` 或管道输入。命令拼错不会发送给模型。用 `kilncode board dispatch --help` 查看派工示例。
+- `kilncode clean --all` 会清理当前工作区的全部离线历史。交互终端先预览并询问，使用 `--json` 或非交互输入时显式指定 `--all` 即执行。
 - `kilncode clean dev` 只清理离线会话，不会撤销上一代的文件；重新使用同名代号不会误撤历史改动。
 - 若内置编辑报告 `journal pending`，先修复状态目录写入问题，再运行 `kilncode journal --repair --json` 核对磁盘内容并补记已完成修改，避免直接重试。
 - 内置编辑写前检查修改时间和 SHA-256；已有文件必须先读。给执行者分配 `files` 会限制其写入精确路径并移除 Shell。同一工作区内依赖扫描记账的 Shell 和可写插件排队执行，内置编辑仍可并行。

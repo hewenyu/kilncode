@@ -22,7 +22,7 @@ class Routing(CLI):
         for i, flags in enumerate([["--provider", "first", "-m", "two", "--effort", "max"],
                                    ["-p", "pair", "-c", 'model_reasoning_effort="max"'],
                                    ["-c", "model_provider=first", "-c", "model=pair", "--effort", "max"]]):
-            self.cli("--name", "route" + str(i), *flags, "demo")
+            self.cli("run", "--name", "route" + str(i), *flags, "demo")
             body = self.api.requests[-1][2]
             self.assertEqual((body["model"], body["reasoning"]["effort"]), ("two", "xhigh"))
         route = json.loads(self.cli("models").stdout)["routing"]["commander"]
@@ -43,9 +43,9 @@ class Routing(CLI):
             (["-c", "bad_key=a"], "unsupported"),
         ]:
             with self.subTest(args=args):
-                self.assertIn(message, self.cli(*args, "demo", code=1).stderr)
+                self.assertIn(message, self.cli("run", *args, "demo", code=1).stderr)
         self.assertEqual(self.api.requests, [])
-        self.cli("-m", "two", "--provider", "second", "demo")
+        self.cli("run", "-m", "two", "--provider", "second", "demo")
         self.assertNotIn("reasoning", self.api.requests[-1][2])
 
     def test_exact_model_id_wins_over_a_preexisting_profile_alias(self):
@@ -56,14 +56,14 @@ class Routing(CLI):
                                 (["--provider", "first", "-m", "pair"], "pair"),
                                 (["--profile", "pair"], "two")]:
             with self.subTest(flags=flags):
-                self.cli(*flags, "demo")
+                self.cli("run", *flags, "demo")
                 self.assertEqual(self.api.requests[-1][2]["model"], expected)
 
     def test_duplicate_real_model_ids_require_explicit_selection_even_when_one_is_an_alias(self):
         self.data["profiles"]["pair"]["model"] = "pair"
         self.data["profiles"]["fast"]["model"] = "pair"
         self.config(self.data)
-        self.assertIn("ambiguous", self.cli("-m", "pair", "demo", code=1).stderr)
+        self.assertIn("ambiguous", self.cli("run", "-m", "pair", "demo", code=1).stderr)
         self.assertEqual(self.api.requests, [])
         for flags, expected in [(["--profile", "pair"], "first"),
                                 (["--provider", "second", "-m", "pair"], "second")]:
@@ -192,7 +192,7 @@ class Routing(CLI):
         win.send("保存到本机")
         win.expect("已保存")
         self.assertFalse(self.api.requests)
-        self.cli("--model", "fast", "new request")
+        self.cli("run", "--model", "fast", "new request")
         self.assertEqual(self.api.requests[0][1]["Authorization"], "Bearer mock-upgrade")
 
     def test_model_menu_explains_fixed_and_unavailable_effort(self):

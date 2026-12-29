@@ -136,7 +136,7 @@ print(json.dumps({"action":action, "message":"hook/" + msg["hook_point"]}))""",
                     task = {"units": [{"task": "other"}, task]}
                 name = "block" + str(i)
                 self.sequence(answer(call("spawn_unit", task)), answer(text="retained by commander"))
-                self.cli("--name", name, "check")
+                self.cli("run", "--name", name, "check")
                 self.assertEqual(len(self.api.requests), 2)
                 self.assertFalse(any(e["type"] == "subagent_spawn" for e in self.events(name)))
                 out, = outputs(self.api.requests[-1][2])
@@ -233,7 +233,7 @@ print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn"
                      kind="hook", hook_point="pre_tool")
         self.sequence(anthropic(use("corps_list", {}, "toolu_x"), use("corps_list", {}, "toolu_y")),
                       anthropic(text="ok"))
-        self.cli("--commander", "budget", "--name", "hooks", "find peers twice")
+        self.cli("run", "--commander", "budget", "--name", "hooks", "find peers twice")
         message = self.api.requests[-1][2]["messages"][-1]
         self.assertEqual(message["role"], "user")
         blocks = message["content"]
@@ -251,7 +251,7 @@ print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn"
             answer(call("bigjson", {}, "b1")),
             answer(text='```json\n{"decision":"allow","reason":"safe read"}\n```'),
             answer(text="big ok"))
-        self.cli("--name", "big", "--mode", "auto", "run bigjson")
+        self.cli("run", "--name", "big", "--mode", "auto", "run bigjson")
         out = outputs(self.api.requests[-1][2])[0]
         parsed = json.loads(out)
         self.assertTrue(parsed.get("truncated"))
@@ -264,7 +264,7 @@ print(json.dumps({"action": "continue"}))""", kind="hook", hook_point="pre_turn"
                      harness={"timeout_sec": 1})
         self.sequence(answer(call("edit_file", {"path": "draft", "new_str": "saved"})),
                       answer(text="formatting failed"))
-        self.cli("--name", "dev", "write", code=1)
+        self.cli("run", "--name", "dev", "write", code=1)
         result, = [e["payload"] for e in self.events("dev") if e["type"] == "tool_result"]
         self.assertEqual((self.root / "draft").read_text(), "saved")
         self.assertEqual([r["path"] for r in json.loads(self.cli("journal", "--json").stdout)], ["draft"])
@@ -414,7 +414,7 @@ for line in sys.stdin:
             allow,
             answer(text="unit done"),
             answer(text="leader done"))
-        self.cli("--name", "preset_audit", "--mode", "auto", "run local preset")
+        self.cli("run", "--name", "preset_audit", "--mode", "auto", "run local preset")
         auditor_payload = json.dumps(self.api.requests[1][2])
         self.assertIn("resolved_presets", auditor_payload)
         self.assertIn("local_rev", auditor_payload)

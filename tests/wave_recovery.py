@@ -334,7 +334,7 @@ time.sleep(10)
         result = {"jsonrpc":"2.0", "id":req["id"], "result":result}
     print(json.dumps(result), flush=True)""", mode=mode, harness={"mutates_files": False})
         self.sequence(answer(call("noisy", {}, "a"), call("noisy", {}, "b")), answer(text="done"))
-        self.cli("--name", "lead", "run noisy plugin")
+        self.cli("run", "--name", "lead", "run noisy plugin")
         rows = [e["payload"] for e in self.events("lead") if e["type"] == "tool_result"]
         self.assertEqual([row["status"] for row in rows], ["ok", "ok"])
         first, second = [json.loads(row["content"]) for row in rows]
@@ -442,7 +442,7 @@ print(json.dumps("done"))""", harness={"mutates_files": False})
         self.sequence(answer(call("chatty", {"blob": blob}, "c1")),
                       answer(call("chatty", {"blob": "small"}, "c2")),
                       answer(text="done"))
-        self.cli("--name", "lead", "run chatty")
+        self.cli("run", "--name", "lead", "run chatty")
         rows = [e["payload"] for e in self.events("lead") if e["type"] == "tool_result"]
         self.assertEqual([r["status"] for r in rows], ["ok", "ok"])
         self.assertEqual(json.loads(rows[0]["content"])["len"], 70000)
@@ -601,7 +601,7 @@ int posix_spawn(pid_t *pid, const char *path,
                 return answer(text="healthy ok")
 
             self.api.respond = respond
-            res = self.cli("--name", name, "run " + name)
+            res = self.cli("run", "--name", name, "run " + name)
             self.assertIn("done " + name, res.stdout)
             self.assertTrue(marker.exists(), "interposer did not intercept rogue worker")
             row, = [e["payload"] for e in self.events(name) if e["type"] == "tool_result"]

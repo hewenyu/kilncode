@@ -383,7 +383,7 @@ class SwarmBoard(CLI):
 
         self.api.respond = respond
         with subprocess.Popen(
-            [BIN, "--name", "coexist-corps", "corps-edit"],
+            [BIN, "run", "--name", "coexist-corps", "corps-edit"],
             cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) as corp_proc, subprocess.Popen(
             [BIN, "board", "dispatch", sid, "--controller", "claude",
@@ -436,7 +436,7 @@ class SwarmBoard(CLI):
         self.assertEqual(sum("CAS conflict" in v for v in peer_outputs.values()), 1, peer_outputs)
         self.assertEqual(sum("Updated peer_race.txt" in v for v in peer_outputs.values()), 1, peer_outputs)
 
-        # Now make a clean swarm-owned edit to test per-worker rollback + `kilncode clean` preservation.
+        # Now make a clean swarm-owned edit to test per-worker rollback + `kilncode clean --all` preservation.
         self.cli("board", "resume", sid, "--json")
         self.sequence(
             answer(call("edit_file", {"path": "owned.txt", "new_str": "by-swarm\n"})),
@@ -453,12 +453,12 @@ class SwarmBoard(CLI):
         self.assertEqual([r["path"] for r in jrows], ["owned.txt"])
 
         # Cleaning offline ordinary corps MUST NOT delete swarm logs, metadata, or rollback objects.
-        cleaned = json.loads(self.cli("clean", "--json").stdout)["cleaned"]
+        cleaned = json.loads(self.cli("clean", "--all", "--json").stdout)["cleaned"]
         self.assertIn("coexist-corps", cleaned)
         self.assertNotIn(sid, cleaned)
         self.assertTrue(json.loads(self.cli("board", "read", sid, "--json").stdout)["session_id"] == sid)
 
-        # Per-worker rollback still succeeds after `kilncode clean`.
+        # Per-worker rollback still succeeds after `kilncode clean --all`.
         rb = self.cli("rollback", worker_actor).stdout
         self.assertIn("rolled back 1 files", rb)
         self.assertFalse((self.root / "owned.txt").exists())
@@ -583,15 +583,15 @@ class SwarmBoard(CLI):
         sid = board["session_id"]
         # Ordinary corps cannot collide with a swarm board's display name or session_id.
         self.assertIn("already assigned to a swarm board",
-                      self.cli("--name", "shared-id", "say hi", code=1).stderr)
+                      self.cli("run", "--name", "shared-id", "say hi", code=1).stderr)
         self.assertIn("already assigned to a swarm board",
-                      self.cli("--name", sid, "say hi", code=1).stderr)
+                      self.cli("run", "--name", sid, "say hi", code=1).stderr)
         # Another swarm board cannot claim an existing board's session_id as its --name.
         self.assertIn("already assigned to a swarm board",
                       self.cli("board", "open", "--name", sid, code=1).stderr)
         # Conversely, a swarm board cannot claim an ordinary corps's ID.
         self.sequence(answer(text="corps hi"), answer(text="corps resumed"))
-        self.cli("--name", "corp-only", "init")
+        self.cli("run", "--name", "corp-only", "init")
         self.assertIn("already assigned to a corps",
                       self.cli("board", "open", "--name", "corp-only", code=1).stderr)
         # Resuming the ordinary corps works normally and is never hijacked by swarm board lookup.
@@ -786,7 +786,7 @@ class SwarmBoard(CLI):
             answer(text="denied in corp wave"),
             answer(text="leader done"),
         )
-        self.cli("--name", "corp-leader", "check isolation")
+        self.cli("run", "--name", "corp-leader", "check isolation")
         worker_req = self.api.requests[1][2]
         self.assertNotIn("board_read", {t["name"] for t in worker_req["tools"]})
         self.assertIn("denied", outputs(self.api.requests[2][2])[0])

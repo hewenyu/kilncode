@@ -72,7 +72,7 @@ class Console(CLI):
         self.assertFalse(self.api.requests)
 
     def test_recreated_name_rejects_stale_controls_and_routes(self):
-        self.cli("--name", "same", "old task")
+        self.cli("run", "--name", "same", "old task")
         previous = self.rows("same")[0]["session_id"]
         self.cli("clean", "same")
         self.window("same")
@@ -141,7 +141,7 @@ class Console(CLI):
         self.assertEqual((self.base / "subproject/result").read_text(), "verified")
 
     def test_resume_run_and_stop_headless(self):
-        self.cli("--name", "ci", "first")
+        self.cli("run", "--name", "ci", "first")
         path = "/api/corps/ci"
         self.assertEqual(self.fetch(path, {"op": "tail_turns"})["turns"][0]["task"], "first")
         self.addCleanup(self.close_headless)
@@ -165,7 +165,7 @@ class Console(CLI):
 
     def test_multiline_full_text_and_concurrent_sse_streams(self):
         self.sequence(answer(text="line one\nline two\nline three"))
-        self.cli("--name", "multi", "task line 1\ntask line 2")
+        self.cli("run", "--name", "multi", "task line 1\ntask line 2")
         turn = self.fetch("/api/corps/multi", {"op": "tail_turns"})["turns"][0]
         self.assertNotIn("\n", turn["summary"])
         self.assertIn("line one\nline two\nline three", turn["full_text"])
@@ -178,7 +178,7 @@ class Console(CLI):
         self.assertEqual(corps[0]["corps_id"], "multi")
 
     def test_resume_uses_original_home_across_directory_changes(self):
-        self.cli("--name", "ci", "first")
+        self.cli("run", "--name", "ci", "first")
         self.addCleanup(self.close_headless)
         original = self.rows("ci")[0]["session_id"]
         for cwd in (self.base, self.root):
@@ -218,7 +218,7 @@ class Console(CLI):
     def test_journal_works_with_dash_c_and_relative_home(self):
         self.sequence(answer(call("edit_file", {"path": "note.txt", "new_str": "hello"})),
                       answer(text="done"))
-        self.cli("--name", "ci", "write note")
+        self.cli("run", "--name", "ci", "write note")
         self.stop_web(self.web)
         rel_home = os.path.relpath(self.home, self.base)
         self.start_web(self.base, rel_home)
@@ -227,11 +227,11 @@ class Console(CLI):
 
     def test_resume_startup_only_session_and_clean_removes_stderr_log(self):
         # Create a real startup-only session (log with open event, no .meta.json).
-        self.cli("--name", "seed", "init")
+        self.cli("run", "--name", "seed", "init")
         run = next(self.home.rglob("seed.meta.json")).parent
         p = subprocess.run(
             ["/bin/sh", "-c", 'mkdir "$1/boot.meta.json.$$.1.tmp"; shift; exec "$@"',
-             "sh", str(run), BIN, "--name", "boot", "first"],
+             "sh", str(run), BIN, "run", "--name", "boot", "first"],
             cwd=self.root, env=self.env, capture_output=True, timeout=10,
         )
         self.assertEqual(p.returncode, 1, p.stderr)

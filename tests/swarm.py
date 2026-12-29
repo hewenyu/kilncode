@@ -213,7 +213,7 @@ class Swarm(CLI):
                    call("edit_file", {"path": "b", "new_str": "bad"}, "z")),
             answer(text="stopped"),
             answer(text="problem reported"))
-        self.cli("--name", "chief", "--max-concurrent-units", "2", "check limits")
+        self.cli("run", "--name", "chief", "--max-concurrent-units", "2", "check limits")
         out = outputs(self.api.requests[-1][2])
         self.assertEqual(len(out), 5)
         for reason, result in zip(["active_slots", "conflicting file ownership", "unknown argument", "unknown argument",
@@ -281,7 +281,7 @@ class Swarm(CLI):
         self.sequence(answer(call("spawn_unit", {"task": "slow", "timeout_sec": 1})),
                       answer(call("shell", {"command": "sleep 5; touch unexpected"})),
                       answer(call("shell", {"command": "printf free"})), answer(text="done"))
-        self.cli("--name", "timed", "check")
+        self.cli("run", "--name", "timed", "check")
         self.assertIn("timed out", outputs(self.api.requests[-1][2])[0])
         self.assertIn("free", outputs(self.api.requests[-1][2])[-1])
         self.assertFalse((self.root / "unexpected").exists())
@@ -441,7 +441,7 @@ class Swarm(CLI):
             return answer(text="healthy done")
 
         self.api.respond = respond
-        res = self.cli("--name", "iso", "isolate")
+        res = self.cli("run", "--name", "iso", "isolate")
         self.assertIn("isolated", res.stdout)
         row, = [e["payload"] for e in self.events("iso") if e["type"] == "tool_result"]
         reports = {r["name"]: r for r in json.loads(row["content"])["reports"]}
@@ -464,7 +464,7 @@ class Swarm(CLI):
         (stale / "unit-1.inbox.jsonl").write_text('{"id":"ghost","content":"old"}\n')
         orphan = sessions / "orphan-one.jsonl"
         orphan.write_text('{"seq":1,"actor":"orphan-one","corps_id":"orphan-one","type":"session_meta","payload":{"session_id":"s-orphan"}}\n')
-        cleaned = json.loads(self.cli("clean", "--json").stdout)["cleaned"]
+        cleaned = json.loads(self.cli("clean", "--all", "--json").stdout)["cleaned"]
         self.assertIn("wavelead", cleaned)
         self.assertIn("orphan-one", cleaned)
         self.assertFalse(stale.exists())

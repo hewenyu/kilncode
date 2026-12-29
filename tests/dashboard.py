@@ -40,8 +40,8 @@ class Dashboard(CLI):
         profile["roles"]["executor"]["candidates"].insert(0, "flash-messages")
         self.config(profile)
         self.start_web(self.root, self.home)
-        self.cli("--name", "red-hawk", "整理发布说明", cwd=lab)
-        self.cli("--name", "quiet-owl", "检查测试覆盖率", cwd=lab)
+        self.cli("run", "--name", "red-hawk", "整理发布说明", cwd=lab)
+        self.cli("run", "--name", "quiet-owl", "检查测试覆盖率", cwd=lab)
         self.window("cd-gate", root=self.base / "delivery")
         self.window("ci-runner", root=self.base / "integration")
         self.window("review", "--mode", "auto", root=lab)
@@ -106,7 +106,7 @@ class Dashboard(CLI):
         self.config(profile)
 
         # Offline historical corps for active-only filter coverage.
-        self.cli("-C", str(repo_delivery), "--name", "quiet-owl", "检查测试覆盖率")
+        self.cli("run", "-C", str(repo_delivery), "--name", "quiet-owl", "检查测试覆盖率")
 
         # Stopped swarm board with 1 ok worker + 1 failed worker preserving failure reason/risks.
         stopped_board = json.loads(

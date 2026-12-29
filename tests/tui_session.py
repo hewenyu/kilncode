@@ -185,7 +185,7 @@ class TuiSession(CLI):
         self.assertEqual(len(self.api.requests), 2)
 
     def test_pipe_has_no_terminal_chrome(self):
-        result = self.cli("普通命令")
+        result = self.cli("run", "普通命令")
         self.assertEqual(result.stdout, "成功\n")
         self.assertNotIn("正在思考", result.stderr)
         self.assertNotIn("\033[", result.stderr)
@@ -240,7 +240,7 @@ class TuiSession(CLI):
     def test_delivery_is_terminal_only(self):
         self.sequence(answer(call("edit_file", {"path": "written", "new_str": "ok"})),
                       answer(text="已写入"))
-        result = self.cli("写文件")
+        result = self.cli("run", "写文件")
         self.assertEqual(result.stdout, "已写入\n")
         self.assertNotIn("本轮交付", result.stderr)
 

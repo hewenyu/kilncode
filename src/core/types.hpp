@@ -145,6 +145,7 @@ void add_provider(const Paths& paths, const std::string& name, const std::string
 struct Options {
     std::string id, session_id, prompt, command;
     bool resume = false, headless = false, swarm = false, json = false, repair = false;
+    bool clean_all = false;
     int steps = 32, port = 0, step = 0;
     std::vector<std::string> args;
 };

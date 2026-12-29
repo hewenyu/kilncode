@@ -205,7 +205,7 @@ class Overview(CLI):
 
         # Historical offline corps in repo_delivery.
         self.sequence(answer(text="archive check complete"))
-        self.cli("-C", str(repo_delivery), "--name", "hist-owl", "historical check")
+        self.cli("run", "-C", str(repo_delivery), "--name", "hist-owl", "historical check")
 
         # Two online corps (multi-corps mode): iron-fox in coexist-repo, review in delivery-repo (--mode auto).
         self.window("iron-fox", root=repo_coexist)
@@ -376,7 +376,7 @@ class Overview(CLI):
     def test_zero_disk_writes_on_stale_crashed_corps_and_swarms(self):
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
         self.sequence(answer(text="done"))
-        self.cli("--name", "crashed-corps", "seed")
+        self.cli("run", "--name", "crashed-corps", "seed")
         opened = json.loads(self.cli("board", "open", "--name", "crashed-swarm", "--json").stdout)
         sid = opened["session_id"]
 
