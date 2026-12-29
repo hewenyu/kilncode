@@ -109,7 +109,7 @@ class Corps : public WaveHost {
     void complete_unit(Json& row, Json& report, const ModelProfile& route) override;
     void finish_wave() override;
     void refresh(bool notify = true) override;
-    void pulse() override;
+    void pulse(const std::function<void()>& before_snapshot = {}) override;
     void check() override;
     void post_board(const std::string& text, const std::string& type = "notice");
     Json authorize(const std::string& name, const Json& args);

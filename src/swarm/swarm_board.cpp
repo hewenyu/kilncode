@@ -588,14 +588,17 @@ class SwarmBoardRunner final : public WaveHost {
         }
     }
 
-    void pulse() override {
+    void pulse(const std::function<void()>& before_snapshot = {}) override {
         if (watching_) return;
         watching_ = true;
         struct Guard {
             bool& v;
             ~Guard() { v = false; }
         } guard{watching_};
-        if (server_) server_->tick([this](const Json& req) { return control(req); });
+        if (server_) server_->tick([this, &before_snapshot](const Json& req) {
+            if (before_snapshot && req.at("op") == "snapshot") before_snapshot();
+            return control(req);
+        });
         if (!approvals_.empty()) {
             approvals_.expire_pending(
                 approval_timeout_sec_, [this](const Json& ev) { emit(ev); }, [this] { refresh(); });

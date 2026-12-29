@@ -27,7 +27,7 @@ struct WaveHost {
     virtual void complete_unit(Json& row, Json& report, const ModelProfile& route) = 0;
     virtual void finish_wave() = 0;
     virtual void refresh(bool notify = true) = 0;
-    virtual void pulse() = 0;
+    virtual void pulse(const std::function<void()>& before_snapshot = {}) = 0;
     virtual void check() = 0;
     virtual void worker_event(const Json& event) = 0;
     virtual void close_pending(const std::string& actor) = 0;
