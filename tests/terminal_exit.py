@@ -40,7 +40,7 @@ class TerminalExit(CLI):
                 shell = w.expect("kilncode resume " + name, timeout=2) if keys else ""
                 self.assertIn("\033[?1049h", before)
                 self.assertEqual(before.count("\033[?1049"), 1)
-                for mode in (1000, 1006):
+                for mode in (1000, 1006, 2004):
                     self.assertIn(f"\033[?{mode}h", before)
                     self.assertIn(f"\033[?{mode}l", end)
                 self.assertNotIn("\033[?1049", start + end + shell)
@@ -63,6 +63,20 @@ class TerminalExit(CLI):
         decisions = [e["payload"] for e in self.events("guard") if e["type"] == "approval_resolved"]
         self.assertEqual(decisions[-1]["decision"], "reject")
         self.assertEqual(decisions[-1]["note"], "reject this")
+
+    def test_approval_ignores_bracketed_paste_until_a_typed_decision(self):
+        self.sequence(answer(call("shell", {"command": "touch unexpected"})),
+                      answer(text='{"decision":"reject","reason":"review"}'),
+                      answer(text="request finished"))
+        win = self.window("pasteguard", "--mode", "auto")
+        win.send("request")
+        win.expect("裁决 [1/2/3]")
+        os.write(win.master, b"\033[200~" + b" " * 160 + b"1\r\033[201~3 typed\r")
+        win.expect("request finished")
+        self.assertFalse((self.root / "unexpected").exists())
+        decisions = [e["payload"] for e in self.events("pasteguard") if e["type"] == "approval_resolved"]
+        self.assertEqual(decisions[-1]["decision"], "reject")
+        self.assertEqual(decisions[-1]["note"], "typed")
 
     def test_dumb_terminal_approval_stays_inline(self):
         self.sequence(answer(call("shell", {"command": "printf hello"})),

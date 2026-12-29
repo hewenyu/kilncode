@@ -148,6 +148,56 @@ class Swarm(CLI):
         self.assertFalse((self.root / "build.txt").exists())
         self.assertTrue((self.root / "lint.txt").exists())
 
+    def test_worker_progress_tracks_dispatch_not_queued_calls(self):
+        (self.root / "later.txt").write_text("private-output")
+        task = {"name": "check", "task": "verify totals", "context": "private-context"}
+        self.sequence(answer(call("spawn_unit", task)),
+                      answer(call("edit_file", {"path": "first.txt", "new_str": "private-input"}, "write"),
+                             call("shell", {"command": "touch ready; until test -e release; do sleep .05; done"}, "wait"),
+                             call("read_file", {"path": "later.txt"}, "read")),
+                      answer(text="totals verified"), answer(text="wave complete"))
+        win = self.window("progress")
+        win.send("/swarm verify")
+        try:
+            # The entire batch is logged up front. The future read must not replace the running tool.
+            self.wait(lambda: (self.root / "ready").exists())
+            active, = self.rpc("progress")["active_units"]
+            self.assertEqual((active["status"], active.get("tool"), active.get("path")),
+                             ("tool_running", "shell", "first.txt"))
+            self.assertEqual(active["task"], "verify totals")
+            self.assertIn("private-context", self.api.requests[1][2]["input"][0]["content"])
+            self.assertEqual([(t["name"], t["status"]) for t in active["recent_tools"]],
+                             [("edit_file", "ok"), ("shell", "running")])
+            self.assertEqual(active["recent_tools"][1]["path"], "")
+            self.assertGreater(active["started_ms"], 0)
+        finally:
+            (self.root / "release").touch()
+        win.expect("wave complete")
+        done, = self.rpc("progress")["last_units"]
+        self.assertEqual((done["tool"], done["status"], done["path"], done["summary"]),
+                         ("", "done", "later.txt", "totals verified"))
+        self.assertEqual(done["started_ms"], active["started_ms"])
+        self.assertGreaterEqual(done["finished_ms"], done["started_ms"])
+        self.assertEqual([t["name"] for t in done["recent_tools"]], ["edit_file", "shell", "read_file"])
+        self.assertTrue(all(t["status"] == "ok" and t["duration_ms"] >= 0 for t in done["recent_tools"]))
+        self.assertNotIn("later.txt", json.dumps(active))
+        for marker in ["private-context", "private-input", "private-output", "until test"]:
+            self.assertNotIn(marker, json.dumps([active, done]))
+
+    def test_worker_progress_keeps_only_recent_safe_targets(self):
+        paths = [f"part-{n}" for n in range(9)] + ["\x1b[31m" + self.env["KILNCODE_API_KEY"]]
+        for path in paths[:-1] + ["\x1b[31m[REDACTED]"]:
+            (self.root / path).write_text("private-output")
+        self.sequence(answer(call("spawn_unit", {"task": "check parts", "files": []})),
+                      answer(*(call("read_file", {"path": path}, str(i)) for i, path in enumerate(paths))),
+                      answer(text="checked"), answer(text="verified"))
+        self.cli("--name", "recent", "swarm", "verify")
+        done, = self.rows("recent")[0]["last_units"]
+        self.assertEqual([t["path"] for t in done["recent_tools"]], paths[2:-1] + ["?[31m[REDACTED]"])
+        self.assertEqual(done["path"], "?[31m[REDACTED]")
+        self.assertNotIn("private-output", json.dumps(done))
+        self.assertNotIn("recent_tools", outputs(self.api.requests[-1][2])[0])
+
     def test_limits_invalid_assignments_and_forbidden_grandchildren(self):
         self.assertIn("candidate", self.cli("models", "--executor", "locked", code=1).stderr)
         self.assertIn("high, max", self.cli("models", "--executor", "pair",
@@ -205,10 +255,15 @@ class Swarm(CLI):
         state = self.rpc("lead")
         req = state["pending_approvals"][0]
         self.assertEqual(req["actor"], "lead/wave-01/unit-1")
+        pending, = state["active_units"]
+        self.assertEqual((pending["status"], pending["tool"], pending["path"]),
+                         ("awaiting_approval", "edit_file", "done"))
         self.rpc("lead", "resolve_approval", approval_id=req["approval_id"], decision="allow_once")
         lead.expect("leader finished")
         lead.expect("lead ›")
         self.assertEqual((self.root / "done").read_text(), "yes")
+        applied, = self.rpc("lead")["last_units"][0]["recent_tools"]
+        self.assertEqual((applied["name"], applied["status"]), ("edit_file", "ok"))
         self.sequence(answer(call("spawn_unit", {"task": "long command"})), yes,
                       answer(call("shell", {"command": "touch started; sleep 4; touch unexpected"})), yes)
         lead.send("second")
@@ -216,6 +271,8 @@ class Swarm(CLI):
         self.rpc("lead", "control", action="pause")
         self.wait(lambda: not self.rpc("lead")["active_units"])
         self.assertEqual(self.rpc("lead")["status"], "paused")
+        paused, = self.rpc("lead")["last_units"]
+        self.assertEqual((paused["tool"], paused["recent_tools"][-1]["status"]), ("", "interrupted"))
         self.rpc("lead", "control", action="resume")
         self.assertEqual(self.rpc("lead")["pending_approvals"], [])
         self.assertFalse((self.root / "unexpected").exists())
@@ -391,6 +448,9 @@ class Swarm(CLI):
         self.assertFalse(reports["crasher"]["ok"])
         self.assertFalse(reports["crasher"]["process_ok"])
         self.assertTrue(reports["healthy"]["ok"])
+        failed, healthy = self.rows("iso")[0]["last_units"]
+        self.assertEqual((failed["tool"], failed["recent_tools"][-1]["status"]), ("", "error"))
+        self.assertEqual((healthy["path"], healthy["recent_tools"][-1]["status"]), ("good.txt", "ok"))
         self.assertEqual((self.root / "good.txt").read_text(), "alive")
 
     def test_stale_wave_dir_and_orphan_log_cleanup(self):

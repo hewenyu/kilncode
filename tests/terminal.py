@@ -149,6 +149,97 @@ class Terminal(CLI):
         self.type("\025")
         self.assertEqual(self.tasks(), ["list", "run"])
 
+    def test_details_preserve_slash_selection_and_ignore_pasted_keys(self):
+        self.type("/\033[B")
+        self.w.expect("› /provider")
+        self.type("\024")
+        self.w.expect("执行详情", timeout=2)
+        # The paste and navigation belong to the reader, never the hidden menu.
+        self.type("\033[200~\024\033ignored\r\033[201~\033[B\033[<65;12;20M\r\024")
+        self.w.expect("› /provider", timeout=2)
+        self.type("\t")
+        self.w.expect("term › /provider ")
+        self.type("\025")
+        self.assertFalse(self.api.requests)
+
+    def test_escape_closes_details_then_interrupts_model_with_draft_intact(self):
+        release = self.begin_busy()
+        block = "\n".join("第%d行" % n for n in range(8))
+        self.type("\033[200~" + block + "\033[201~草稿\033[D")
+        self.w.expect("› [粘贴 8 行]草稿")
+        self.type("\024")
+        self.w.expect("执行详情", timeout=2)
+        self.type("hidden\t\r\033[A\033[5~\033")
+        self.w.expect("› [粘贴 8 行]草稿", timeout=2)
+        self.assertEqual(self.rpc("term")["status"], "thinking")
+        self.type("\033")
+        self.w.expect("已中止", timeout=4)
+        self.w.expect("term › [粘贴 8 行]草稿")
+        release.set()
+        self.w.send("原")
+        self.w.expect("reply-2")
+        self.assertEqual(self.tasks(), ["first", block + "草原稿"])
+
+    def test_escape_interrupts_shell_before_next_request_and_keeps_typeahead(self):
+        command = "touch ready; while [ ! -f done ]; do sleep .05; done"
+        self.sequence(answer(call("shell", {"command": command})), answer(text="draft received"))
+        self.w.send("run")
+        try:
+            self.wait((self.root / "ready").exists)
+            # Exceed the read-ahead key count. Only the final Esc outside the
+            # split paste should cancel the tool.
+            self.type("草稿\033[D\033[200~原")
+            time.sleep(.12)
+            self.type("\024\033文\r\n" + "line\r\n" * 1200 + "\033[201~\033[<64;12;5M")
+            self.type("\033")
+            self.w.expect("已中止", timeout=4)
+        finally:
+            (self.root / "done").touch()
+        self.w.expect("term › 草[粘贴 1202 行]稿")
+        self.assertEqual(len(self.api.requests), 1)
+        self.w.send("件")
+        self.w.expect("draft received")
+        self.assertEqual(self.tasks(), ["run", "草原文\n" + "line\n" * 1200 + "件稿"])
+
+    def test_shell_details_scroll_during_next_tool_without_editing_typeahead(self):
+        listing = "i=1; while [ $i -le 70 ]; do printf 'row-%03d\\n' $i; i=$((i+1)); done"
+        blocking = "touch ready; while [ ! -f done ]; do sleep .05; done"
+        self.sequence(answer(call("shell", {"command": listing})),
+                      answer(call("shell", {"command": blocking}, "call_2")),
+                      answer(text="tool finished"))
+        self.w.send("run")
+        try:
+            self.wait((self.root / "ready").exists)
+            self.type("draft\024")
+            self.w.expect("执行详情", timeout=2)
+            self.w.expect("row-001")
+            self.type("\033[B")
+            self.w.expect("2 / ", timeout=2)
+            self.type("\033OA")
+            self.w.expect("1 / ", timeout=2)
+            self.type("\033[6~")
+            self.w.expect("row-028", timeout=2)
+            self.type("\033[5~")
+            self.w.expect("row-001", timeout=2)
+            self.type("\033[F")
+            self.w.expect("row-070", timeout=2)
+            self.type("\033[<64;12;5M" * 25)
+            self.w.expect("row-001", timeout=2)
+            self.type("\033")
+            self.w.expect("Esc 中止", timeout=2)
+            self.type("\024")
+            self.w.expect("执行详情", timeout=2)
+        finally:
+            (self.root / "done").touch()
+        # The reader stays open across the final exchange. Earlier input still
+        # belongs to the composer, and Ctrl+C closes only the reader.
+        self.wait(lambda: self.rpc("term")["status"] == "idle")
+        self.type("ignored\003")
+        self.w.expect("tool finished")
+        self.w.expect("term › draft")
+        self.type("\025")
+        self.assertEqual(self.tasks(), ["run"])
+
     def test_ctrl_l_only_clears_view_without_losing_prompt_or_context(self):
         self.sequence(answer(text="先前的答复"), answer(text="后续答复"))
         self.w.send("先前的任务")
