@@ -13,8 +13,8 @@ SessionScreen* active = nullptr;
 volatile std::sig_atomic_t owned = 0, suspended = 0, invalidated = 0;
 // Button tracking is sufficient for wheel events. Avoid enabling motion or
 // drag tracking, which flood slow PTYs. Restore the shell on every handoff.
-constexpr char enter[] = "\033[?1049h\033[?1000h\033[?1006h\033[2J\033[H";
-constexpr char leave_alt[] = "\033[?1000l\033[?1006l\033[0m\033[?25h\033[?1049l";
+constexpr char enter[] = "\033[?1049h\033[?2004h\033[?1000h\033[?1006h\033[2J\033[H";
+constexpr char leave_alt[] = "\033[?2004l\033[?1000l\033[?1006l\033[0m\033[?25h\033[?1049l";
 termios shell_mode{}, session_mode{};
 void pause_between_prompts(int) {
     suspend_screen();
@@ -126,6 +126,9 @@ SessionScreen::SessionScreen(const Json& meta, bool interactive)
     session_mode = shell_mode;
     session_mode.c_lflag &= ~(ICANON | ECHO | IEXTEN);
     session_mode.c_iflag &= ~ICRNL;
+#ifdef VSTATUS
+    session_mode.c_cc[VSTATUS] = _POSIX_VDISABLE;
+#endif
     session_mode.c_cc[VMIN] = 1;
     session_mode.c_cc[VTIME] = 0;
     if (tcsetattr(STDIN_FILENO, TCSANOW, &session_mode)) return;
@@ -167,14 +170,17 @@ void SessionScreen::leave() {
 
 void SessionScreen::overlay(bool showing) {
     overlay_ = showing;
+    if (showing) approval_paste_ = false;
     typeahead.clear();
     approval_line_.clear();
     invalidated = 1;
-    tty_ << "\033[H\033[2J" << std::flush;
+    tty_ << "\033[?25h\033[H\033[2J" << std::flush;
 }
 
 void SessionScreen::clear(const std::string& notice) {
     notice_ = notice;
+    events_.clear();
+    detail_top_ = 0;
     report_ = std::string::npos;
     history_.clear();
     wrapped_.clear();
@@ -193,7 +199,19 @@ void SessionScreen::follow(std::string_view prompt) {
               command == "/corps" || command == "/plugins" ? history_.size() : std::string::npos;
 }
 
+void SessionScreen::toggle_details() {
+    details_ = !details_;
+    if (details_) detail_top_ = 0;
+    dirty_ = true;
+    invalidated = 1;
+}
+
 void SessionScreen::wheel(int direction) {
+    if (details_) {
+        detail_top_ = std::clamp(detail_top_ + 3 * direction, 0, detail_max_);
+        dirty_ = true;
+        return;
+    }
     // Clamp each notch, even when a trackpad sends a whole burst at once.
     int next = std::clamp(offset_ - 3 * direction, 0, std::max(0, total_ - page_));
     // The editor coalesces buffered events into one paint. During tools
@@ -203,6 +221,19 @@ void SessionScreen::wheel(int direction) {
 }
 
 bool SessionScreen::scroll(const std::string& key) {
+    if (details_) {
+        int step = std::max(1, TerminalSize{}.rows - 2);
+        if (key == "\033[5~") detail_top_ -= step;
+        else if (key == "\033[6~") detail_top_ += step;
+        else if (key == "\033[A" || key == "\033OA") --detail_top_;
+        else if (key == "\033[B" || key == "\033OB") ++detail_top_;
+        else if (key == "\033[H" || key == "\033OH" || key == "\033[1~") detail_top_ = 0;
+        else if (key == "\033[F" || key == "\033OF" || key == "\033[4~") detail_top_ = detail_max_;
+        else return false;
+        detail_top_ = std::clamp(detail_top_, 0, detail_max_);
+        dirty_ = true;
+        return true;
+    }
     if (key == "\033[5~") offset_ += std::max(1, page_ - 2);
     else if (key == "\033[6~") offset_ = std::max(0, offset_ - std::max(1, page_ - 2));
     else if (offset_ && (key == "\033[F" || key == "\033OF" || key == "\033[4~" || key == "\033")) offset_ = 0;
@@ -340,7 +371,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
     const int left = size.framed ? (w - cols) / 2 : 0;
     const int count = std::min(size.rows, int(panel.size()));
     const int space = body_only ? page_ : size.rows - count;
-    if (body_only && (invalidated || height_ != h || columns_ != cols || space > size.rows)) return;
+    if (body_only && !details_ && (invalidated || height_ != h || columns_ != cols || space > size.rows)) return;
     const bool fresh = invalidated || height_ != h || columns_ != cols;
     if (fresh) {
         painted_.assign(h, {});
@@ -348,7 +379,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         invalidated = 0;
     }
     wrap(cols);
-    page_ = space;
+    if (!details_) page_ = space;
     auto tail = plain(partial_);
     std::vector<std::string_view> live;
     for (std::string_view rest(tail); !rest.empty();) {
@@ -363,11 +394,11 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
     if (offset_ && !fresh) offset_ += total - total_;
     total_ = total;
     panel_top_ = space + (size.framed ? 3 : 1);
-    if (report_ != std::string::npos && editing_ && !body_only) {
+    if (!details_ && report_ != std::string::npos && editing_ && !body_only) {
         offset_ = total - space - first_row_;
         report_ = std::string::npos;
     }
-    offset_ = std::clamp(offset_, 0, std::max(0, total - space));
+    offset_ = std::clamp(offset_, 0, std::max(0, total - page_));
     const auto edge = style(66, 66), accent = style(80, 30, true), muted = style(247, 240);
     const std::string reset = color_ ? "\033[0m" : "";
     std::string out;
@@ -396,6 +427,31 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
                  (top ? "─╮" : "─┤") + reset);
     };
 
+    if (details_) {
+        auto rows = detail_rows(cols);
+        int room = std::max(0, h - 2);
+        detail_max_ = std::max(0, int(rows.size()) - room);
+        detail_top_ = std::min(detail_top_, detail_max_);
+        auto position = std::to_string(detail_top_ + 1) + " / " + std::to_string(rows.size());
+        if (size.framed) rail(0, true, "执行详情", position);
+        else paint(0, line("执行详情  " + position, cols) + "\033[K");
+        for (int i = 0; i < room; ++i) {
+            auto at = detail_top_ + i;
+            std::string text;
+            if (at < int(rows.size())) {
+                const auto& s = rows[at];
+                text = (s.starts_with("第 ") || s.starts_with("主力") ? accent :
+                        s.starts_with("×") ? style(210, 124) : "") + s + reset;
+            }
+            paint(i + 1, inside(text));
+        }
+        if (h > 1)
+            paint(h - 1, muted + line(" Esc / Ctrl+T 返回   ↑↓ 滚动   PgUp / PgDn 翻页   End 末尾", w - 1) +
+                         reset + "\033[K");
+        dirty_ = false;
+        if (!out.empty()) tty_ << "\033[?25l" << out << std::flush;
+        return;
+    }
     const bool empty = !total;
     const int stage = static_cast<int>(setup);
     static constexpr const char* steps[] = {"", "连接服务", "主力模型", "执行模型", "上下文", "核对保存"};
@@ -430,6 +486,9 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         } else if (begin + i < int(wrapped_.size())) {
             const auto& text = wrapped_[begin + i];
             if (text.starts_with(meta_.value("corps_id", "") + " › ")) content = accent + text + reset;
+            else if (text.starts_with("  本轮交付") || text.starts_with("蜂群 ·")) content = accent + text + reset;
+            else if (text.starts_with("  ✓")) content = style(108, 28) + text + reset;
+            else if (text.starts_with("  ×") || text.starts_with("    ↳")) content = style(210, 124) + text + reset;
             else if (text.starts_with("kilncode:")) content = style(210, 124) + text + reset;
             else content = text;
         } else if (begin + i < total) content = live[begin + i - int(wrapped_.size())];
@@ -463,14 +522,19 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         for (int i = 0; i < count; ++i) {
             std::string s;
             if (color_) {
-                if (i == active_row) s = light_ ? "\033[48;5;152;38;5;23m" : "\033[48;5;23;38;5;159m";
+                if (title == "蜂群" || title == "执行") {
+                    const auto& item = panel[i];
+                    s = item.starts_with("✓") ? style(108, 28) :
+                        item.starts_with("×") ? style(210, 124) :
+                        item.starts_with("第 ") ? accent : i == count - 1 ? muted : "";
+                } else if (i == active_row) s = light_ ? "\033[48;5;152;38;5;23m" : "\033[48;5;23;38;5;159m";
                 else if (i >= offset && i < band + offset)
                     s = light_ ? (placeholder ? "\033[48;5;255;38;5;240m" : "\033[48;5;255;38;5;234m")
                                : (placeholder ? "\033[48;5;236;38;5;250m" : "\033[48;5;236;38;5;255m");
                 else if (i == count - 1) s = muted;
                 else if (!band && i == row - 1) s = accent;
             }
-            paint(base + i, inside(s + line(panel[i], cols)), true);
+            paint(base + i, inside(s + line(panel[i], cols)), editing_);
         }
         if (size.framed) paint(h - 1, edge + "╰" + rule(w - 2) + "╯" + reset, true);
         out += "\033[" + std::to_string(std::clamp(base + row + 1, 1, h)) + ";" +
@@ -499,10 +563,17 @@ void SessionScreen::refresh(bool force) {
         if (page_ && history_.empty() && partial_.empty())
             draw(TerminalSize{}, {}, 0, 0, -1, 0, false, 0, {}, true);
     }
+    if (turn_start_ != Clock::time_point{} && !editing_ && (force || now >= next_beat_ || invalidated)) {
+        next_beat_ = now + std::chrono::milliseconds(150);
+        dirty_ = true;
+    }
     if (dirty_ && editing_ && force && page_) {
         draw(TerminalSize{}, {}, 0, 0, -1, 0, false, 0, {}, true);
     } else if (dirty_ && !editing_) {
-        draw(TerminalSize{}, {"  ·  正在处理…"}, 0, 0, -1, 0, false, 0, "执行");
+        const TerminalSize size;
+        auto rows = progress(size);
+        draw(size, rows, int(rows.size()) - 1, 0, -1, 0, false, 0,
+             meta_.at("active_units").empty() ? "执行" : "蜂群");
     }
 }
 } // namespace kilncode

@@ -12,6 +12,8 @@ std::string format_compact_threshold(uint64_t limit, double ratio);
 void render_welcome(const Json& meta);
 void render_status(const Json& meta);
 
+std::string unit_phase(const Json& row);
+std::string unit_route(const Json& row);
 void render_units(const Json& active);
 void render_unit(const Json& unit);
 void render_wave_totals(const Json& units);

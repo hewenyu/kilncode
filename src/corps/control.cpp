@@ -100,11 +100,18 @@ void Corps::refresh(bool notify) {
     auto status =
         paused_ ? "paused" : (!approvals_.empty() ? "awaiting_approval" : state_name(state_));
     if (unit_.active()) {
-        if (notify)
-            emit({{"type", "unit_state"},
-                  {"actor", actor_},
-                  {"status", status},
-                  {"context_tokens", log_->tokens()}});
+        if (!notify) return;
+        Json state = {{"type", "unit_state"}, {"actor", actor_},
+                      {"status", status}, {"context_tokens", log_->tokens()}};
+        // tool_call events for the whole batch precede execution. Only the
+        // dispatch transition identifies which tool is actually running.
+        if (state_ == CorpsState::ToolRunning) {
+            auto name = meta_.value("tool", "");
+            state["tool"] = identifier(name) ? cfg_.clean(name) : "?";
+            if (name == "read_file" || name == "edit_file")
+                state["path"] = one_line(cfg_.clean(meta_.value("tool_path", "")), 256);
+        }
+        emit(state);
         return;
     }
     meta_["revision"] = meta_.value("revision", uint64_t{}) + 1;

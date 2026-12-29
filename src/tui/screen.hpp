@@ -35,6 +35,15 @@ class SessionScreen final : private std::streambuf {
     using Clock = std::chrono::steady_clock;
     Clock::time_point next_{};
     int phase_ = 0;
+    Clock::time_point turn_start_{}, next_beat_{};
+    std::string action_, read_line_, read_names_;
+    int read_count_ = 0;
+    int64_t read_ms_ = 0;
+    std::deque<std::string> events_;
+    bool details_ = false, approval_paste_ = false;
+    int detail_top_ = 0, detail_max_ = 0;
+    std::vector<std::string> detail_rows(int cols) const;
+    std::vector<std::string> progress(const TerminalSize& size) const;
     struct sigaction tstp_{}, cont_{};
 
     int_type overflow(int_type ch) override;
@@ -62,6 +71,14 @@ class SessionScreen final : private std::streambuf {
     bool read_approval(std::string& line);
     std::deque<std::string> typeahead;
     void wheel(int direction);
+    void begin_turn();
+    void end_turn();
+    int64_t elapsed_ms() const;
+    std::string phase() const;
+    void start_tool(const std::string& name, const std::string& target);
+    void finish_tool(const std::string& name, const std::string& target, const Json& result);
+    void toggle_details();
+    bool details_open() const { return details_; }
     void editing(bool value) { editing_ = value; }
     bool changed() const { return dirty_; }
     void clear(const std::string& notice);

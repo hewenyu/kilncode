@@ -199,6 +199,30 @@ bool is_string_array(const Json& arr) {
     return true;
 }
 
+// Repeated state updates (approval, mutations) belong to the same invocation.
+// Only a result or worker exit closes it. Never copy arguments or output here.
+void start_tool(Json& row, const Json& state) {
+    if (!state.contains("tool") || !row.value("tool", "").empty()) return;
+    auto name = state.at("tool").get<std::string>();
+    auto path = state.value("path", "");
+    row["tool"] = name;
+    if (!path.empty()) row["path"] = path;
+    auto& recent = row["recent_tools"];
+    if (recent.size() >= 8) recent.erase(recent.begin());
+    recent.push_back({{"name", name}, {"path", path}, {"status", "running"},
+                      {"started_ms", now_ms()}});
+}
+
+void finish_tool(Json& row, const std::string& status, int64_t duration = -1) {
+    if (row.value("tool", "").empty()) return;
+    auto& last = row.at("recent_tools").back();
+    if (duration < 0)
+        duration = std::max<int64_t>(0, now_ms() - last.at("started_ms").get<int64_t>());
+    last["status"] = status;
+    last["duration_ms"] = duration;
+    row["tool"] = "";
+}
+
 bool write_bootstrap(Fd& link, const std::string& payload, const Pump& pump,
                      const std::function<bool()>& should_stop) {
     size_t sent = 0;
@@ -257,6 +281,7 @@ void write_worker_best_effort(int fd, std::string_view data) noexcept {
 
 struct WaveScheduler::Job {
     Unit unit;
+    std::string brief;
     int steps = 0;
     pid_t pid = -1;
     Fd link;
@@ -499,6 +524,7 @@ bool WaveScheduler::validate_wave_units(const Json& args, WaveContext& ctx, Resu
         ctx.mailboxes.insert(unit.name);
         unit.task = trim(task.value("task", ""));
         if (unit.task.empty() || unit.task.size() > 32768) throw Error("invalid execution brief");
+        job.brief = clip(cfg.clean(unit.task), 500); // Keep context out of the display row.
         if (task.contains("context")) {
             if (!task.at("context").is_string())
                 throw Error("execution context must be a string");
@@ -644,11 +670,19 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                 // successful posix_spawn or bootstrap write cannot prove this.
                 if (!row.at("started").get<bool>()) {
                     const auto& model = corps_.settings().profiles.at(job.unit.profile);
+                    row["started_ms"] = now_ms();
                     corps_.start_unit(row, with_effort(model, job.unit.effort));
                 }
                 if (cleanup) continue;
                 row["status"] = event.at("status");
                 row["context_tokens"] = event.at("context_tokens");
+                start_tool(row, event);
+            } else if (type == "tool_result") {
+                if (event.at("actor") != job.unit.actor) throw Error("spoofed tool_result actor");
+                const auto& result = event.at("payload");
+                finish_tool(row, result.at("status").get<std::string>(),
+                            result.at("duration_ms").get<int64_t>());
+                dirty = true;
             } else if (type == "approval_requested") {
                 if (!event.contains("payload") || !event.at("payload").is_object())
                     throw Error("invalid approval_requested payload");
@@ -870,6 +904,7 @@ void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
             if (!report.contains("risks") || !report.at("risks").is_array())
                 report["risks"] = Json::array();
             report["interrupted"] = job.stop_reason == "interrupted" || job.stop_reason == "paused";
+            finish_tool(row, report.at("interrupted").get<bool>() ? "interrupted" : "error");
             auto route = with_effort(cfg.profiles.at(job.unit.profile), job.unit.effort);
             corps_.complete_unit(row, report, route);
         }
@@ -926,6 +961,7 @@ void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
             // a process. Settle those too, without duplicating closed members.
             auto& row = corps_.active_units().at(i);
             if (row.contains("summary")) continue;
+            finish_tool(row, corps_.cancelled() ? "interrupted" : "error");
             Json report = {{"ok", false}, {"process_ok", false}, {"interrupted", corps_.cancelled()},
                            {"summary", job.stop_reason}, {"changes", row.at("changes")},
                            {"risks", {"incomplete dispatch"}}};
@@ -993,8 +1029,8 @@ Result WaveScheduler::spawn(const Json& args, const std::vector<std::string>& ca
                     {"turn_id", u.turn_id},
                     {"route_source", "user_executor"},
                     {"started", false},
-                    {"name", u.name},
-                    {"task", clip(u.task, 500)},
+                    {"name", cfg.clean(u.name)},
+                    {"task", job.brief},
                     {"files", u.files},
                     {"changes", Json::array()},
                     {"profile", route.name},
@@ -1005,6 +1041,7 @@ Result WaveScheduler::spawn(const Json& args, const std::vector<std::string>& ca
                     {"status", "assigned"},
                     {"max_turns", job.steps},
                     {"timeout_sec", u.timeout}};
+        cfg.scrub(row.at("files"));
         corps_.assign_unit(row, route);
     }
     corps_.refresh();
