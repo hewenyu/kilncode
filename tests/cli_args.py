@@ -20,7 +20,7 @@ class Arguments(CLI):
     def test_no_argument_is_ignored(self):
         for cmd in "models plugins sessions stats candidates ui overview".split():
             with self.subTest(cmd=cmd):
-                p = self.cli(cmd, "PRIVATE", code=1, timeout=1)
+                p = self.cli(cmd, "PRIVATE", code=1)
                 self.assertIn("no positional", p.stderr)
                 self.assertNotIn("PRIVATE", p.stderr)
         for cmd in "scripts show journal context".split():

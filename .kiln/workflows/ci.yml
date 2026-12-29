@@ -75,7 +75,7 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build build --parallel 2
-          sh tools/ctest.sh build --output-on-failure --no-tests=error -j 3
+          sh tools/ctest.sh build --output-on-failure --no-tests=error -j 2
           node npm/test-launcher.mjs build/kilncode
       - name: Build and test Linux binary under ASan and UBSan
         env:
@@ -85,7 +85,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
           cmake --build build-asan --parallel 2
-          sh tools/ctest.sh build-asan --output-on-failure --no-tests=error -j 3
+          sh tools/ctest.sh build-asan --output-on-failure --no-tests=error -j 2
           rm -rf build-asan
       - name: Checkout pinned dsh-osc for v1 acceptance replay
         run: |
