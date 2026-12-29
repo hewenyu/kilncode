@@ -6,7 +6,7 @@
   "corps_defaults": {
     "permission_mode": "full",
     "whitelist": {
-      "allowed_tools": ["read_file", "corps_list", "corps_inspect"],
+      "allowed_tools": ["read_file", "corps_list", "corps_inspect", "board_read"],
       "allowed_paths": ["."],
       "shell_prefixes": []
     }

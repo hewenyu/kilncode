@@ -58,6 +58,42 @@ class Contracts(unittest.TestCase):
         self.assertIn("2026-12-27-v1-hardening-and-stack-reconciliation.md", auth)
         self.assertRegex(auth, "默认端点.*ANTHROPIC_AUTH_TOKEN")
 
+    def test_overview_server_and_ui_are_strictly_readonly(self):
+        server = read("src/web/server.cpp")
+        overview_fn = server.split("int web_overview(", 1)[1]
+        for verb in (".Post(", ".Put(", ".Patch(", ".Delete("):
+            self.assertNotIn(verb, overview_fn)
+        self.assertIn('req.method != "GET" && req.method != "HEAD"', overview_fn)
+        self.assertIn('"Allow", "GET, HEAD"', overview_fn)
+        self.assertIn("405", overview_fn)
+        snapshot_fn = server.split("Json build_overview_snapshot(", 1)[1].split("bool stream_overview_events(", 1)[0]
+        self.assertIn("discover(cfg.paths, true, /*reap=*/false)", snapshot_fn)
+        self.assertIn("discover_swarms(cfg.paths, true, /*reap=*/false)", snapshot_fn)
+        html = read("ui/overview.html").lower()
+        js = read("ui/overview.js")
+        for forbidden in ("<form", "<textarea", "<select"):
+            self.assertNotIn(forbidden, html)
+        self.assertNotIn("innerHTML", js)
+
+    def test_board_read_is_commander_only_and_swarm_public_views_hide_secrets(self):
+        tools = read("src/tools/bootstrap_tools.cpp")
+        schemas_body = tools.split("Json ToolDispatcher::schemas()", 1)[1].split("std::string ToolDispatcher::instructions()", 1)[0]
+        unit_branch, commander_branch = schemas_body.split("} else {", 1)
+        self.assertNotIn('"board_read"', unit_branch)
+        self.assertIn('"board_read"', commander_branch)
+        self.assertIn('"board_read"', read("src/plugin/registry.cpp"))
+        self.assertIn('"board_read"', read("config/defaults.json"))
+
+        board = read("src/swarm/swarm_board.cpp")
+        sanitize_fn = board.split("Json sanitize_swarm_public(", 1)[1].split("int resume_swarm_board(", 1)[0]
+        out_block = sanitize_fn.split("Json out = {", 1)[1]
+        for private_key in ('"lease_token_hash"', '"socket"', '"pid"', '"provider_opaque"'):
+            self.assertNotIn(private_key, out_block)
+
+        uds = read("src/corps/uds.cpp")
+        discover_fn = uds.split("Json discover(", 1)[1].split("Json find_corps(", 1)[0]
+        self.assertNotIn('"swarms"', discover_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

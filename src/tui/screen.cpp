@@ -196,7 +196,9 @@ void SessionScreen::follow(std::string_view prompt) {
     // Start long reference pages at their heading. Normal conversation
     // always follows the latest response.
     report_ = command == "/help" || command == "/context" || command == "/models" ||
-              command == "/corps" || command == "/plugins" ? history_.size() : std::string::npos;
+              command == "/corps" || command == "/boards" || command == "/plugins"
+                  ? history_.size()
+                  : std::string::npos;
 }
 
 void SessionScreen::toggle_details() {

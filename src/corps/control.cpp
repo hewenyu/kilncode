@@ -1,6 +1,7 @@
 #include "corps/commander.hpp"
 #include "core/model_context.hpp"
 #include "protocol/protocol.hpp"
+#include "swarm/swarm_board.hpp"
 #include "tui/terminal.hpp"
 #include "tui/screen.hpp"
 #include <algorithm>
@@ -31,6 +32,7 @@ const std::vector<MenuItem>& slash_commands() {
         {"/inbox", "/inbox", "查看收件箱"},
         {"/post", "/post <消息>", "向战情板发布消息"},
         {"/board", "/board", "查看战情板"},
+        {"/boards", "/boards [--all]", "只读查看公开的无指挥官蜂群看板"},
         {"/claim", "/claim <路径…>", "声明防区"},
         {"/plugins", "/plugins", "列出插件"},
         {"/reload", "/reload", "重新加载插件"},
@@ -1177,6 +1179,40 @@ bool Corps::command(const std::string& line) {
                       << " · " << one_line(item.value("kind", "")) << " · " << one_line(item.value("mode", ""));
             if (item.at("pid") != 0) std::cerr << "  PID " << item.at("pid");
             std::cerr << "\n";
+        }
+    } else if (cmd == "/boards") {
+        auto arg = next_word(input);
+        if ((!arg.empty() && arg != "--all") || !next_word(input).empty())
+            throw Error("用法 /boards [--all]");
+        auto raw_rows = discover_swarms(cfg_.paths, arg == "--all", /*reap=*/false);
+        if (raw_rows.empty()) {
+            std::cout << "没有无指挥官蜂群看板。\n";
+        } else {
+            for (const auto& row : raw_rows) {
+                auto b = sanitize_swarm_public(row, &cfg_, 5, /*include_pending_ids=*/false);
+                const auto state = b.value("state", "open");
+                const auto status = b.value("status", state);
+                const bool active = b.value("active", false);
+                const auto& ctrl = b.at("controller");
+                std::cout << (active ? "● " : "○ ") << printable(b.value("name", "")) << "  ("
+                          << printable(b.value("session_id", "")) << ")  " << printable(state);
+                if (status != state) std::cout << "/" << printable(status);
+                std::cout << "  " << printable(b.value("permission_mode", "full"));
+                if (ctrl.value("taken_over", false))
+                    std::cout << "  controller=" << printable(ctrl.value("owner", ""));
+                if (!b.value("executor_model", "").empty())
+                    std::cout << "  exec=" << printable(b.value("executor_model", ""));
+                std::cout << "  " << printable(one_line(b.value("root", ""), 160)) << "\n";
+                if (!b.value("goal", "").empty())
+                    std::cout << "  goal: " << printable(one_line(b.value("goal", ""), 200))
+                              << "\n";
+                for (const auto& r : b.value("reports", Json::array())) {
+                    std::cout << "  ↳ [" << (r.value("ok", false) ? "ok" : "fail") << "] "
+                              << printable(r.value("name", "")) << " ("
+                              << printable(r.value("unit_id", ""))
+                              << "): " << printable(one_line(r.value("summary", ""), 160)) << "\n";
+                }
+            }
         }
     } else if (cmd == "/corps" || cmd == "/board") {
         if (cmd == "/corps") show_status(discover(cfg_.paths, next_word(input) == "--all"), false);

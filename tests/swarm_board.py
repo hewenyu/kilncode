@@ -699,6 +699,161 @@ class SwarmBoard(CLI):
         ws_dirs = [p for p in (fresh_home / "workspaces").iterdir() if p.is_dir()]
         self.assertEqual(len(ws_dirs), 1)
 
+    def test_third_observer_commander_reads_public_boards_in_auto_mode_and_tui(self):
+        repo_b = self.base / "repo-observer-b"
+        repo_b.mkdir()
+        local_b = json.loads(
+            self.cli("board", "open", "--name", "local-hive", "--task", f"audit {KEY}", "--json").stdout
+        )
+        remote_b = json.loads(
+            self.cli("board", "open", "--repo", str(repo_b), "--name", "remote-hive",
+                     "--task", "ship release", "--json").stdout
+        )
+        remote_sid = remote_b["session_id"]
+        self.sequence(answer(text=f"ok {KEY}"))
+        self.cli("board", "dispatch", remote_sid, "--controller", "claude-ext",
+                 "--unit", json.dumps({"name": "shipper", "task": "run checks"}), "--json")
+
+        local_meta = next((self.home / "workspaces").rglob(f"swarms/{local_b['session_id']}.meta.json"))
+        remote_meta = next((self.home / "workspaces").rglob(f"swarms/{remote_sid}.meta.json"))
+        before_bytes = (local_meta.read_bytes(), remote_meta.read_bytes())
+        reqs_before = len(self.api.requests)
+
+        observer = self.window("observer", "--mode", "auto")
+        # TUI /boards and /boards --all are zero-inference and zero-disk-write.
+        observer.send("/boards")
+        observer.expect("local-hive")
+        observer.expect("observer ›")
+        self.assertEqual(len(self.api.requests), reqs_before)
+
+        observer.send("/boards --all")
+        boards_out = observer.expect("remote-hive")
+        boards_out += observer.expect("ok [REDACTED]")
+        observer.expect("observer ›")
+        self.assertNotIn(KEY, boards_out)
+        self.assertEqual(len(self.api.requests), reqs_before)
+
+        observer.send("/boards --bogus")
+        observer.expect("用法 /boards [--all]")
+        observer.expect("observer ›")
+
+        # LLM tool `board_read` is whitelisted in auto mode (no approval prompt, no auditor call).
+        self.sequence(
+            answer(
+                call("board_read", {"all": True}, "c_all"),
+                call("board_read", {"target": remote_sid, "limit": 5}, "c_one"),
+                call("board_read", {"target": "missing-board"}, "c_miss"),
+                call("board_read", {"limit": 21}, "c_bad_limit"),
+            ),
+            answer(text="observed both boards cleanly"),
+        )
+        observer.send("check public swarm boards")
+        observer.expect("observed both boards cleanly")
+        observer.expect("observer ›")
+        # Exactly 2 commander model calls (zero auditor calls, zero pending approvals).
+        self.assertEqual(len(self.api.requests) - reqs_before, 2)
+        self.assertEqual(self.rpc("observer")["pending_approvals"], [])
+
+        tool_out = outputs(self.api.requests[-1][2])
+        self.assertEqual(len(tool_out), 4)
+        all_res = json.loads(tool_out[0])
+        self.assertEqual(all_res["total"], 2)
+        self.assertEqual({b["name"] for b in all_res["boards"]}, {"local-hive", "remote-hive"})
+        one_res = json.loads(tool_out[1])
+        self.assertEqual(one_res["session_id"], remote_sid)
+        self.assertEqual(one_res["reports"][0]["name"], "shipper")
+        for payload in (tool_out[0], tool_out[1]):
+            self.assertNotIn(KEY, payload)
+            self.assertIn("[REDACTED]", payload)
+            self.assertNotIn("lease_token_hash", payload)
+            self.assertNotIn('"pending_approvals"', payload)
+            self.assertNotIn('"socket"', payload)
+            self.assertNotIn('"pid"', payload)
+        self.assertIn("unknown swarm board", tool_out[2])
+        self.assertIn("out of range", tool_out[3])
+        # Strict read-only: zero disk writes to swarm metadata.
+        self.assertEqual((local_meta.read_bytes(), remote_meta.read_bytes()), before_bytes)
+        observer.exit()
+
+    def test_l2_workers_cannot_see_or_call_board_read(self):
+        board = json.loads(self.cli("board", "open", "--name", "hidden-from-l2", "--json").stdout)
+        sid = board["session_id"]
+
+        # 1. Ordinary corps wave worker must not see or invoke board_read.
+        self.sequence(
+            answer(call("spawn_unit", {"name": "l2corp", "task": "try board_read"})),
+            answer(call("board_read", {"all": True}, "illegal_read")),
+            answer(text="denied in corp wave"),
+            answer(text="leader done"),
+        )
+        self.cli("--name", "corp-leader", "check isolation")
+        worker_req = self.api.requests[1][2]
+        self.assertNotIn("board_read", {t["name"] for t in worker_req["tools"]})
+        self.assertIn("denied", outputs(self.api.requests[2][2])[0])
+        corp_wave_out = json.loads(outputs(self.api.requests[3][2])[0])
+        self.assertFalse(corp_wave_out["reports"][0]["ok"])
+
+        # 2. Commanderless swarm board worker also must not see or invoke board_read.
+        self.api.requests.clear()
+        self.sequence(
+            answer(call("board_read", {"all": True}, "illegal_sw_read")),
+            answer(text="denied in swarm board"),
+        )
+        res = json.loads(
+            self.cli("board", "dispatch", sid, "--controller", "claude",
+                     "--unit", json.dumps({"name": "l2sw", "task": "try board_read"}), "--json").stdout
+        )
+        self.assertEqual(res["state"], "stopped")
+        self.assertFalse(res["reports"][0]["ok"])
+        sw_worker_req = self.api.requests[0][2]
+        self.assertNotIn("board_read", {t["name"] for t in sw_worker_req["tools"]})
+        self.assertIn("denied", outputs(self.api.requests[1][2])[0])
+
+    def test_ordinary_corps_cannot_interfere_with_swarm_board_or_peer_internal_wave(self):
+        solo = json.loads(self.cli("board", "open", "--name", "solo-board", "--json").stdout)
+        solo_sid = solo["session_id"]
+        corps_a = self.window("corps-a")
+        corps_b = self.window("corps-b")
+
+        # Run a real wave inside corps-b so corps-b has internal wave workers.
+        self.sequence(
+            answer(call("spawn_unit", {"name": "secret-unit", "task": "internal b work"})),
+            answer(text="internal b worker finished"),
+            answer(text="corps-b wave complete"),
+        )
+        corps_b.send("/swarm internal work")
+        corps_b.expect("corps-b wave complete", timeout=10)
+        corps_b.expect("corps-b ›")
+
+        # Ordinary corps A cannot send, pause, or abort a commanderless swarm board.
+        for bad_target in ("solo-board", solo_sid):
+            self.assertIn("unknown corps", self.cli("send", bad_target, "hijack", code=1).stderr)
+            corps_a.send(f"/pause {bad_target}")
+            corps_a.expect("unknown corps")
+            corps_a.send(f"/abort {bad_target}")
+            corps_a.expect("unknown corps")
+
+        # Ordinary corps A using `board_read` sees ONLY commanderless swarm boards, never corps-b's internal wave.
+        self.sequence(
+            answer(
+                call("board_read", {"all": True}, "r_all"),
+                call("board_read", {"target": "corps-b"}, "r_peer"),
+            ),
+            answer(text="boundary intact"),
+        )
+        corps_a.send("inspect public boards")
+        corps_a.expect("boundary intact")
+        corps_a.expect("corps-a ›")
+        out = outputs(self.api.requests[-1][2])
+        all_boards = json.loads(out[0])
+        self.assertEqual([b["name"] for b in all_boards["boards"]], ["solo-board"])
+        self.assertNotIn("secret-unit", out[0])
+        self.assertNotIn("corps-b", out[0])
+        self.assertIn("unknown swarm board", out[1])
+
+        corps_a.exit()
+        corps_b.exit()
+
 
 if __name__ == "__main__":
     unittest.main()

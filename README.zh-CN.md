@@ -22,7 +22,7 @@
 - **同目录两层并发派工**：通过 `/swarm` / `spawn_unit` 在原工作区并发派出一次性执行者，不建额外工作树；可限定精确写入路径，也可在 CAS 版本校验下自由协作。
 - **版本校验写入与故障安全回滚**：内置编辑要求先读后写，按路径锁校验纳秒级修改时间与 SHA-256；受管编辑与扫描型修改统一记入账本，支持 `kilncode rollback` 按轮次或指定执行者安全撤销。
 - **跨协议会话与显式思考档位**：在同一份本地规范 JSONL 日志上热切换 OpenAI Responses 与 Anthropic Messages，支持各模型独立思考档位、可扩展认证与 Fly.io Sprite Connectors 免密网关。
-- **双权限模式与内置图形控制台**：仅保留 `full` 与 `auto`（白名单 + 独立审核模型 + 终端/网页先到先得裁决，审批先于资源租约）；`kilncode ui` 提供仅本机可访问的浏览器控制台。
+- **双权限模式、无指挥官蜂群看板与内置网页视图**：仅保留 `full` 与 `auto`（白名单 + 独立审核模型 + 终端/网页先到先得裁决，审批先于资源租约）。支持通过 `kilncode board` 在多仓库免指挥官直派零历史执行者（单线排他接管 + 公开只读看板），通过 `kilncode overview` 打开内置全局只读态势墙，或用 `kilncode ui` 启动交互式本机控制台。
 - **从真实会话提炼插件**：合并主会话与执行者归档聚类重复命令（`kilncode candidates`），生成待审查插件（`kilncode forge`），运行中用 `/reload` 热加载。
 
 ## 安装
@@ -160,13 +160,24 @@ kilncode -C ~/src/ci --name hub --mode auto
 
 同一波全部成员使用派工时你选定的执行模型和推理强度。工具和预设不能改写这两项。中途切换会在下一波生效。执行者可在波次内互相留言，不能继续派工，任务结束后留下结构化报告与变更账本。
 
-随时可启动仅本机可用的图形控制台：
+随时可启动仅本机可用的内置网页视图：
 
 ```sh
-kilncode ui
+kilncode overview   # 内置全局只读态势墙（一屏查看军团/兵团与纯蜂群）
+kilncode ui         # 普通兵团交互式本机控制台
 ```
 
-打开打印的本机地址（含本次控制凭据，请勿转发），即可查看所有项目、各兵团执行者与文件差异，切换模型和思考档位，处理审批或续接历史兵团。关闭浏览器不会关闭后台兵团。
+如需跨多个仓库协同修改，或由外部 Agent（如 Claude Code、Codex）担任总指挥官并调用本地执行模型并发干活，无需逐仓启动 kilncode 指挥官，可直接开启无指挥官蜂群看板并复用全部 CAS、账本回滚与并发止损护栏：
+
+```sh
+kilncode board open --repo ~/src/api --repo ~/src/web --task "同步接口契约" --json
+kilncode board dispatch <session_id> --controller claude --units-json '[{"name":"api","task":"更新响应字段"}]' --json
+kilncode board list --all --json      # 公开只读视图（指挥官终端亦可用 /boards --all 与 board_read）
+kilncode board stop --all --json      # 一键停止并关闭所有活跃无指挥官蜂群
+kilncode resume <session_id>          # 沿用既有 resume 校验按 session ID 续接，不重跑已完成波次
+```
+
+打开打印的本机地址（含本次访问凭据，请勿转发）即可观测所有项目与波次进展（`kilncode overview` 为严格全局只读视图，所有写请求均返回 HTTP 405；`kilncode ui` 可交互切换模型档位、处理审批或续接历史兵团）。关闭浏览器不会关闭后台兵团。
 
 ## 模型档位与插件提炼
 
