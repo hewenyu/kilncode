@@ -2,12 +2,39 @@
 #include "core/types.hpp"
 
 namespace kilncode {
-class Corps;
 class Registry;
 class Harness;
 class ApprovalBroker;
+
+struct WaveHost {
+    virtual ~WaveHost() = default;
+    virtual const Settings& settings() const = 0;
+    virtual const std::string& host_id() const = 0;
+    virtual const std::string& session_id() const = 0;
+    virtual const std::string& actor() const = 0;
+    virtual bool is_unit() const = 0;
+    virtual bool is_headless() const = 0;
+    virtual uint64_t turn_id() const = 0;
+    virtual uint64_t wave() const = 0;
+    virtual bool cancelled() const = 0;
+    virtual bool paused() const = 0;
+    virtual fs::path wave_parent_dir() const = 0;
+    virtual fs::path policy_dir() const = 0;
+    virtual Json& active_units() = 0;
+    virtual void begin_wave() = 0;
+    virtual void assign_unit(const Json& row, const ModelProfile& route) = 0;
+    virtual void start_unit(Json& row, const ModelProfile& route) = 0;
+    virtual void complete_unit(Json& row, Json& report, const ModelProfile& route) = 0;
+    virtual void finish_wave() = 0;
+    virtual void refresh(bool notify = true) = 0;
+    virtual void pulse() = 0;
+    virtual void check() = 0;
+    virtual void worker_event(const Json& event) = 0;
+    virtual void close_pending(const std::string& actor) = 0;
+};
+
 class WaveScheduler {
-    Corps& corps_;
+    WaveHost& host_;
     const Harness& files_;
     const Registry& plugins_;
     ApprovalBroker& approvals_;
@@ -24,9 +51,9 @@ class WaveScheduler {
     Result finalize_wave_report(WaveContext& ctx);
 
   public:
-    WaveScheduler(Corps& corps, const Harness& files, const Registry& plugins,
+    WaveScheduler(WaveHost& host, const Harness& files, const Registry& plugins,
                   ApprovalBroker& approvals)
-        : corps_(corps), files_(files), plugins_(plugins), approvals_(approvals) {}
+        : host_(host), files_(files), plugins_(plugins), approvals_(approvals) {}
     Result spawn(const Json& args, const std::vector<std::string>& call_ids);
 };
 } // namespace kilncode

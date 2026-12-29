@@ -256,13 +256,14 @@ Json audit_body(const ModelProfile& auditor, const Json& request) {
 
 PermissionGate::PermissionGate(const Settings& cfg, const Harness& files, const Registry& plugins,
                                const std::string& corps_id, const std::string& actor,
-                               ApprovalBroker& approvals)
+                               ApprovalBroker& approvals, fs::path policy_dir)
     : cfg_(cfg), files_(files), plugins_(plugins), corps_id_(corps_id), actor_(actor),
-      approvals_(approvals) {}
+      approvals_(approvals),
+      policy_dir_(policy_dir.empty() ? cfg.paths.run : std::move(policy_dir)) {}
 
 bool PermissionGate::whitelisted(const std::string& name, const Json& args) const {
     const auto& rules = cfg_.data.at("corps_defaults").at("whitelist");
-    auto permanent = load_json(cfg_.paths.run / (corps_id_ + ".whitelist.json"));
+    auto permanent = load_json(policy_dir_ / (corps_id_ + ".whitelist.json"));
     if (!permanent.empty()) {
         bool has_tool = false;
         for (const auto& [k, v] : permanent.items()) {

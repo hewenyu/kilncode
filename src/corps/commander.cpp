@@ -358,8 +358,10 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit, Foreground* for
       role_(unit_.active() ? RoleKind::Executor : RoleKind::Commander),
       actor_(unit_.active() ? unit_.actor : opt_.id), ownership_(std::move(ownership)),
       files_(cfg_, actor_, opt_.session_id), plugins_(cfg_, unit_.channel),
-      approvals_(cfg_, opt_.id, actor_, unit_.channel, terminal_approval_hooks(opt_.headless)),
-      gate_(cfg_, files_, plugins_, opt_.id, actor_, approvals_),
+      approvals_(cfg_, opt_.id, actor_, unit_.channel, terminal_approval_hooks(opt_.headless),
+                 unit_.policy_dir.empty() ? cfg_.paths.run : unit_.policy_dir),
+      gate_(cfg_, files_, plugins_, opt_.id, actor_, approvals_,
+            unit_.policy_dir.empty() ? cfg_.paths.run : unit_.policy_dir),
       scheduler_(*this, files_, plugins_, approvals_), tools_(*this, files_, plugins_, scheduler_) {
     interactive_ = !unit_.active() && !opt_.headless && opt_.prompt.empty() && isatty(STDIN_FILENO);
     auto& p = cfg_.paths;

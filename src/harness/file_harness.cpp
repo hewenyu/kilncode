@@ -138,10 +138,42 @@ void keep(const fs::path& dir, const Version& v) {
         throw;
     }
 }
-std::string current_session(const Paths& paths, const std::string& owner) {
-    auto id = owner.substr(0, owner.find('/'));
+std::pair<std::string, std::string> resolve_owner_session(const Paths& paths,
+                                                          const std::string& owner) {
+    const auto slash = owner.find('/');
+    const auto id = owner.substr(0, slash);
     check_id(id);
-    return load_json(paths.meta(id)).value("session_id", "");
+    if (auto sid = load_json(paths.meta(id)).value("session_id", ""); !sid.empty())
+        return {owner, std::move(sid)};
+    if (auto sid = load_json(paths.swarm_meta(id)).value("session_id", ""); !sid.empty())
+        return {owner, std::move(sid)};
+    std::error_code ec;
+    if (fs::is_directory(paths.swarms, ec) && !ec) {
+        std::string matched_sid;
+        for (fs::directory_iterator it(paths.swarms, ec); !ec && it != fs::directory_iterator();
+             it.increment(ec)) {
+            std::error_code st_ec;
+            if (!it->path().string().ends_with(".meta.json") || it->is_symlink(st_ec) || st_ec)
+                continue;
+            try {
+                auto meta = load_json(it->path());
+                if (meta.value("name", "") == id && !meta.value("session_id", "").empty()) {
+                    if (!matched_sid.empty())
+                        throw Error("ambiguous swarm board name; specify session_id: " + id);
+                    matched_sid = meta.at("session_id").get<std::string>();
+                }
+            } catch (const Error&) {
+                throw;
+            } catch (...) {
+            }
+        }
+        if (!matched_sid.empty()) {
+            auto canonical_owner =
+                slash == std::string::npos ? matched_sid : matched_sid + owner.substr(slash);
+            return {std::move(canonical_owner), std::move(matched_sid)};
+        }
+    }
+    return {owner, {}};
 }
 bool belongs(const Json& row, const std::string& owner, const std::string& session) {
     if (owner.empty()) return true;
@@ -894,7 +926,9 @@ void repair_journal(const Paths& p) {
 }
 
 Json journal_view(const Paths& p, const std::string& owner, size_t limit) {
-    auto session = owner.empty() ? std::string{} : current_session(p, owner);
+    std::string canonical_owner = owner;
+    std::string session;
+    if (!owner.empty()) std::tie(canonical_owner, session) = resolve_owner_session(p, owner);
     auto rows = lines(p.space / "file_journal.jsonl", LineLock::TryShared);
     // Only CLI journal needs disk triage. Never wait for a lock or repair from a query.
     if (limit == SIZE_MAX && fs::exists(p.space / "file_journal.pending")) {
@@ -911,7 +945,7 @@ Json journal_view(const Paths& p, const std::string& owner, size_t limit) {
     }
     Json filtered = Json::array();
     for (auto it = rows.rbegin(); it != rows.rend() && filtered.size() < limit; ++it)
-        if (belongs(*it, owner, session)) filtered.push_back(*it);
+        if (belongs(*it, canonical_owner, session)) filtered.push_back(*it);
     std::reverse(filtered.begin(), filtered.end());
     return filtered;
 }
@@ -931,7 +965,7 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
     {
         auto jlock = lock_file(cfg_.paths.run / "leases" / "journal.lock", LOCK_EX, pump);
         recover_pending(cfg_.paths);
-        const auto session = current_session(cfg_.paths, owner);
+        auto [canonical_owner, session] = resolve_owner_session(cfg_.paths, owner);
         if (session.empty() || (!session_id.empty() && session_id != session))
             throw Error("cannot verify session for " + owner + "; inspect kilncode journal --json");
         session_id = session;
@@ -951,7 +985,7 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
                 undone[{target, raw_path}].insert(row.at("rolled_back_owner").get<std::string>());
                 continue;
             }
-            if (!belongs(row, owner, session)) continue;
+            if (!belongs(row, canonical_owner, session)) continue;
             auto candidate = row.at("turn_id").get<uint64_t>();
             if (!candidate || (turn && candidate != turn)) continue;
             auto done = undone.find({candidate, raw_path});
@@ -1007,8 +1041,8 @@ Result Harness::rollback(const std::string& owner, uint64_t turn) {
         for (auto& [key, entry] : entries) {
             try {
                 Json row;
-                auto result =
-                    replace(entry.path, entry.original, entry.target, "rollback", &row, turn, owner);
+                auto result = replace(entry.path, entry.original, entry.target, "rollback", &row,
+                                      turn, canonical_owner);
                 if (!row.is_null()) committed.push_back(std::move(row));
                 if (result.status != "ok") throw Error(result.content);
                 if (result.changed) ++changed;

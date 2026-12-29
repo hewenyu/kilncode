@@ -57,7 +57,7 @@ struct ModelProfile {
 };
 
 struct Paths {
-    fs::path root, home, space, run, sessions;
+    fs::path root, home, space, run, swarms, sessions;
     Paths() = default;
     explicit Paths(const fs::path& dir);
     static Paths from_space(const fs::path& home, const fs::path& space,
@@ -65,6 +65,9 @@ struct Paths {
     void init() const;
     fs::path meta(const std::string& id) const { return run / (id + ".meta.json"); }
     fs::path socket(const std::string& id) const { return run / (id + ".sock"); }
+    fs::path swarm_meta(const std::string& id) const { return swarms / (id + ".meta.json"); }
+    fs::path swarm_lock(const std::string& id) const { return swarms / (id + ".lock"); }
+    fs::path swarm_socket(const std::string& id) const { return swarms / (id + ".sock"); }
 };
 
 struct ModelWindow {
@@ -152,7 +155,7 @@ struct Unit {
     bool restricted = false;
     std::set<std::string> peers;
     std::optional<std::set<std::string>> allowed;
-    fs::path dir;
+    fs::path dir, policy_dir;
     int channel = -1;
     uint64_t turn_id = 0;
     int timeout = 0;

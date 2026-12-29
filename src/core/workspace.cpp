@@ -134,6 +134,7 @@ Paths::Paths(const fs::path& dir) {
     if (inside_home) throw Error("choose a workspace outside KILNCODE_HOME");
     space = home / "workspaces" / sha256(root.string()).substr(0, 16);
     run = space / "run";
+    swarms = space / "swarms";
     sessions = space / "sessions";
 }
 Paths Paths::from_space(const fs::path& home, const fs::path& space, const fs::path& root_hint) {
@@ -141,6 +142,7 @@ Paths Paths::from_space(const fs::path& home, const fs::path& space, const fs::p
     p.home = home;
     p.space = space;
     p.run = space / "run";
+    p.swarms = space / "swarms";
     p.sessions = space / "sessions";
     p.root = root_hint.empty() ? space : root_hint;
     return p;
@@ -150,7 +152,7 @@ void Paths::init() const {
     std::error_code home_ec;
     if (!fs::exists(home, home_ec)) private_dir(home);
     for (const auto& p :
-         {home / "workspaces", space, run, sessions, run / "leases", space / "objects"})
+         {home / "workspaces", space, run, swarms, sessions, run / "leases", space / "objects"})
         private_dir(p);
 }
 
@@ -525,6 +527,22 @@ std::string next_id(const Paths& paths) {
                  !dir_ec && fit != fs::directory_iterator(); fit.increment(dir_ec)) {
                 auto p = fit->path();
                 if (p.string().ends_with(".meta.json")) used.insert(p.stem().stem().string());
+            }
+        }
+        std::error_code swdir_ec;
+        auto swdir = ws_path / "swarms";
+        if (fs::is_directory(swdir, swdir_ec) && !swdir_ec) {
+            for (auto fit = fs::directory_iterator(swdir, swdir_ec);
+                 !swdir_ec && fit != fs::directory_iterator(); fit.increment(swdir_ec)) {
+                auto p = fit->path();
+                if (!p.string().ends_with(".meta.json")) continue;
+                used.insert(p.stem().stem().string());
+                try {
+                    auto meta = load_json(p);
+                    if (auto name = meta.value("name", std::string{}); !name.empty())
+                        used.insert(std::move(name));
+                } catch (...) {
+                }
             }
         }
         std::error_code sdir_ec;

@@ -119,7 +119,7 @@ add_executable(kilncode
     src/harness/files.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
     src/corps/commander.cpp src/corps/control.cpp src/corps/uds.cpp src/corps/blackboard.cpp
     src/security/approval_broker.cpp src/security/permission_gate.cpp
-    src/swarm/wave_scheduler.cpp src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
+    src/swarm/wave_scheduler.cpp src/swarm/swarm_board.cpp src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
     src/tui/terminal.cpp src/tui/screen.cpp src/tui/activity.cpp src/tui/app_ui.cpp src/web/server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     config/defaults.json config/model-context.json ui/index.html ui/style.css ui/app.js)
@@ -147,7 +147,7 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contracts.py")
-    foreach(suite kernel collaboration swarm extensions web rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context activity)
+    foreach(suite kernel collaboration swarm swarm_board extensions web rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context activity)
         add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)
