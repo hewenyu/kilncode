@@ -1,11 +1,13 @@
 #include "tui/terminal.hpp"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include "tui/screen.hpp"
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -261,17 +263,32 @@ struct Menu {
 
     explicit Menu(const Items& choices) : items(choices) {}
     void filter(const std::string& query, bool slash = false) {
-        auto key = lower(query);
+        const auto key = lower(query);
+        std::istringstream input(key);
+        std::vector<std::string> words;
+        for (std::string word; input >> word;) words.push_back(word);
+        int best = 0;
         selected = 0;
         matches.clear();
         for (size_t i = 0; i < items.size(); ++i) {
             const auto& item = items[i];
-            if (slash ? item.value.starts_with(key)
-                      : lower(item.value + " " + item.label + " " + item.description).find(key) !=
-                            std::string::npos) {
-                if (slash && item.value == key) selected = matches.size();
-                matches.push_back(i);
+            if (slash) {
+                if (!item.value.starts_with(key)) continue;
+                if (item.value == key) selected = matches.size();
+            } else if (!words.empty()) {
+                const auto text = lower(item.value + " " + item.label + " " + item.description);
+                if (std::any_of(words.begin(), words.end(), [&](const auto& w) {
+                        return text.find(w) == std::string::npos;
+                    })) continue;
+                // Prefer a real model ID over a generated alias and over longer variants.
+                int rank = item.label == query ? 4 : lower(item.label) == key ? 3 :
+                           item.value == query ? 2 : lower(item.value) == key ? 1 : 0;
+                if (rank > best) {
+                    best = rank;
+                    selected = matches.size();
+                }
             }
+            matches.push_back(i);
         }
     }
     void move(bool down) {
@@ -314,18 +331,33 @@ struct Menu {
 // Read one UTF-8 character or one terminal escape sequence. A lone Esc closes
 // the active view. Bracketed paste delimiters never enter the draft.
 int pending_byte = -1;
-std::string read_key() {
+std::string read_device_key() {
     char ch{};
-    if (pending_byte >= 0) {
-        ch = static_cast<char>(pending_byte);
-        pending_byte = -1;
-    } else if (::read(STDIN_FILENO, &ch, 1) != 1) return {};
-    std::string key(1, ch);
-    unsigned char u = ch;
-    int limit = ch == 27 ? 32 : u < 0xc0 ? 1 : u < 0xe0 ? 2 : u < 0xf0 ? 3 : 4;
+    static std::string mouse_fragment;
+    std::string key;
+    key.swap(mouse_fragment);
+    if (key.empty()) {
+        if (pending_byte >= 0) {
+            ch = static_cast<char>(pending_byte);
+            pending_byte = -1;
+        } else if (::read(STDIN_FILENO, &ch, 1) != 1) return {};
+        key += ch;
+    }
+    unsigned char u = key.front();
+    int limit = u == 27 ? 32 : u < 0xc0 ? 1 : u < 0xe0 ? 2 : u < 0xf0 ? 3 : 4;
     while (int(key.size()) < limit) {
         pollfd fd{STDIN_FILENO, POLLIN, 0};
-        if (poll(&fd, 1, 35) <= 0 || ::read(fd.fd, &ch, 1) != 1) break;
+        bool mouse = key.starts_with("\033[<") || key.starts_with("\033[M");
+        if (poll(&fd, 1, 35) <= 0 || ::read(fd.fd, &ch, 1) != 1) {
+            // Unlike lone Escape, an identified mouse packet can wait for
+            // its tail without delaying other control or transport work.
+            if (mouse) mouse_fragment = key;
+            break;
+        }
+        if (mouse && static_cast<unsigned char>(ch) < ' ') {
+            pending_byte = static_cast<unsigned char>(ch);
+            break;
+        }
         key += ch;
         if (u != 27) continue;
         if (key.size() == 2) {
@@ -334,12 +366,53 @@ std::string read_key() {
                 pending_byte = static_cast<unsigned char>(ch);
                 return "\033";
             }
+        } else if (key.starts_with("\033[M")) {
+            // X10-style packets have three more bytes after the CSI final.
+            limit = 6;
         } else if (key[1] == 'O' || (ch >= '@' && ch <= '~')) break;
     }
     // Application cursor mode emits SS3 rather than CSI arrows.
     if (key.size() == 3 && key.starts_with("\033O") && key[2] >= 'A' && key[2] <= 'D')
         key[1] = '[';
     return key;
+}
+
+std::string read_key() {
+    if (auto* view = SessionScreen::current(); view && !view->typeahead.empty()) {
+        auto key = std::move(view->typeahead.front());
+        view->typeahead.pop_front();
+        return key;
+    }
+    return read_device_key();
+}
+
+// Mouse input is never editor text, command history, an approval, or Enter.
+bool mouse_report(std::string_view key, Menu* picker = nullptr) {
+    auto* view = SessionScreen::current();
+    if (!view) return false;
+    int button{}, x{}, y{};
+    if (key.starts_with("\033[M")) {
+        if (key.size() != 6) return true;
+        button = static_cast<unsigned char>(key[3]) - 32;
+        x = static_cast<unsigned char>(key[4]) - 32;
+        y = static_cast<unsigned char>(key[5]) - 32;
+    } else if (key.starts_with("\033[<")) {
+        if (key.back() != 'M') return true; // SGR release or incomplete report
+        auto p = key.data() + 3, end = key.data() + key.size();
+        for (int* field : {&button, &x, &y}) {
+            auto [next, ec] = std::from_chars(p, end, *field);
+            if (ec != std::errc{} || next == end || *next != (field == &y ? 'M' : ';')) return true;
+            p = next + 1;
+        }
+    } else return false;
+    button &= ~28; // Strip Shift, Meta and Ctrl, not motion or horizontal wheel.
+    if (view->in_overlay() || x < 1 || y < 1 || (button != 64 && button != 65)) return true;
+    int direction = button == 65 ? 1 : -1;
+    if (picker && view->in_panel(y)) {
+        if (!picker->matches.empty())
+            picker->selected = std::clamp(int(picker->selected) + direction, 0, int(picker->matches.size()) - 1);
+    } else view->wheel(direction);
+    return true;
 }
 
 bool redraw(RawInput& raw) {
@@ -354,12 +427,17 @@ bool redraw(RawInput& raw) {
     return true;
 }
 
-bool readable(int wait) {
+bool device_readable(int wait) {
     if (pending_byte >= 0) return true;
     pollfd fd{STDIN_FILENO, POLLIN, 0};
     auto ready = poll(&fd, 1, wait);
     if (ready < 0 && errno != EINTR) system_error("terminal poll");
     return ready > 0;
+}
+
+bool readable(int wait) {
+    auto* view = SessionScreen::current();
+    return (view && !view->typeahead.empty()) || device_readable(wait);
 }
 
 // A delayed paste terminator must not stall the control socket. Throttle
@@ -407,7 +485,8 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
     menu.filter(query);
     // Backtracking restores the pending choice, while the check mark stays on the active setting.
     const size_t initial = highlight < items.size() ? highlight : current;
-    if (initial < items.size()) menu.selected = initial;
+    auto focus = std::find(menu.matches.begin(), menu.matches.end(), initial);
+    if (focus != menu.matches.end()) menu.selected = size_t(focus - menu.matches.begin());
     const bool picker = !items.empty();
     panel.title = picker ? "选择" : masked ? "密钥 · 隐藏输入" : "填写";
     const std::string prefix = picker ? "筛选  " : "› ";
@@ -440,10 +519,12 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
             std::vector<std::string> rows(completed.end() - shown, completed.end());
             if (picker)
                 for (auto& row : rows) row = menu_text(row, size.cols);
-            rows.push_back(picker ? menu_text(title, size.cols) : title);
-            rows.push_back(prefix + display.substr(start, fit(view, room)));
+            // Even in a tiny split pane, keep one selectable row visible.
+            if (!picker || size.rows >= 3) rows.push_back(picker ? menu_text(title, size.cols) : title);
+            const int field = int(rows.size());
+            if (!picker || size.rows >= 2) rows.push_back(prefix + display.substr(start, fit(view, room)));
             int active = -1;
-            int budget = size.rows - 3 - shown;
+            int budget = std::max(1, size.rows - 3 - shown);
             if (picker)
                 active = menu.rows(rows, budget, size.cols, mark_current ? current : items.size());
             if (!warning.empty()) rows.push_back(warning);
@@ -459,12 +540,17 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
                 rows.push_back("↑↓ " + std::to_string(menu.selected + 1) + "/" +
                                std::to_string(menu.matches.size()) + "  Enter 确认  Esc 返回");
             } else rows.push_back(size.cols >= 34 ? "↑↓ 选择 · Enter 确认 · Esc 返回" : "↑↓ 选择 · Enter · Esc");
-            panel.show(rows, size, shown + 1, cells(prefix) + col, active);
+            if (picker && int(rows.size()) > size.rows) rows.pop_back(); // navigation hint
+            panel.show(rows, size, field, cells(prefix) + col, active);
             dirty = false;
         }
         if (!readable(60)) continue;
         auto key = read_key();
         if (key.empty() || key == "\003" || key == "\004") return -2;
+        if (mouse_report(key, picker && !pasting ? &menu : nullptr)) {
+            dirty = !readable(0);
+            continue;
+        }
         if (key == "\033[I" || key == "\033[O") {
             dirty = true;
             continue;
@@ -534,16 +620,18 @@ int inline_prompt(RawInput& raw, const std::string& title, const Items& items, s
 
 int pick_option(const std::string& title, const std::vector<MenuItem>& items, size_t current,
                 const std::function<void()>& tick, bool mark_current,
-                const std::vector<std::string>& previous, bool tab_advances, size_t highlight) {
+                const std::vector<std::string>& previous, bool tab_advances, size_t highlight, std::string* filter) {
     if (items.empty()) return -1;
     RawInput raw;
-    std::string query;
+    std::string query = filter ? *filter : "";
     auto update = [&] {
         if (tick) tick();
         return false;
     };
-    return inline_prompt(raw, title, items, current, update, mark_current, query,
-                         false, false, previous, tab_advances, highlight);
+    int choice = inline_prompt(raw, title, items, current, update, mark_current, query,
+                               false, false, previous, tab_advances, highlight);
+    if (choice >= 0 && filter) *filter = std::move(query);
+    return choice;
 }
 
 std::string read_field(const std::string& title, const std::function<void()>& tick,
@@ -902,8 +990,43 @@ void Terminal::Request::finish() {
     frame_.reset();
 }
 
+// Full-screen approval owns a line until Enter. The ordinary (canonical)
+// fallback in app_ui.cpp remains available when no screen owns the TTY.
+bool SessionScreen::read_approval(std::string& line) {
+    for (int n = 0; n < 128 && device_readable(0); ++n) {
+        auto key = read_device_key();
+        if (mouse_report(key)) continue;
+        if (key.empty() || key == "\004") return true; // default reject
+        if (key == "\r" || key == "\n") {
+            line.swap(approval_line_);
+            return true;
+        }
+        if (key == "\177" || key == "\b" || key == "\025") {
+            size_t pos = key == "\025" ? 0 : previous(approval_line_, approval_line_.size());
+            for (int i = cells(approval_line_.substr(pos)); i > 0; --i) display() << "\b \b";
+            approval_line_.resize(pos);
+        } else if (text_key(key) && approval_line_.size() + key.size() <= 2048) {
+            approval_line_ += key;
+            display() << key;
+        }
+    }
+    display().flush();
+    return false;
+}
+
 void Terminal::refresh_screen() {
-    if (auto* screen = SessionScreen::current()) screen->refresh();
+    auto* screen = SessionScreen::current();
+    if (!screen) return;
+    if (!g_raw_active && !screen->in_overlay()) {
+        // During tools the control pump still runs. Process wheel packets now
+        // and leave other keys for the editor, with bounded read-ahead.
+        for (int n = 0; n < 64 && screen->typeahead.size() < 4096 && device_readable(0); ++n) {
+            auto key = read_device_key();
+            if (key.empty()) break;
+            if (!mouse_report(key)) screen->typeahead.push_back(std::move(key));
+        }
+    }
+    screen->refresh();
 }
 
 void Terminal::clear_screen(const std::string& notice) {
@@ -1063,7 +1186,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             const char* shortcuts[] = {"快捷键  ·  Esc 收起", "  /model  模型   /provider  提供商",
                                        "  /effort  推理强度   /window  上下文窗口",
                                        "  /clear  新对话   Ctrl+L  只清屏",
-                                       "  PgUp / PgDn  翻页   End  回到底部",
+                                       "  滚轮 / PgUp / PgDn  回看   End  回到底部",
                                        "  @  引用文件或协作者   ←→  切换分类",
                                        "  Tab  回复时排队   Shift+← 或 Alt+↑  取回",
                                        "  ↑↓  移动光标或浏览历史   Ctrl+R  搜索历史",
@@ -1158,6 +1281,12 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             continue;
         }
         if (key.empty()) return Input::Exit;
+        Menu* hovered = pasting || help || frame.tasks ? nullptr :
+                        mentions.visible ? &mentions.menu : slash() ? &menu : nullptr;
+        if (mouse_report(key, hovered)) {
+            dirty = !readable(0);
+            continue;
+        }
         if (frame.tasks) {
             auto& choices = *frame.tasks;
             if (key == "\003") return Input::Exit;

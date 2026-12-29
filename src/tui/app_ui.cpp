@@ -260,15 +260,21 @@ ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
             return true;
         }
         if (!(input.revents & POLLIN)) return false;
-        char bytes[2048];
-        auto n = ::read(STDIN_FILENO, bytes, sizeof(bytes));
-        if (n < 0) return false;
-        if (n == 0) {
-            action = "reject";
-            note = "stdin closed";
-            return true;
+        std::string line;
+        if (auto* view = SessionScreen::current()) {
+            if (!view->read_approval(line)) return false;
+        } else {
+            char bytes[2048];
+            auto n = ::read(STDIN_FILENO, bytes, sizeof(bytes));
+            if (n < 0) return false;
+            if (n == 0) {
+                action = "reject";
+                note = "stdin closed";
+                return true;
+            }
+            line.assign(bytes, n);
         }
-        auto text = trim(std::string_view(bytes, static_cast<size_t>(n)));
+        auto text = trim(line);
         if (text.empty()) {
             action = "reject";
             note.clear();
@@ -294,33 +300,71 @@ ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
     return hooks;
 }
 
-void render_units(const Json& units) {
-    // The workspace already frames and wraps the transcript.
-    if (SessionScreen::current() || std::getenv("NO_COLOR")) {
-        std::cerr << "蜂群 · " << units.size() << " 名执行者\n";
-        for (auto& unit : units) {
-            std::string id = printable(unit.value("name", ""));
-            auto level = unit.value("reasoning_level", Json(nullptr));
-            auto selected = printable(unit.value("profile", "") + "(" +
-                                      (level.is_null() ? "-" : level.get<std::string>()) + ")");
-            std::cerr << "  " << id << "  " << selected << "  "
-                      << printable(unit.value("status", "")) << "\n";
-        }
-        std::cerr.flush();
-        return;
-    }
-    Elements rows = {text("  蜂群  ·  " + std::to_string(units.size()) + " 名执行者") | bold |
-                     color(accent)};
-    for (auto& unit : units) {
-        std::string id = printable(unit.value("name", ""));
-        auto level = unit.value("reasoning_level", Json(nullptr));
-        auto selected = printable(unit.value("profile", "") + "(" +
-                                  (level.is_null() ? "-" : level.get<std::string>()) + ")");
-        rows.push_back(hbox({text("  " + id + "  ") | color(teal), text(selected + "  "),
-                             text(printable(unit.value("status", ""))) | dim}));
-    }
-    draw_frame(vbox(std::move(rows)) | borderRounded);
+namespace {
+std::string unit_phase(const Json& row) {
+    const auto status = row.value("status", "");
+    if (status == "assigned") return "○ 已分配";
+    if (status == "done") return "✓ 成功";
+    if (status == "error") return "× 失败";
+    if (status == "interrupted") return "■ 中断";
+    if (status == "not_started") return "– 未启动";
+    if (status == "missing") return "? 缺少报告";
+    if (status == "awaiting_approval") return "◇ 等待裁决";
+    return "● 运行中";
 }
+
+std::string unit_route(const Json& row) {
+    const auto level = row.value("reasoning_level", Json(nullptr));
+    auto model = row.value("model", row.value("profile", ""));
+    auto choice = row.value("route_source", "") == "user_executor" ? " · 用户选择" : "";
+    return one_line(model) + " · " + (level.is_null() ? "默认" : one_line(level.get<std::string>())) + choice;
+}
+
+std::string unit_detail(const Json& row, int room) {
+    const auto& state = row.at("status");
+    if (state == "interrupted" || state == "running") return {};
+    const bool assigned = state == "assigned";
+    const auto files = row.value(assigned ? "files" : "changes", Json::array());
+    if ((assigned || state == "done") && !files.empty()) {
+        auto text = (assigned ? "" : "已改 ") + files.front().get<std::string>();
+        if (files.size() > 1) text += " 等 " + std::to_string(files.size()) + " 个文件";
+        return line(text, room);
+    }
+    auto raw = trim(row.value(assigned ? "task" : "summary", ""));
+    return line(std::string_view(raw).substr(0, raw.find('\n')), room);
+}
+} // namespace
+
+void render_unit(const Json& row) {
+    auto heading = "  " + unit_phase(row) + "  " + printable(row.value("name", ""));
+    auto detail = unit_detail(row, width() - cells(heading) - 5);
+    std::cerr << heading << (detail.empty() ? "" : "  " + detail) << "\n";
+}
+
+void render_units(const Json& units) {
+    const auto& first = units.front();
+    std::cerr << "蜂群 · 第 " << first.at("wave_index") << " 波 · 计划 " << units.size() << " 项\n"
+              << "  执行模型  " << unit_route(first) << "\n";
+    for (const auto& row : units) render_unit(row);
+}
+
+void render_wave_totals(const Json& units) {
+    size_t started = 0, done = 0, failed = 0, stopped = 0, unstarted = 0, missing = 0;
+    for (const auto& row : units) {
+        started += row.value("started", false);
+        const auto& status = row.at("status");
+        done += status == "done";
+        failed += status == "error";
+        stopped += status == "interrupted";
+        unstarted += status == "not_started";
+        missing += status == "missing";
+    }
+    std::cerr << "本轮 · 计划 " << units.size() << " · 启动 " << started << " · 成功 " << done
+              << " · 失败 " << failed << " · 中断 " << stopped << " · 未启动 " << unstarted;
+    if (missing) std::cerr << " · 缺少报告 " << missing;
+    std::cerr << "\n";
+}
+
 void show_status(const Json& rows, bool json) {
     if (json) {
         std::cout << dump(rows, 2) << "\n";
@@ -340,25 +384,28 @@ void show_status(const Json& rows, bool json) {
         if (row.contains("routing") && row.at("routing").empty()) {
             std::cout << "  尚未配置模型 · /provider 配置服务\n";
         } else if (row.contains("routing")) {
-            std::cout << "  CMD " << printable(route(row["routing"]["commander"])) << "  EXEC "
-                      << printable(route(row["routing"]["executor"])) << "  "
-                      << printable(row.value("permission_mode", "")) << "\n"
-                      << "  CTX " << context_summary(row.at("context")) << "\n";
+            const auto& routes = row.at("routing");
+            std::cout << "  主力模型  " << unit_route(routes.at("commander")) << "\n"
+                      << "  执行模型  " << unit_route(routes.at("executor")) << "\n";
+            if (row.value("permission_mode", "") == "auto" && routes.contains("auditor"))
+                std::cout << "  审批模型  " << unit_route(routes.at("auditor")) << "\n";
+            std::cout << "  上下文  " << context_summary(row.at("context")) << " · "
+                      << printable(row.value("permission_mode", "")) << "\n";
         }
         for (auto field : {"task", "summary", "last_error"})
             if (!row.value(field, "").empty())
-                std::cout << "  " << printable(one_line(row.value(field, ""), 320)) << "\n";
+                std::cout << "  " << line(row.value(field, ""), width() - 4) << "\n";
         if (!row.at("territory").empty())
             std::cout << "  防区 " << printable(dump(row.at("territory"))) << "\n";
         if (!row.at("changes").empty())
             std::cout << "  已改 " << printable(dump(row.at("changes"))) << "\n";
-        auto units = row.at("active_units").empty() ? row.value("last_units", Json::array())
-                                                    : row.at("active_units");
-        for (auto& u : units)
-            std::cout << "  ↳ " << printable(u.value("name", "")) << "  "
-                      << printable(u.value("status", "")) << "  "
-                      << printable(one_line(u.value("task", ""))) << "  "
-                      << printable(dump(u.value("changes", Json::array()))) << "\n";
+        for (auto group : {"last_units", "active_units"}) {
+            if (!row.contains(group)) continue;
+            for (const auto& u : row.at(group))
+                std::cout << "  ↳ 第 " << u.value("wave_index", 0) << " 波  " << unit_phase(u)
+                          << "  " << printable(u.value("name", "")) << "  " << unit_route(u) << "  "
+                          << unit_detail(u, 54) << "\n";
+        }
     }
     std::cout.flush();
 }

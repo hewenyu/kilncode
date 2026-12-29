@@ -125,7 +125,36 @@ print(json.dumps({"action":action, "message":"hook/" + msg["hook_point"]}))""",
         self.assertIn("hook/post_file_edit", out[1])
         self.assertFalse((self.root / "disallowed").exists())
 
-    def test_preset_restricts_executor_and_routes_its_effort(self):
+    def test_required_tools_block_unworkable_assignments_before_start(self):
+        self.install("reader", kind="preset", allowed_tools=["read_file"], system_prompt="Only read.")
+        for i, (tool, limit) in enumerate([("shell", {"files": []}), ("shell", {"files": ["x"]}),
+                                           ("shell", {"preset": "reader"}), ("edit_file", {"files": []})]):
+            with self.subTest(required=tool, limit=limit):
+                self.api.requests.clear()
+                task = {"name": "check", "task": "verify", "required_tools": [tool], **limit}
+                if i == 0:
+                    task = {"units": [{"task": "other"}, task]}
+                name = "block" + str(i)
+                self.sequence(answer(call("spawn_unit", task)), answer(text="retained by commander"))
+                self.cli("--name", name, "check")
+                self.assertEqual(len(self.api.requests), 2)
+                self.assertFalse(any(e["type"] == "subagent_spawn" for e in self.events(name)))
+                out, = outputs(self.api.requests[-1][2])
+                self.assertIn("check", out)
+                self.assertIn(tool, out)
+                self.assertIn("commander", out)
+
+    def test_required_tools_do_not_broaden_worker_capabilities(self):
+        self.sequence(answer(call("spawn_unit", {"task": "inspect", "files": [],
+                                                 "required_tools": ["read_file"]})),
+                      answer(text="read only"), answer(text="complete"))
+        self.cli("swarm", "inspect")
+        self.assertEqual(len(self.api.requests), 3)
+        worker = self.api.requests[1][2]
+        self.assertEqual({t["name"] for t in worker["tools"]}, {"read_file", "unit_send", "unit_receive"})
+        self.assertIn("blocked", worker["instructions"])
+
+    def test_preset_restricts_tools_without_changing_executor_selection(self):
         self.install("reviewer", kind="preset", allowed_tools=["read_file", "spawn_unit", "corps_send"],
                      system_prompt="Only review the change.", preferred_profile="pair", preferred_reasoning="max")
         self.sequence(answer(call("spawn_unit", {"task": "inspect", "preset": "reviewer"})),
@@ -134,9 +163,10 @@ print(json.dumps({"action":action, "message":"hook/" + msg["hook_point"]}))""",
         body = self.api.requests[1][2]
         self.assertEqual([t["name"] for t in body["tools"]], ["read_file"])
         self.assertIn("Only review the change.", body["instructions"])
-        self.assertEqual(body["reasoning"]["effort"], "xhigh")
+        self.assertEqual(body["model"], "none")
+        self.assertNotIn("reasoning", body)
         self.install("reviewer", kind="preset", system_prompt="Review", preferred_profile="locked")
-        self.assertIn("candidate", self.cli("plugins", code=1).stderr)
+        self.assertIn("reviewer", self.cli("plugins").stdout)
 
     def test_forge_finds_parent_and_child_history_then_reloads_and_journals(self):
         script = "printf pass >> build.log"
@@ -289,9 +319,7 @@ print(json.dumps({"action": "continue"}))""", local=True, kind="hook", hook_poin
         self.assertIn("timeout", self.cli("plugins", code=1).stderr)
         import shutil
         shutil.rmtree(self.root / ".kilncode" / "plugins" / "bad_idle")
-        # Explicit model capabilities are defined by the user file.
-        self.install("rpreset", kind="preset", system_prompt="Review",
-                     preferred_profile="pair", preferred_reasoning="max")
+        self.install("rpreset", kind="preset", system_prompt="Review")
         self.assertEqual(self.cli("plugins", env={"KILNCODE_MODEL": "override-m"}).returncode, 0)
         # Symlinked .kilncode/plugins is rejected.
         outside = self.base / "outside_plugins"
@@ -452,10 +480,9 @@ print(json.dumps({"action": "continue"}))""",
         (d / "plugin.json").symlink_to(real_manifest)
         self.assertIn("symlink", self.cli("plugins", code=1).stderr)
         shutil.rmtree(d)
-        # 2. Preset with preferred_reasoning on non-reasoning profile ("fast") rejected eagerly.
-        d2 = self.install("bad_reason", kind="preset", local=True, system_prompt="hi",
-                          preferred_profile="fast", preferred_reasoning="max")
-        self.assertIn("推理档位", self.cli("plugins", code=1).stderr)
+        # 2. Invalid preset tool names rejected eagerly.
+        d2 = self.install("bad_tools", kind="preset", local=True, system_prompt="hi", allowed_tools=[42])
+        self.assertIn("allowed_tools", self.cli("plugins", code=1).stderr)
         shutil.rmtree(d2)
         # 3. Invalid harness type rejected eagerly.
         d3 = self.install("bad_harness", 'print("{}")', local=True, harness="not-an-object")

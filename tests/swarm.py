@@ -12,6 +12,72 @@ class Swarm(CLI):
         super().setUp()
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
 
+    def test_long_assignment_uses_measured_files_instead_of_a_cut_off_report(self):
+        brief = "检查工时统计并处理跨日记录" * 24
+        summary = "已写入文件。\n## 详细说明\n" + "参数与边界。" * 45
+        task = {"task": brief, "files": ["worklog.py"], "name": "impl"}
+        self.sequence(answer(call("spawn_unit", task)),
+                      answer(call("edit_file", {"path": "worklog.py", "new_str": "pass"})),
+                      answer(text=summary), answer(text="verified"))
+        r = self.cli("--name", "brief", "--executor", "pair", "--executor-effort", "max", "swarm", brief)
+        status = self.cli("status", "brief").stdout
+        self.assertIn("已分配  impl  worklog.py", r.stderr)
+        self.assertIn("成功  impl  已改 worklog.py", r.stderr)
+        self.assertIn("执行模型  two · max", status)
+        for view in [r.stderr, status]:
+            self.assertNotIn("[truncated]", view)
+            self.assertNotIn("## 详细说明", view)
+            self.assertIn("worklog.py", view)
+        self.assertIn("## 详细说明", self.rows("brief")[0]["last_units"][0]["summary"])
+
+    def test_discovery_does_not_delegate_model_selection(self):
+        url = self.env.pop("KILNCODE_BASE_URL") + "/v1"
+        self.env.pop("KILNCODE_API_KEY")
+        self.config({})
+        self.api.get_respond = lambda *_: (200, {"data": [{"id": model} for model in ("lead", "worker", "other")]})
+        self.sequence(answer(call("spawn_unit", {"units": [
+                          {"task": "inspect", "files": [], "profile": "other", "reasoning_level": "high"}]})),
+                      answer(text="checked"), answer(text="complete"))
+        w = self.window("fresh")
+        for text, expected in [("", "Base URL"), (url, "输入 API 密钥"), ("mock-discovery-key", "选择模型"),
+                               ("lead", "选择推理强度"), ("high", "3/5 执行模型"), ("单独选择", "选择模型"),
+                               ("worker", "选择推理强度"), ("low", "256K"), ("256K", "80%"),
+                               ("80%", "上下文窗口"), ("128K", "80%"),
+                               ("80%", "确认提供商"), ("", "已保存")]:
+            w.send(text)
+            w.expect(expected)
+        self.assertEqual(self.rpc("fresh")["routing"]["executor"]["model"], "worker")
+        w.send("/swarm inspect")
+        w.expect("complete")
+        _, lead, worker, final = [body for _, _, body in self.api.requests]
+        self.assertEqual((worker["model"], worker["reasoning"]["effort"]), ("worker", "low"))
+        self.assertNotIn('"other"', lead["instructions"])
+        task = next(t["parameters"] for t in lead["tools"] if t["name"] == "spawn_unit")
+        for spec in (task, task["properties"]["units"]["items"]):
+            self.assertTrue({"profile", "reasoning_level"}.isdisjoint(spec["properties"]))
+        report, = json.loads(outputs(final)[0])["reports"]
+        self.assertEqual((report["profile"], report["reasoning_level"]), ("worker", "low"))
+
+    def test_legacy_dispatch_cannot_override_user_route_or_effort(self):
+        data = profiles(self.env["KILNCODE_BASE_URL"])
+        data["profiles"]["fast"]["base_url"] += "/unused"
+        self.config(data)
+        for i, change in enumerate(({"profile": "fast"}, {"reasoning_level": "high"},
+                                    {"profile": "missing", "reasoning_level": "wrong"})):
+            with self.subTest(change=change):
+                self.api.requests.clear()
+                self.sequence(answer(call("spawn_unit", {"task": "inspect", **change})),
+                              answer(text="checked"), answer(text="complete"))
+                self.cli("--name", f"pin{i}", "--executor", "pair", "--executor-effort", "max",
+                         "swarm", "inspect")
+                self.assertEqual(len(self.api.requests), 3)
+                path, _, worker = self.api.requests[1]
+                self.assertEqual((path, worker["model"], worker.get("reasoning", {}).get("effort")),
+                                 ("/v1/responses", "two", "xhigh"))
+                unit, = self.rows(f"pin{i}")[0]["last_units"]
+                self.assertEqual((unit["model"], unit["provider"], unit["reasoning_level"]),
+                                 ("two", "pair", "max"))
+
     def test_three_parallel_executors_in_one_tree_and_cross_protocol(self):
         members = ["lint", "build", "publish"]
         all_started = threading.Barrier(3, timeout=5)
@@ -34,10 +100,8 @@ class Swarm(CLI):
             self.assertEqual(names, {"read_file", "edit_file", "unit_send", "unit_receive"})
             member = body["input"][0]["content"].split()[1]
             out = outputs(body)
-            if member == "build":
-                self.assertEqual(body["reasoning"]["effort"], "xhigh")
-            else:
-                self.assertNotIn("reasoning", body)
+            self.assertEqual(body["model"], "none")
+            self.assertNotIn("reasoning", body)
             if not out:
                 all_started.wait()
                 self.assertTrue(release.wait(6))
@@ -85,11 +149,14 @@ class Swarm(CLI):
         self.assertTrue((self.root / "lint.txt").exists())
 
     def test_limits_invalid_assignments_and_forbidden_grandchildren(self):
+        self.assertIn("candidate", self.cli("models", "--executor", "locked", code=1).stderr)
+        self.assertIn("high, max", self.cli("models", "--executor", "pair",
+                                            "--executor-effort", "off", code=1).stderr)
         self.sequence(
             answer(call("spawn_unit", {"units": [{"task": "a"}, {"task": "b"}, {"task": "c"}]})),
             answer(call("spawn_unit", {"units": [{"task": "a", "files": ["A"]}, {"task": "b", "files": ["a"]}]})),
-            answer(call("spawn_unit", {"task": "bad", "profile": "locked"})),
-            answer(call("spawn_unit", {"task": "bad", "profile": "pair", "reasoning_level": "off"})),
+            answer(call("spawn_unit", {"task": "bad", "unrecognized": "field"})),
+            answer(call("spawn_unit", {"units": [{"task": "bad", "unrecognized": "field"}]})),
             answer(call("spawn_unit", {"task": "valid", "files": ["a"]})),
             answer(call("spawn_unit", {"task": "illegal"}, "x"),
                    call("corps_send", {"to": "other", "content": "test"}, "y"),
@@ -99,7 +166,7 @@ class Swarm(CLI):
         self.cli("--name", "chief", "--max-concurrent-units", "2", "check limits")
         out = outputs(self.api.requests[-1][2])
         self.assertEqual(len(out), 5)
-        for reason, result in zip(["active_slots", "conflicting file ownership", "candidate", "high, max",
+        for reason, result in zip(["active_slots", "conflicting file ownership", "unknown argument", "unknown argument",
                                    '"ok":false'], out):
             self.assertIn(reason, result)
         self.assertEqual(json.loads(out[0])["active_slots"], [])
@@ -400,6 +467,184 @@ class Swarm(CLI):
         self.assertIn("did not complete a successful wave", bad.stderr)
         ev = [e["payload"] for e in self.events("bypass") if e["type"] == "assistant_output"]
         self.assertFalse(ev[-1]["final"])
+
+    def test_parallel_spawn_calls_and_units_use_one_wave(self):
+        tasks = [{"task": name, "name": name, "files": []} for name in ("d", "a", "c", "b")]
+        for label, calls in [
+            ("array", [call("spawn_unit", {"units": tasks}, "all")]),
+            ("separate", [call("spawn_unit", task, task["name"]) for task in tasks]),
+        ]:
+            with self.subTest(label=label):
+                barrier = threading.Barrier(4, timeout=5)
+                lock = threading.Lock()
+                active = peak = 0
+
+                def respond(body):
+                    nonlocal active, peak
+                    if body["model"] == "two":
+                        return answer(text="done") if outputs(body) else answer(*calls)
+                    member = body["input"][0]["content"]
+                    with lock:
+                        active += 1
+                        peak = max(peak, active)
+                    try:
+                        barrier.wait()
+                    except threading.BrokenBarrierError:
+                        pass  # Return even on serial execution to observe the actual wave count.
+                    finally:
+                        with lock:
+                            active -= 1
+                    return answer(text="checked " + member)
+
+                self.api.respond = respond
+                self.cli("--name", label, "--max-concurrent-units", "4", "swarm", "inspect")
+                self.assertEqual((peak, self.rows(label)[0]["wave"], barrier.broken), (4, 1, False))
+                ids = [c["call_id"] for c in calls]
+                assignments = [e["payload"] for e in self.events(label) if e["type"] == "subagent_spawn"]
+                self.assertEqual([a["call_id"] for a in assignments], ids if label == "separate" else ids * 4)
+                history = self.api.requests[-1][2]["input"]
+                self.assertEqual([i["call_id"] for i in history if i.get("type") == "function_call"], ids)
+                results = [i for i in history if i.get("type") == "function_call_output"]
+                self.assertEqual([i["call_id"] for i in results], ids)
+                for result in results:
+                    report = json.loads(result["output"])
+                    self.assertEqual(report["wave"], "wave-01")
+                    names = [t["name"] for t in tasks] if label == "array" else [result["call_id"]]
+                    self.assertEqual([r["summary"] for r in report["reports"]],
+                                     ["checked " + name for name in names])
+
+    def test_unsafe_spawn_batches_rejected_before_any_work(self):
+        first = call("spawn_unit", {"task": "one", "files": ["x"]}, "first")
+        second = call("spawn_unit", {"task": "two", "files": ["y"]}, "second")
+        for i, rest in enumerate([
+            [call("spawn_unit", {"units": [{"task": "two"}]}, "nested")],
+            [call("spawn_unit", {"task": 42}, "invalid")],
+            [call("spawn_unit", {"task": "two", "unknown": True}, "unknown")],
+            [call("spawn_unit", {"task": "two", "files": [], "required_tools": ["shell"]}, "tools")],
+            [call("spawn_unit", {"task": "two", "files": ["x"]}, "overlap")],
+            [second, call("spawn_unit", {"task": "three"}, "excess")],
+            [call("edit_file", {"path": "oops", "new_str": "bad"}, "write"), second],
+        ]):
+            with self.subTest(calls=rest):
+                name = f"unsafe{i}"
+                self.api.requests.clear()
+                self.api.respond = lambda b: (answer(first, *rest) if b["model"] == "two" and not outputs(b)
+                                              else answer(text="stopped"))
+                run = self.cli("--name", name, "--max-concurrent-units", "2", "swarm", "inspect", code=1)
+                self.assertIn("did not complete a successful wave", run.stderr)
+                self.assertEqual(run.stderr.count("single spawn_unit with a units array"), 1)
+                self.assertEqual([b["model"] for _, _, b in self.api.requests], ["two", "two"])
+                self.assertFalse((self.root / "oops").exists())
+                self.assertNotIn("subagent_spawn", [e["type"] for e in self.events(name)])
+                replies = outputs(self.api.requests[-1][2])
+                self.assertEqual(len(replies), len(rest) + 1)
+                for reply in replies:
+                    self.assertIn("single spawn_unit with a units array", reply)
+                if any(c["name"] == "edit_file" for c in rest):
+                    self.assertIn("Mixed", replies[0])
+
+    def test_split_wave_reports_isolate_mail_changes_and_failure(self):
+        def respond(body):
+            if "messages" in body:
+                if len(body["messages"]) == 1:
+                    return anthropic(use("spawn_unit", {"task": "good", "files": ["good.txt"]}, "one"),
+                                     use("spawn_unit", {"task": "bad", "max_turns": 1}, "two"))
+                return anthropic(text="premature success")
+            if body["input"][0]["content"] == "bad":
+                return answer(call("unit_send", {"to": "leader", "content": "failed"}))
+            if not outputs(body):
+                return answer(call("unit_send", {"to": "leader", "content": "done"}, "note"),
+                              call("edit_file", {"path": "good.txt", "new_str": "yes"}, "write"))
+            return answer(text="good result")
+
+        self.api.respond = respond
+        run = self.cli("--name", "partial", "--commander", "budget", "swarm", "inspect", code=1)
+        self.assertIn("max_turns reached", run.stderr)
+        self.assertNotIn('"reports":', run.stderr)
+        blocks = self.api.requests[-1][2]["messages"][-1]["content"]
+        self.assertEqual([(b["tool_use_id"], b["is_error"]) for b in blocks], [("one", False), ("two", True)])
+        reports = [json.loads(b["content"]) for b in blocks]
+        self.assertEqual([[m["content"] for m in r["messages"]] for r in reports], [["done"], ["failed"]])
+        self.assertEqual([r["reports"][0]["ok"] for r in reports], [True, False])
+        rows = [e["payload"] for e in self.events("partial") if e["type"] == "tool_result"]
+        self.assertEqual([row["changed"] for row in rows], [True, False])
+        (self.root / "checked").write_text("verified")
+        self.sequence(anthropic(use("read_file", {"path": "checked", "verify_wave": "wave-01"})),
+                      anthropic(text="reviewed"))
+        self.cli("resume", "partial")
+
+    def test_split_wave_repair_tracks_each_call_without_replay(self):
+        self.sequence(answer(call("spawn_unit", {"task": "one"}, "z"), call("spawn_unit", {"task": "two"}, "a")),
+                      answer(text="first"), answer(text="second"), answer(text="done"))
+        self.cli("--name", "recover", "swarm", "inspect")
+        log = next(self.home.glob("workspaces/*/sessions/recover.jsonl"))
+        snapshot = log.parent.parent / "run/recover.meta.json"
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        reports = [e for e in events if e["type"] == "subagent_result"]
+        committed = next(e for e in events if e["type"] == "tool_result")
+        for cut, expected in [(reports[0]["seq"], 1), (reports[1]["seq"], 0), (committed["seq"], 0)]:
+            with self.subTest(cut=cut):
+                log.write_text("".join(json.dumps(e) + "\n" for e in events[:cut]))
+                meta = json.loads(snapshot.read_text())
+                meta.update(seq=cut, status="tool_running", tool="spawn_unit", unfinished=True, summary="")
+                snapshot.write_text(json.dumps(meta))
+                self.api.requests.clear()
+                self.sequence(answer(text="reviewed"))
+                self.cli("resume", "recover", code=expected)
+                self.assertEqual(len(self.api.requests), 1)
+                rows = [e["payload"] for e in self.events("recover") if e["type"] == "tool_result"]
+                self.assertEqual([row["call_id"] for row in rows], ["z", "a"])
+                for n, row in enumerate(rows, 1):
+                    actor = f"recover/wave-01/unit-{n}"
+                    report = json.loads(row["content"])
+                    self.assertEqual(report["wave"], "wave-01")
+                    if expected and actor != reports[0]["payload"]["actor"]:
+                        self.assertEqual((row["status"], report["missing"]), ("unknown", [actor]))
+                    else:
+                        self.assertEqual((row["status"], report["reports"][0]["actor"]), ("ok", actor))
+
+    def test_spawn_batch_denial_applies_to_every_call(self):
+        tasks = [{"task": name} for name in ("first", "second")]
+        self.sequence(answer(*(call("spawn_unit", task, task["task"]) for task in tasks)),
+                      answer(text='{"decision":"reject","reason":"hold"}'), answer(text="no work"))
+        lead = self.window("lead", "--mode", "auto")
+        lead.send("inspect")
+        lead.expect("裁决 [1/2/3]")
+        approval, = self.rpc("lead")["pending_approvals"]
+        self.assertEqual(approval["arguments"], {"units": tasks})
+        self.rpc("lead", "resolve_approval", approval_id=approval["approval_id"], decision="reject")
+        lead.expect("no work")
+        rows = [e["payload"] for e in self.events("lead") if e["type"] == "tool_result"]
+        self.assertEqual([(row["call_id"], row["status"]) for row in rows],
+                         [("first", "denied"), ("second", "denied")])
+        self.assertEqual([b["model"] for _, _, b in self.api.requests], ["two", "auditor", "two"])
+
+    def test_abort_spawn_batch_settles_all_original_calls(self):
+        release = threading.Event()
+
+        def respond(body):
+            if body["model"] == "two":
+                return answer(call("spawn_unit", {"task": "one"}, "one"),
+                              call("spawn_unit", {"task": "two"}, "two"))
+            release.wait(10)
+            return answer(text="too late")
+
+        self.api.respond = respond
+        win = self.window("abort")
+        win.send("/swarm inspect")
+        try:
+            self.wait(lambda: len(self.api.requests) == 3)
+            self.rpc("abort", "control", action="abort_tool")
+            self.wait(lambda: self.rpc("abort")["status"] == "idle")
+        finally:
+            release.set()
+        self.assertEqual(self.rpc("abort")["active_units"], [])
+        rows = [e["payload"] for e in self.events("abort") if e["type"] == "tool_result"]
+        self.assertCountEqual([r["call_id"] for r in rows], ["one", "two"])
+        for row in rows:
+            member, = json.loads(row["content"])["reports"]
+            self.assertEqual((row["status"], member["status"], member["call_id"]),
+                             ("error", "interrupted", row["call_id"]))
 
 
 if __name__ == "__main__":

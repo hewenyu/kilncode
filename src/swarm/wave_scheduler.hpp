@@ -27,6 +27,6 @@ class WaveScheduler {
     WaveScheduler(Corps& corps, const Harness& files, const Registry& plugins,
                   ApprovalBroker& approvals)
         : corps_(corps), files_(files), plugins_(plugins), approvals_(approvals) {}
-    Result spawn(const Json& args, const std::string& call_id);
+    Result spawn(const Json& args, const std::vector<std::string>& call_ids);
 };
 } // namespace kilncode

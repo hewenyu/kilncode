@@ -28,7 +28,8 @@ class SessionScreen final : private std::streambuf {
     std::vector<std::string> wrapped_, painted_;
     size_t bytes_ = 0, pending_ = 0, report_ = std::string::npos;
     int first_row_ = 0;
-    std::string partial_, notice_;
+    std::string partial_, notice_, approval_line_;
+    int total_ = 0, panel_top_ = 0;
     int columns_ = 0, height_ = 0, offset_ = 0, page_ = 0;
     bool color_, light_, overlay_ = false, dirty_ = false, editing_ = false;
     using Clock = std::chrono::steady_clock;
@@ -56,6 +57,11 @@ class SessionScreen final : private std::streambuf {
     enum class Setup { None, Service, Main, Worker, Limits, Confirm };
     Setup setup = Setup::None;
     void overlay(bool active);
+    bool in_overlay() const { return overlay_; }
+    bool in_panel(int row) const { return row >= panel_top_; }
+    bool read_approval(std::string& line);
+    std::deque<std::string> typeahead;
+    void wheel(int direction);
     void editing(bool value) { editing_ = value; }
     bool changed() const { return dirty_; }
     void clear(const std::string& notice);

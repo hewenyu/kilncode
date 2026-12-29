@@ -255,6 +255,13 @@ int cli(int argc, char** argv) {
     Settings cfg(paths, effective_cli_mode);
     if (!cfg.configured() && (!cli_commander_effort.empty() || !cli_executor_effort.empty()))
         throw Error("仅支持为已配置的模型设置推理强度，请先运行 kilncode 并用 /provider 配置。");
+    if (opt.resume && !provider.empty() && model.empty() && cli_commander.empty()) {
+        // Provider-only selection must not replace a saved model with the first catalog entry.
+        const Json::json_pointer previous("/routing/commander/provider");
+        if (!saved.contains(previous) || saved.at(previous) != provider)
+            throw Error("续接时更换提供商，请用 --model 或 --commander 明确指定主力模型。");
+        provider.clear();
+    }
     if (!model.empty() || !provider.empty())
         cli_commander = cfg.resolve_model("commander", provider,
                                           cli_commander.empty() ? model : cli_commander,
@@ -264,24 +271,54 @@ int cli(int argc, char** argv) {
     for (const auto& [var, key] : cfg.secrets)
         unsetenv(var.c_str());
     if (opt.resume) {
-        if (saved.contains("routing") && !saved.at("routing").is_null()) {
-            if (!saved.at("routing").is_object()) throw Error("invalid saved routing");
-            const auto& routes = saved.at("routing");
+        const auto routes = saved.value("routing", Json::object());
+        if (!routes.is_object() && !routes.is_null()) throw Error("invalid saved routing");
+        if (!routes.empty() || saved.value("turn_id", uint64_t{}) > 0) {
+            std::string confirm;
             for (auto role : {"commander", "executor"}) {
-                bool lead = std::string_view(role) == "commander";
-                if (!routes.contains(role) || !(lead ? cli_commander : cli_executor).empty())
+                const bool lead = std::string_view(role) == "commander";
+                const auto& selected = lead ? cli_commander : cli_executor;
+                const auto flag = lead ? " --commander <主力配置>" : " --executor <执行配置>";
+                if (!routes.contains(role)) {
+                    if (selected.empty()) confirm += flag;
                     continue;
+                }
                 const auto& r = routes.at(role);
                 if (!r.is_object() || !r.contains("profile") || !r.at("profile").is_string())
                     throw Error("invalid saved routing for " + std::string(role));
+                auto profile = r.at("profile").get<std::string>();
+                if (!selected.empty() && selected != profile) continue;
+                // A profile name may now point to a different model or service.
+                // Changing effort alone does not confirm sending the old history there.
+                auto found = cfg.profiles.find(profile);
+                if (found == cfg.profiles.end() || r.value("target", "") != found->second.target_id()) {
+                    if (selected.empty()) confirm += flag;
+                    continue;
+                }
                 auto level = r.value("reasoning_level", Json(nullptr));
                 if (!level.is_null() && !level.is_string())
                     throw Error("invalid saved reasoning_level for " + std::string(role));
                 auto override = lead ? cli_commander_effort : cli_executor_effort;
-                cfg.assign(role, r.at("profile").get<std::string>(),
+                cfg.assign(role, profile,
                            !override.empty()   ? override
                            : level.is_string() ? level.get<std::string>()
                                                : "");
+            }
+            if (!confirm.empty())
+                throw Error("模型或服务已变更，或原地址无法确认。请用 kilncode models 核对后，"
+                            "在 resume 时明确指定" + confirm);
+        }
+        // Untouched profiles take their current YAML limits, even on resume.
+        if (saved.contains("session_windows")) {
+            const auto& windows = saved.at("session_windows");
+            if (!windows.is_object()) throw Error("invalid saved session_windows");
+            for (const auto& [name, w] : windows.items()) {
+                auto found = cfg.profiles.find(name);
+                if (found == cfg.profiles.end() || w.at("target") != found->second.target_id()) continue;
+                const auto& limit = w.at("context_limit");
+                if (!limit.is_number_integer() || limit < 64 || limit > 16000000)
+                    throw Error("invalid saved context_limit");
+                cfg.set_context(name, limit.get<uint32_t>(), w.at("compact_ratio").get<double>(), false);
             }
         }
         if (!slots && saved.contains("max_concurrent_units") &&
@@ -297,10 +334,10 @@ int cli(int argc, char** argv) {
         cfg.set_permission(cli_permission);
     else if (opt.resume && saved_mode == "auto")
         cfg.set_permission("auto");
-    if (!cli_commander.empty() || !cli_commander_effort.empty())
+    if ((!cli_commander.empty() && cli_commander != cfg.commander) || !cli_commander_effort.empty())
         cfg.assign("commander", cli_commander.empty() ? cfg.commander : cli_commander,
                    cli_commander_effort);
-    if (!cli_executor.empty() || !cli_executor_effort.empty())
+    if ((!cli_executor.empty() && cli_executor != cfg.executor) || !cli_executor_effort.empty())
         cfg.assign("executor", cli_executor.empty() ? cfg.executor : cli_executor,
                    cli_executor_effort);
     if (cmd == "models") {

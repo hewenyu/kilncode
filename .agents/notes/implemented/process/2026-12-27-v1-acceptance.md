@@ -11,6 +11,8 @@ Touches: .github/acceptance-v1.json, tools/verify-v1.mjs, tests/**
 
 原型验收表留在 Git 历史。[v1 验收表](../../../../.github/acceptance-v1.json)使用单独路径和新 ID。维护者用[项目入口](../../../../tools/verify-v1.mjs)核对固定上游检查器的 SHA-256，仅把其项目文件常量指向 v1 路径。上游检出目录保持原样。所有分支均对实际目标提交比较，保留冻结规则、负例、干净工作区和执行后漂移检查。
 
+Kiln 在 GitHub 的失败摘要只显示末尾 50 行。入口保留标准输出的完整 JSON 和验收退出码，失败时在标准错误末尾列出验收项编号及失败原因，便于定位需要复跑的命令。
+
 ## Alternatives considered
 
 - 恢复旧命令和旧权限档位会违反项目的全新接口要求。

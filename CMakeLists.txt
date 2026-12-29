@@ -112,7 +112,8 @@ target_include_directories(kiln_yaml PUBLIC "${libyaml_SOURCE_DIR}/include")
 
 add_executable(kilncode
     src/main.cpp
-    src/core/common.cpp src/core/yaml_config.cpp src/core/config.cpp src/core/providers.cpp src/core/effort.cpp src/core/workspace.cpp
+    src/core/common.cpp src/core/yaml_config.cpp src/core/config.cpp src/core/model_context.cpp
+    src/core/providers.cpp src/core/effort.cpp src/core/workspace.cpp
     src/event/jsonl_store.cpp src/event/compactor.cpp src/event/history.cpp
     src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/protocol/retry_policy.cpp
     src/harness/files.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
@@ -121,8 +122,11 @@ add_executable(kilncode
     src/swarm/wave_scheduler.cpp src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
     src/tui/terminal.cpp src/tui/screen.cpp src/tui/app_ui.cpp src/web/server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    config/defaults.json ui/index.html ui/style.css ui/app.js)
+    config/defaults.json config/model-context.json ui/index.html ui/style.css ui/app.js)
 file(READ config/defaults.json KILN_DEFAULTS)
+file(READ config/model-context.json KILN_MODEL_CONTEXT)
+# Keep arbitrary public IDs from terminating the C++ raw string.
+string(REPLACE ")" "\\u0029" KILN_MODEL_CONTEXT "${KILN_MODEL_CONTEXT}")
 file(READ ui/index.html KILN_HTML)
 file(READ ui/style.css KILN_CSS)
 file(READ ui/app.js KILN_JS)
@@ -143,7 +147,7 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contracts.py")
-    foreach(suite kernel collaboration swarm extensions web rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog)
+    foreach(suite kernel collaboration swarm extensions web rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context)
         add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)

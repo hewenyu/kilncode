@@ -11,6 +11,129 @@ import extensions
 from support import BIN, CLI, answer, call, profiles
 
 
+class SessionRoutes(CLI):
+    def setUp(self):
+        super().setUp()
+        url = self.env["KILNCODE_BASE_URL"]
+        self.data = {
+            "providers": {"main": {"base_url": url}, "lab": {"base_url": url + "/lab"}},
+            "profiles": {"lead": {"provider": "main", "model": "lead-v1"},
+                         "worker": {"provider": "lab", "model": "worker-v1"},
+                         "spare": {"provider": "lab", "model": "spare-v1"}},
+            "roles": {"commander": {"default": "lead", "default_reasoning": "high"},
+                      "executor": {"default": "worker", "default_reasoning": "low"},
+                      "auditor": {"profile": "lead"}},
+        }
+        self.config(self.data)
+
+    def test_repeating_role_selection_preserves_defaults_and_resumed_effort(self):
+        def levels(routes):
+            return tuple(routes[k]["reasoning_level"] for k in ("commander", "executor"))
+
+        flags = ("--commander", "lead", "--executor", "worker")
+        self.assertEqual(levels(json.loads(self.cli("models", *flags).stdout)["routing"]), ("high", "low"))
+        w = self.window("same", "--commander-effort", "medium", "--executor-effort", "high")
+        w.exit()
+        self.window("same", *flags, "--executor-effort", "medium", resume=True)
+        self.assertEqual(levels(self.rpc("same")["routing"]), ("medium", "medium"))
+        self.assertFalse(self.api.requests)
+
+    def test_resume_rejects_same_alias_after_model_provider_or_endpoint_change(self):
+        self.window("pin").exit()
+        for role, section, name, field, change in [
+            ("commander", "profiles", "lead", "model", "replacement"),
+            ("executor", "profiles", "worker", "provider", "main"),
+            ("executor", "providers", "lab", "base_url", self.env["KILNCODE_BASE_URL"] + "/other"),
+        ]:
+            with self.subTest(role=role, field=field):
+                settings = json.loads(json.dumps(self.data))
+                settings[section][name][field] = change
+                self.config(settings)
+                failure = self.cli("resume", "pin", f"--{role}-effort", "low", code=1)
+                self.assertIn("--" + role, failure.stderr)
+        self.window("pin", "--executor", "worker", resume=True)
+        self.assertEqual(self.rpc("pin")["routing"]["executor"]["reasoning_level"], "low")
+        self.assertFalse(self.api.requests)
+
+    def test_resume_without_destination_fingerprints_requires_both_roles_before_any_request(self):
+        self.window("old").exit()
+        meta = next(self.home.rglob("old.meta.json"))
+        saved = json.loads(meta.read_text())
+        for route in saved["routing"].values():
+            route.pop("target", None)
+        meta.write_text(json.dumps(saved))
+        log = next(self.home.rglob("old.jsonl"))
+        before = meta.read_bytes(), log.read_bytes()
+        failure = self.cli("resume", "old", "continue", code=1)
+        self.assertIn("--commander", failure.stderr)
+        self.assertIn("--executor", failure.stderr)
+        self.assertIn("--executor", self.cli("resume", "old", "--commander", "lead", "continue", code=1).stderr)
+        self.assertFalse(self.api.requests)
+        self.assertEqual(before, (meta.read_bytes(), log.read_bytes()))
+        self.window("old", "--commander", "lead", "--executor", "worker", resume=True)
+
+    def test_resuming_with_same_provider_does_not_pick_another_profile(self):
+        self.window("sameprovider", "--commander", "worker", "--effort", "medium").exit()
+        failure = self.cli("resume", "sameprovider", "--provider", "main", code=1)
+        self.assertIn("--model", failure.stderr)
+        self.window("sameprovider", "--provider", "lab", resume=True)
+        route = self.rpc("sameprovider")["routing"]["commander"]
+        self.assertEqual((route["profile"], route["reasoning_level"]), ("worker", "medium"))
+
+    def test_unknown_executor_route_does_not_fall_back_to_another_default(self):
+        self.window("partial").exit()
+        meta = next(self.home.rglob("partial.meta.json"))
+        saved = json.loads(meta.read_text())
+        del saved["routing"]["executor"]
+        meta.write_text(json.dumps(saved))
+        failure = self.cli("resume", "partial", "continue", code=1)
+        self.assertIn("--executor", failure.stderr)
+        self.assertFalse(self.api.requests)
+
+    def test_resume_restores_only_temporary_windows_including_inactive_profiles(self):
+        before = (self.home / "config.yaml").read_bytes()
+        w = self.window("windows")
+        for cmd, label in [("/window executor", "上下文窗口"), ("512K", "自动压缩比例"),
+                           ("90%", "应用范围"), ("仅本次会话", "压缩阈值 90%")]:
+            w.send(cmd)
+            w.expect(label)
+        w.exit()
+        self.assertEqual(before, (self.home / "config.yaml").read_bytes())
+        self.data["profiles"]["lead"].update(context_limit=256000, compact_ratio=0.7)
+        self.config(self.data)
+        resumed = self.window("windows", resume=True)
+        routes = self.rpc("windows")["routing"]
+        for role, limit, ratio in [("commander", 256000, 0.7), ("executor", 512000, 0.9)]:
+            self.assertEqual((routes[role]["context_limit"], routes[role]["compact_ratio"]), (limit, ratio))
+        self.rpc("windows", "switch_model", role="executor", profile="spare")
+        resumed.exit()
+        again = self.window("windows", resume=True)
+        self.rpc("windows", "switch_model", role="executor", profile="worker")
+        worker = self.rpc("windows")["routing"]["executor"]
+        self.assertEqual((worker["context_limit"], worker["compact_ratio"]), (512000, 0.9))
+        again.exit()
+        self.data["profiles"]["worker"].update(model="new", context_limit=768000)
+        self.config(self.data)
+        self.window("windows", "--executor", "worker", resume=True)
+        self.assertEqual(self.rpc("windows")["routing"]["executor"]["context_limit"], 768000)
+        self.assertFalse(self.api.requests)
+
+    def test_persisting_a_window_stops_overriding_future_yaml_changes(self):
+        w = self.window("save")
+        for scope in ("仅本次会话", "设为默认"):
+            for cmd, label in [("/window executor", "上下文窗口"), ("512K", "自动压缩比例"),
+                               ("90%", "应用范围"), (scope, "压缩阈值 90%")]:
+                w.send(cmd)
+                w.expect(label)
+            w.expect("save ›")
+        w.exit()
+        self.data["profiles"]["worker"].update(context_limit=384000, compact_ratio=0.7)
+        self.config(self.data)
+        self.window("save", resume=True)
+        worker = self.rpc("save")["routing"]["executor"]
+        self.assertEqual((worker["context_limit"], worker["compact_ratio"]), (384000, 0.7))
+
+
 class Sessions(CLI):
     def setUp(self):
         super().setUp()

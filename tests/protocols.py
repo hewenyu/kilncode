@@ -429,7 +429,11 @@ class Protocols(CLI):
         self.cli("--name", "mdl", "--commander", "fast", "one")
         cfg["profiles"]["fast"]["model"] = "model-v2"
         self.config(cfg)
-        self.cli("resume", "mdl", "two")
+        refusal = self.cli("resume", "mdl", "two", code=1)
+        self.assertIn("--commander", refusal.stderr)
+        self.assertIn("--executor", refusal.stderr)
+        self.assertEqual(len(self.api.requests), 1)
+        self.cli("resume", "mdl", "--commander", "fast", "--executor", "fast", "two")
         body = self.api.requests[-1][2]
         self.assertEqual(body["model"], "model-v2")
         self.assertNotIn("opaque-v1", json.dumps(body["input"]))

@@ -87,8 +87,8 @@ On macOS, Xcode Command Line Tools and CMake (`brew install cmake ninja`) are en
 KilnCode starts with an empty provider list. In a trusted project directory, run `kilncode --name dev --mode auto` and press Enter to set up your first connection. You can reopen the wizard with `/provider`.
 
 1. Enter the provider's base URL. Check the destination before pasting your key into the masked field. The wizard uses the key to request a list of models. If the provider has no model catalog, enter the model ID manually.
-2. Choose the main model and reasoning effort. Executors can use the same model or a separate one.
-3. Choose the context window and automatic compaction threshold, then review and confirm. You can use the key for this session only. Saving it locally places the key in plaintext in `~/.kilncode/config.yaml` with file mode `0600`.
+2. Choose the main model and reasoning effort. Executors can use the same settings or their own model and effort. KilnCode saves only the models you select.
+3. Review the context window for each selected model. The wizard uses the provider’s reported limit or an exact ID match in the bundled models.dev catalog. Choose a preset or enter a custom value for private deployments. Compaction defaults to 80%. You can use the key for this session only. Saving it locally places the key in plaintext in `~/.kilncode/config.yaml` with file mode `0600`.
 
 **Upgrading**
 
@@ -96,11 +96,11 @@ KilnCode leaves the old `config.json` untouched and does not import it. Use the 
 
 **Permissions**
 
-The default `full` mode runs commands, file writes and peer instructions directly. In `auto` mode, actions outside the whitelist go to an independent auditor model. If it rejects the action or is unavailable, KilnCode asks for human approval. Both modes run with your OS user privileges.
+The default `full` mode runs commands, file writes and peer instructions directly. In `auto` mode, actions outside the whitelist get a separate review without tools. The review uses the current main model unless you configure `roles.auditor`. If it rejects the action or is unavailable, KilnCode asks for human approval. Both modes run with your OS user privileges.
 
 ### Configure from the command line
 
-To keep credentials in the environment, set `TEAM_API_KEY` in your shell and pass its name to `--api-key-env`. Replace the example URL and model ID with your provider's values. The first provider sets the default profile for the commander, executors and auditor.
+To keep credentials in the environment, set `TEAM_API_KEY` in your shell and pass its name to `--api-key-env`. Replace the example URL and model ID with your provider's values. The first provider sets the default profile for the commander and executors.
 
 ```sh
 kilncode provider add team --base-url https://api.example.com/v1 \
@@ -109,7 +109,7 @@ kilncode models
 kilncode --provider team --model team-model --mode auto "Review recent changes"
 ```
 
-For Anthropic Messages, use `--protocol messages`. If the model supports it, add `--effort high` or `-c model_reasoning_effort=high` for a one-run override.
+For Anthropic Messages, use `--protocol messages`. `--model` looks for the exact upstream model ID before trying a local profile name. Use `--provider` to narrow the search or `--profile` to select a specific local profile. If the model supports it, add `--effort high` or `-c model_reasoning_effort=high` for a one-run override.
 
 ### Work in the terminal
 
@@ -121,8 +121,10 @@ Type `/` to open the command list and keep typing to filter. Use ↑↓ to selec
 | --- | --- |
 | Clear the view | Ctrl+L hides the transcript while idle. Your draft and the model's context stay intact. |
 | Start a new conversation | Send `/clear` or `clear` on its own. Keep the session ID, configuration, files and previous records. Use `/show` for history. `/clean` removes offline session history. |
-| Read earlier output | PgUp and PgDn scroll inside KilnCode. End returns to the latest line. |
-| Configure your session | `/provider` manages connections and keys. Select a provider to refresh its models or add an ID manually. `/model` selects a model and effort by role. `/window` sets the context window and compaction threshold for either role. Shared profiles use the same settings. Apply changes to this session or save defaults. |
+| Read earlier output | Scroll over the conversation or use PgUp and PgDn. End returns to the latest line. In terminals that support it, hold Shift and drag to select text for copying. |
+| Add a model | Open `/provider`, select a connection, refresh the catalog or enter an ID, then set the window and compaction threshold. Confirm one model at a time. |
+| Switch models | Open `/model` to choose a role, a locally configured model and an effort. Type several words to match all of them, or scroll over the list. Enter selects the highlighted row. Esc returns to the filtered list from the effort step. |
+| Adjust context | Use `/window` to search the configured models, including inactive choices. Roles sharing a profile share its window and compaction threshold. Apply changes to this session or save defaults. |
 | Mention files or peers | Type `@` and part of a name. Use ←→ to filter, ↑↓ to select and Tab or Enter to insert. Files insert a relative path. A line starting with `@name instruction` sends work to that peer. |
 | Edit a draft | Press `?` on an empty prompt or Ctrl+G while editing for shortcuts. Alt+Enter inserts a line. Long pastes collapse to a line count. Ctrl+R searches history, Ctrl+W cuts a word and Ctrl+Y restores it. |
 | Queue a follow-up | Type during a response and press Tab to queue. Shift+← or Alt+↑ recalls the most recent item for editing. Cancellation, failure or a route change pauses automatic sending. |
@@ -157,7 +159,7 @@ In any terminal, run a parallel wave inside the current workspace (default limit
 /swarm Check build, tests, and docs in parallel, write three reports, then summarize
 ```
 
-Executors can message peers within their wave, cannot delegate further, and leave structured reports and file journals when done.
+All members of a wave use the executor model and effort you selected at dispatch. Tools and presets cannot override them. Changes apply to the next wave. Executors can message peers within their wave, cannot delegate further, and leave structured reports and file journals when done.
 
 Launch the local-only browser console at any time:
 

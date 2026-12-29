@@ -12,7 +12,7 @@ class ToolDispatcher {
     Registry& plugins_;
     WaveScheduler& scheduler_;
     uint64_t unit_mail_ = 0;
-    Result invoke(const std::string& name, const Json& args, const std::string& call_id);
+    Result invoke(const std::string& name, const Json& args);
 
   public:
     ToolDispatcher(Corps& corps, Harness& files, Registry& plugins, WaveScheduler& scheduler)
@@ -20,7 +20,7 @@ class ToolDispatcher {
     Json schemas() const;
     std::string instructions() const;
     std::string hooks(const std::string& point, Json data);
-    Result dispatch(const Json& call, const Json& table);
+    Result dispatch(const Json& call, const Json& table, std::vector<std::string> spawn_ids = {});
     static void validate(const Json& schema, const Json& data, const std::string& at = "arguments",
                          bool enforce_max_items = true);
 };

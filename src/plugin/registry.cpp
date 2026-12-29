@@ -152,15 +152,8 @@ void Registry::reload() {
                         if (!t.is_string())
                             throw Error("allowed_tools entries must be strings for " + name);
                 }
-                if (m.contains("preferred_reasoning") && !m.at("preferred_reasoning").is_string())
-                    throw Error("preferred_reasoning must be a string for " + name);
-                if (m.contains("preferred_profile")) {
-                    if (!m.at("preferred_profile").is_string())
-                        throw Error("preferred_profile must be a string for " + name);
-                    const auto& p = cfg_.select("executor", m.at("preferred_profile"));
-                    auto pref = m.value("preferred_reasoning", std::string{});
-                    if (!pref.empty()) with_effort(p, pref);
-                }
+                m.erase("preferred_profile");
+                m.erase("preferred_reasoning");
             } else {
                 if (kind == "hook") {
                     static const std::set<std::string> points = {"pre_tool", "post_file_edit",

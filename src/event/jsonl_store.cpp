@@ -255,21 +255,20 @@ void Log::repair() {
     while (start && events_[start - 1].at("type") != "assistant_output" &&
            events_[start - 1].at("type") != "compaction")
         --start;
-    std::map<std::string, size_t> open;
+    std::vector<size_t> calls;
+    std::set<std::string> completed;
     std::map<std::string, const Json*> reports;
     std::map<std::string, std::string> waves;
     size_t dispatches = 0;
-    bool saw_tool_call = false;
     bool saw_post_boundary = false;
     for (size_t i = start; i < events_.size(); ++i) {
         const auto& e = events_[i];
         const auto& p = e.at("payload");
         if (e.at("type") == "tool_call") {
-            saw_tool_call = true;
-            open[p.at("call_id")] = i;
+            calls.push_back(i);
             if (p.at("name") == "spawn_unit") ++dispatches;
         } else if (e.at("type") == "tool_result")
-            open.erase(p.at("call_id").get<std::string>());
+            completed.insert(p.at("call_id"));
         else if (e.at("type") == "subagent_spawn") {
             // Actor IDs in all schema versions have the form lead/wave-01/unit-2.
             auto actor = p.at("actor").get<std::string>();
@@ -283,8 +282,10 @@ void Log::repair() {
     }
     // Assemble repairs before appending: appending can invalidate event references.
     Json repairs = Json::array();
-    for (const auto& [id, index] : open) {
+    for (auto index : calls) {
         const auto& call = events_[index].at("payload");
+        const auto id = call.at("call_id").get<std::string>();
+        if (completed.contains(id)) continue;
         Json row = {{"call_id", id}, {"name", call.at("name")}, {"status", "unknown"},
                     {"content", "Interrupted before a result was recorded. Check state before retrying."},
                     {"synthetic", true}};
@@ -296,9 +297,12 @@ void Log::repair() {
             size_t count = args.contains("units") ? args.at("units").size() : 1;
             Json report = {{"wave", wave->second}, {"reports", Json::array()},
                            {"messages", Json::array()}, {"missing", Json::array()}};
+            // A coalesced single-task call owns one numbered member, not unit-1 of a new wave.
+            if (call.contains("wave_member")) report["wave_size"] = dispatches;
             bool ok = true;
             for (size_t i = 1; i <= count; ++i) {
-                auto actor = corps_ + "/" + wave->second + "/unit-" + std::to_string(i);
+                auto actor = corps_ + "/" + wave->second + "/unit-" +
+                             std::to_string(call.value("wave_member", i));
                 auto found = reports.find(actor);
                 if (found == reports.end()) {
                     report["missing"].push_back(actor);
@@ -314,7 +318,7 @@ void Log::repair() {
     }
     for (auto& row : repairs) append("tool_result", std::move(row));
     if (start > 0 && events_[start - 1].at("type") == "assistant_output" &&
-        !events_[start - 1].at("payload").value("final", true) && !saw_tool_call &&
+        !events_[start - 1].at("payload").value("final", true) && calls.empty() &&
         !saw_post_boundary) {
         append("context_note",
                {{"source", "repair"},

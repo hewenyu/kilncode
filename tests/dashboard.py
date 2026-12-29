@@ -5,7 +5,7 @@ import subprocess
 import threading
 import unittest
 
-from support import mock_routes, answer, call, outputs, profiles
+from support import mock_routes, anthropic, answer, call, outputs, profiles
 from web import Console as HTTPConsole
 
 
@@ -28,7 +28,7 @@ class Dashboard(HTTPConsole):
         w.expect("防区变更")
         w.send("/post 单元测试与发布清单需同时通过。")
         w.expect("已发送到战情板")
-        workers = [{"name": name, "task": task, "files": [name + ".txt"], "profile": "fast"}
+        workers = [{"name": name, "task": task, "files": [name + ".txt"]}
                    for name, task in zip(["builder", "tester", "writer"], ["构建命令行程序", "检查回归用例", "更新开发文档"])]
         ready = threading.Barrier(4)
         release = threading.Event()
@@ -36,11 +36,11 @@ class Dashboard(HTTPConsole):
 
         def respond(body):
             model = body["model"]
-            out = outputs(body)
-            if model == "none":
+            if "messages" in body:
                 ready.wait(20)
                 release.wait(50)
-                return answer(text="已完成检查")
+                return anthropic(text="已完成检查")
+            out = outputs(body)
             if model == "auditor":
                 return answer(text='{"decision":"reject","reason":"需要确认这条协作指令的影响范围。"}')
             if model == "two":

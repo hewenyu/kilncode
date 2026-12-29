@@ -59,11 +59,11 @@ kilncode 采用严格的**两级分形架构**：对外是多个平级自治的�
     - 配置加载时校验所有默认值均在目标 Profile 合法 `levels` 内，否则直接报错提示。
     - 运行时单独修改思考等级（`/effort` 或图形界面点选）若不在当前模型 `levels` 中，本地直接拒绝并返回当前模型允许列表。
     - 切换模型（`/use` 或图形界面切换）时若未显式指定新档位：当前档位 ID 存在于新模型中则沿用，否则自动对齐到新模型的 `default`（不支持推理则置空）并在界面与事件中明确提示。
-- **四级手动指定优先级（从高到低）**：
-  1. 单次派生指定或 `preset` 模板绑定（限用户配置的候选列表内）
-  2. TUI / 图形界面运行时手动热切换（`/use`、`/effort` 或下拉框点选）
-  3. CLI 启动参数指定（`kilncode --commander {p1} --commander-effort {lv1} --executor {p2} --executor-effort {lv2}`）
-  4. 配置文件默认项（仓库级 `.kilncode/config.yaml` 覆盖全局 `~/.kilncode/config.yaml`）
+- **用户选择的优先级从高到低排列**
+  1. TUI 或图形界面运行时手动切换（`/model`、`/use`、`/effort` 或下拉框点选）
+  2. CLI 启动参数（`kilncode --commander {p1} --commander-effort {lv1} --executor {p2} --executor-effort {lv2}`）
+  3. 配置文件默认项（仓库级 `.kilncode/config.yaml` 在允许范围内覆盖全局 `~/.kilncode/config.yaml`）
+- **执行模型由用户决定**。候选列表用于用户选择。每一波全部成员使用派工时选定的执行模型和档位。工具参数与 `preset` 模板无法改写这两项。运行中切换从下一波生效。
 - **跨协议热切换兼容**：同一会话切换至另一协议的模型时，引擎从 Canonical Events 重建上下文，自动跳过不兼容的 `provider_opaque` 字段、规范化 `tool_call_id`，并按目标协议实时重编译全部工具 Schema。
 - **5 次重连重试 + Fail-Stop（不做自动 Fallback）**：
   - 遇到断流、超时、HTTP 429 或 5xx 异常时，按指数退避最多重试 **5 次**。
@@ -112,7 +112,7 @@ kilncode 采用严格的**两级分形架构**：对外是多个平级自治的�
 
 ### 3.5 自定义上下文上限与 80% 自动压缩
 
-- **手动配置有效上限**：每个 Profile 支持手动指定有效上下文上限 `context_limit`（例如 1M 原生窗口的模型可手动填 `262144`，即 256K）。
+- **上下文窗口**。每个 Profile 可设置 `context_limit`。终端提供 128K、256K、512K、1M 与自定义值，256K 对应 256000 个 token。主力和执行共用同一配置时共享窗口和压缩比例。
 - **阈值自动触发压缩**：会话上下文占用达到 `context_limit * compact_ratio`（默认 `0.80`）时自动执行上下文摘要压缩，在 JSONL 中追加一条 `compaction` 锚点事件。
 - **无损落盘 + 手动触发**：压缩绝不删除或改写历史 JSONL 原始事件，确保事后复盘原料完整；同时保留 `/compact` 手动触发。
 
@@ -395,11 +395,11 @@ kilncode/
 }
 ```
 
-**全系统收敛的核心事件类型（16 种）：**
+**核心事件类型**
 - 会话与模型：`session_meta`、`model_switch`、`compaction`、`corps_halted`
 - 推理与工具：`user_input`、`assistant_output`、`tool_call`、`tool_result`
 - 风控与审批：`audit_decision`、`approval_requested`、`approval_resolved`
-- 协同与蜂群：`corps_msg_in`、`corps_msg_out`、`subagent_spawn`、`subagent_result`
+- 协同与蜂群：`corps_msg_in`、`corps_msg_out`、`subagent_spawn`、`subagent_started`、`subagent_result`
 - 文件 Harness：`file_mutation`
 
 ### 5.3 UDS 双向通信与图形界面观测协议（NDJSON）
@@ -475,7 +475,7 @@ kilncode/
 ```
 
 - 当 `"kind": "hook"` 时，通过 `"hook_point": "pre_tool | post_file_edit | pre_turn | on_corps_msg"` 声明挂载点；`stdin` 收到上下文 JSON，`stdout` 返回 `{"action":"continue|block|inject","message":"..."}`。
-- 当 `"kind": "preset"` 时，定义 `system_prompt`、`allowed_tools`、`preferred_profile`、`preferred_reasoning`，供 L1 派生 L2 蜂群执行者时选用。
+- 当 `"kind": "preset"` 时，定义 `system_prompt` 和可选的 `allowed_tools`，供 L1 派生 L2 蜂群执行者时选用。
 
 ### 5.5 核心 C++20 接口骨架
 
@@ -617,7 +617,11 @@ public:
   - `kilncode --commander {p1} --commander-effort {lv1} --executor {p2} --executor-effort {lv2} --mode full|auto`
   - `kilncode resume {corps_id}`：续接历史兵团会话。
   - `kilncode ls` / `kilncode status`：查看当前工作区全部在线与可 Resume 兵团态势。
+- **模型选择**。`--model` 优先匹配完整上游 ID，`--profile` 明确指定本地配置。独立审核默认跟随主力，显式配置 `roles.auditor` 后使用指定配置。
+- **全屏回看**。支持鼠标上报的终端可用滚轮浏览会话和选择列表。编辑时用 PgUp、PgDn 翻页，End 返回底部。退出、挂起或后台移交时恢复宿主终端。
 - **TUI 斜杠命令**：
+  - `/provider` 连接自定义服务，只保存选定的主力和执行模型。已有服务通过刷新或手填逐个添加模型，确认前先设置上下文窗口和压缩比例。
+  - `/model` 在本地候选中按角色选择模型和档位，支持多词同时匹配，从强度页返回时保留筛选和焦点。
   - `/use commander {profile} [level]`、`/use executor {profile} [level]`：热切换模型及可选思考等级。
   - `/effort commander {level}`、`/effort executor {level}`：仅调整思考等级（带本地合法性校验）。
   - `/compact`：手动触发上下文压缩。

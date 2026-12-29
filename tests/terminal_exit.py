@@ -40,9 +40,29 @@ class TerminalExit(CLI):
                 shell = w.expect("kilncode resume " + name, timeout=2) if keys else ""
                 self.assertIn("\033[?1049h", before)
                 self.assertEqual(before.count("\033[?1049"), 1)
+                for mode in (1000, 1006):
+                    self.assertIn(f"\033[?{mode}h", before)
+                    self.assertIn(f"\033[?{mode}l", end)
                 self.assertNotIn("\033[?1049", start + end + shell)
                 self.assertNotIn("\033[3J", before + start + end + shell)
         self.assertFalse(self.api.requests)
+
+    def test_mouse_cannot_answer_approval_or_corrupt_a_typed_decision(self):
+        self.sequence(answer(call("shell", {"command": "touch approved"})),
+                      answer(text='{"decision":"reject","reason":"review"}'),
+                      answer(text="request finished"))
+        win = self.window("guard", "--mode", "auto")
+        win.send("request")
+        win.expect("裁决 [1/2/3]")
+        os.write(win.master, b"\033[<64;1;2M\033[<0;1;2M\033[<0;1;2m")
+        self.assertEqual(self.rpc("guard")["status"], "awaiting_approval")
+        win.send("3 \033[<65;3;4Mreject this")
+        result = win.expect("request finished", timeout=3)
+        self.assertNotIn("^[[<", result)
+        self.assertFalse((self.root / "approved").exists())
+        decisions = [e["payload"] for e in self.events("guard") if e["type"] == "approval_resolved"]
+        self.assertEqual(decisions[-1]["decision"], "reject")
+        self.assertEqual(decisions[-1]["note"], "reject this")
 
     def test_dumb_terminal_approval_stays_inline(self):
         self.sequence(answer(call("shell", {"command": "printf hello"})),
@@ -60,6 +80,7 @@ class TerminalExit(CLI):
         output += win.expect("kilncode resume plain")
         self.assertEqual(win.p.wait(timeout=3), 0)
         self.assertNotIn("\033[?1049", output)
+        self.assertNotIn("\033[?100", output)
 
     def test_dumb_terminal_clear_does_not_erase_shell_output(self):
         win = Window(dict(self.env, TERM="dumb"), self.root, "plain")
@@ -72,6 +93,7 @@ class TerminalExit(CLI):
         output += win.expect("kilncode resume plain")
         self.assertEqual(win.p.wait(timeout=3), 0)
         self.assertNotIn("\033[?1049", output)
+        self.assertNotIn("\033[?100", output)
         self.assertNotIn("\033[2J", output)
 
     def test_pipes_do_not_switch_screens(self):
@@ -80,6 +102,7 @@ class TerminalExit(CLI):
                 result = self.cli("--name", term, env={"TERM": term}, input="hello\n")
                 self.assertIn("成功", result.stdout)
                 self.assertNotIn("\033[?1049", result.stdout + result.stderr)
+                self.assertNotIn("\033[?100", result.stdout + result.stderr)
 
     def test_empty_ctrl_c_and_ctrl_d_without_foreground_group(self):
         for name, key in (("interrupt", b"\003"), ("eof", b"\004")):
@@ -311,6 +334,7 @@ class TerminalExit(CLI):
         self.assertFalse((self.root / "should-not-run").exists())
         self.assertEqual(len(self.api.requests), 2)
         self.assertIn("\033[?1049l", handoff.partition("后台运行中")[0])
+        self.assertIn("\033[?1000l", handoff.partition("后台运行中")[0])
 
     def test_request_can_complete_with_its_menu_open(self):
         w, release = self.active_request()
@@ -490,6 +514,9 @@ sys.exit(os.waitstatus_to_exitcode(status))
                     self.assertEqual(w.p.wait(timeout=3), 0)
                     self.assertIn("\033[?1049l", before)
                     self.assertIn("\033[?1049h", after)
+                    for mode in (1000, 1006):
+                        self.assertIn(f"\033[?{mode}l", before)
+                        self.assertIn(f"\033[?{mode}h", after)
                 finally:
                     if w.p.poll() is None:
                         try:

@@ -5,6 +5,15 @@ import unittest
 from support import CLI, KEY, Window, answer, call
 
 
+def new_model_limits(win, window="", ratio=""):
+    win.expect("上下文窗口")
+    win.send(window)
+    win.expect("自动压缩比例")
+    win.expect("Esc 返回")
+    win.send(ratio)
+    return win.expect("确认添加") + win.expect("Esc 返回")
+
+
 class Catalog(CLI):
     def setUp(self):
         super().setUp()
@@ -48,7 +57,16 @@ roles:
         self.addCleanup(lambda: os.write(win.master, b"\003") if win.p.poll() is None else None)
         return win
 
-    def test_refresh_confirms_only_new_models_and_keeps_role_defaults(self):
+    def add_model(self, win, model, window="", ratio=""):
+        before = self.file.read_bytes()
+        win.send(model)
+        new_model_limits(win, window, ratio)
+        self.assertEqual(before, self.file.read_bytes())
+        win.send("")
+        win.expect("已添加 1 个模型")
+        win.expect("选择模型")
+
+    def test_refresh_adds_only_the_selected_model_with_independent_limits_and_keeps_role_defaults(self):
         before = self.file.read_bytes()
         win = self.models()
         win.send("刷新")
@@ -62,9 +80,23 @@ roles:
         self.assertEqual(before, self.file.read_bytes())
         win.send("刷新")
         win.expect("发现 2 个新模型")
-        win.send("添加")
-        win.expect("已添加 2 个模型")
-        win.expect("选择模型")
+        win.send("model-2")
+        new_model_limits(win, "1M", "90%")
+        for label in ("自动压缩比例", "上下文窗口", "发现 2 个新模型"):
+            os.write(win.master, b"\033")
+            win.expect(label)
+        self.assertEqual(before, self.file.read_bytes())
+        win.expect("筛选  model-2")
+        os.write(win.master, b"\025")
+        self.add_model(win, "model-3")
+        self.assertNotIn("model-2", self.file.read_text())
+        saved = json.loads(self.cli("models", "--model", "model-3").stdout)["routing"]["commander"]
+        self.assertEqual((saved["context_limit"], saved["compact_ratio"]), (128000, 0.8))
+        win.send("刷新")
+        win.expect("发现 1 个新模型")
+        self.add_model(win, "model-2", "512K", "90%")
+        saved = json.loads(self.cli("models", "--model", "model-2").stdout)["routing"]["commander"]
+        self.assertEqual((saved["context_limit"], saved["compact_ratio"]), (512000, 0.9))
         self.assertEqual(self.file.read_text().count(KEY), 1)
         self.assertNotIn("custom-2", self.file.read_text())
         after = json.loads(self.cli("models").stdout)
@@ -81,13 +113,13 @@ roles:
         self.assertTrue(all(request[2] is None for request in self.api.requests))
 
     def test_generated_names_are_readable_and_never_hide_a_real_catalog_id(self):
-        names = ["lab/coder.v2", "lab-coder-v2", "lab/coder-v2", "lab/tiny.1"]
+        names = ["lab-coder-v2", "lab/coder.v2", "lab/coder-v2", "lab/tiny.1"]
         self.api.get_respond = lambda *_: (200, {"data": [{"id": m} for m in names]})
         win = self.models()
-        win.send("刷新")
-        win.expect("发现 4 个新模型")
-        win.send("")
-        win.expect("已添加 4 个模型")
+        for count, model in enumerate(names):
+            win.send("刷新")
+            win.expect(f"发现 {len(names) - count} 个新模型")
+            self.add_model(win, model)
         frame = win.expect("Esc 返回")
         self.assertIn("lab/tiny.1", frame)
         self.assertIn("lab-tiny-1:", self.file.read_text())
@@ -103,15 +135,35 @@ roles:
             self.cli("--model", aliases[model], "by name")
             self.assertEqual(self.api.requests[-1][2]["model"], model)
 
+    def test_refresh_real_id_beats_previous_alias_in_picker_and_on_the_wire(self):
+        name = "lab-coder-v2"
+        win = self.models()
+        for model in ["lab/coder.v2", name]:
+            self.api.get_respond = lambda *_, m=model: (200, {"data": [{"id": m}]})
+            win.send("刷新")
+            win.expect("发现 1 个新模型")
+            self.add_model(win, model)
+        win.send(name)
+        win.expect("选择推理强度")
+        win.send("low")
+        win.expect("应用范围")
+        win.send("")
+        win.expect("下次请求生效")
+        win.send("verify")
+        win.expect("成功")
+        self.assertEqual(self.api.requests[-1][2]["model"], name)
+        self.cli("--model", name, "by id")
+        self.assertEqual(self.api.requests[-1][2]["model"], name)
+        self.cli("--profile", name, "by alias")
+        self.assertEqual(self.api.requests[-1][2]["model"], "lab/coder.v2")
+
     def test_manual_model_does_not_require_catalog_access_or_create_duplicate(self):
         win = self.models()
         win.send("手动")
         win.expect("手动添加模型 ID")
-        win.send("private/new")
-        win.expect("确认添加")
-        win.send("")
-        win.expect("已添加 1 个模型")
-        win.expect("选择模型")
+        self.add_model(win, "private/new", "1M", "70%")
+        saved = json.loads(self.cli("models", "--model", "private/new").stdout)["routing"]["commander"]
+        self.assertEqual((saved["context_limit"], saved["compact_ratio"]), (1000000, 0.7))
         previous = self.file.read_bytes()
         win.send("手动")
         win.expect("手动添加模型 ID")
@@ -130,8 +182,9 @@ roles:
         for prompt, value in [("选择 API 提供商", "更新"),
                               ("输入 API 密钥", temporary), ("密钥保存方式", "仅本次"),
                               ("本次会话已设置", "/provider"), ("选择 API 提供商", "lab"),
-                              ("选择模型", "刷新"), ("发现 2 个新模型", ""),
-                              ("已添加 2 个模型", "model-2"), ("选择推理强度", "low"),
+                              ("选择模型", "刷新"), ("发现 2 个新模型", "model-2"),
+                              ("上下文窗口", ""), ("自动压缩比例", ""), ("确认添加", ""),
+                              ("已添加 1 个模型", "model-2"), ("选择推理强度", "low"),
                               ("仅本次会话", ""), ("temp ›", "hello")]:
             self.assertNotIn(temporary, win.expect(prompt))
             win.send(value)
@@ -237,6 +290,8 @@ roles:
         win = self.models()
         win.send("刷新")
         win.expect("发现 2 个新模型")
+        win.send("model-3")
+        new_model_limits(win)
         changed = self.file.read_text().replace("/gateway/v1", "/replacement/v1")
         self.file.write_text(changed)
         win.send("")
@@ -258,11 +313,10 @@ roles:
         win = self.models()
         win.send("刷新")
         win.expect("发现 2 个新模型")
-        win.send("")
-        win.expect("已添加 2 个模型")
+        self.add_model(win, "model-2")
         self.assertEqual(len(self.rpc("library")["candidates"]["executor"]), 1)
         self.assertEqual(len(json.loads(self.cli("models", cwd=self.base).stdout)
-                             ["candidates"]["executor"]), 3)
+                             ["candidates"]["executor"]), 2)
 
 
 class LargeCatalog(CLI):
@@ -325,9 +379,13 @@ profiles:
         win.expect("Esc 取消")
         candidate = "企业/工程部/" + "shared-release-" * 6 + "private-fast"
         win.send(candidate)
-        self.assertIn("private-fast", win.expect("Esc 返回"))
-        os.write(win.master, b"\033")
-        win.expect("选择模型")
+        frame = new_model_limits(win, "512K", "90%")
+        self.assertIn("private-fast", frame)
+        self.assertIn("512K", frame)
+        self.assertIn("90%", frame)
+        for label in ("自动压缩比例", "上下文窗口", "选择模型"):
+            os.write(win.master, b"\033")
+            win.expect(label)
         self.assertNotIn(candidate, (self.home / "config.yaml").read_text())
         self.assertFalse(self.api.requests)
 

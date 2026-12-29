@@ -13,6 +13,8 @@ void render_welcome(const Json& meta);
 void render_status(const Json& meta);
 
 void render_units(const Json& active);
+void render_unit(const Json& unit);
+void render_wave_totals(const Json& units);
 void show_status(const Json& rows, bool json);
 
 struct ApprovalConsoleHooks {

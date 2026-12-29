@@ -17,6 +17,13 @@ void validate_provider_key(const std::string& key) {
         throw Error("API 密钥至少 4 位，请使用不含空白的可打印 ASCII 字符。");
 }
 
+// Session and worker snapshots identify the destination without storing its URL.
+std::string ModelProfile::target_id() const {
+    return sha256(dump(Json::array({name, provider, origin(), base_url, model,
+                                    auth.endpoint_path, auth.append_v1, auth.provider,
+                                    auth.connection_id, auth.gateway_url, auth.discovery_url})));
+}
+
 namespace {
 Json response_levels() {
     Json levels = Json::array({Json{{"id", "auto"}, {"wire", Json::object()}}});
@@ -42,12 +49,6 @@ std::string profile_stem(const std::string& model, const std::string& provider) 
 
 std::string key_slot(const std::string& name, const std::string& url) {
     return "KILNCODE_LOCAL_" + sha256(name + "\n" + url).substr(0, 24);
-}
-
-// Compare the effective destination without adding private endpoint data to the worker frame.
-std::string worker_target(const ModelProfile& m) {
-    return sha256(dump(Json::array({m.name, m.provider, m.origin(), m.base_url, m.model,
-                                    m.auth.endpoint_path, m.auth.append_v1})));
 }
 
 void validate_window(uint32_t limit, double ratio) {
@@ -95,7 +96,8 @@ void set_default(Json& roles, const std::string& role, const std::string& id, co
 } // namespace
 
 std::vector<std::string> discover_models(const std::string& url, const std::string& key,
-                                         const Pump& tick) {
+                                         const Pump& tick, std::map<std::string, uint32_t>& advertised) {
+    advertised.clear();
     validate_base_url(url);
     auto path = api_key_endpoint(url, ProtocolKind::OpenAIResponses, {});
     path.replace(path.rfind('/'), std::string::npos, "/models");
@@ -114,8 +116,17 @@ std::vector<std::string> discover_models(const std::string& url, const std::stri
             const auto& value = item.contains("id") ? item.at("id") : item;
             if (!value.is_string()) continue;
             auto id = value.get<std::string>();
-            if (valid_provider_model(id) && (key.empty() || id.find(key) == id.npos) && seen.insert(id).second)
-                ids.push_back(id);
+            if (!valid_provider_model(id) || (!key.empty() && id.find(key) != id.npos) ||
+                !seen.insert(id).second) continue;
+            ids.push_back(id);
+            for (auto field : {"context_length", "context_window", "max_context_length"}) {
+                if (!item.contains(field)) continue;
+                const auto& n = item.at(field);
+                if (n.is_number_integer() && n >= 64 && n <= 16000000) {
+                    advertised[id] = n.get<uint32_t>();
+                    break;
+                }
+            }
             if (ids.size() == 1024) break;
         }
     }
@@ -148,7 +159,6 @@ void Settings::expand_providers(Json& layer) {
             profile["protocol"] = protocol == "messages" ? "anthropic_messages" : "openai_responses";
             if (protocol == "responses" && !profile.contains("reasoning"))
                 profile["reasoning"] = response_levels();
-            if (!profile.contains("context_limit")) profile["context_limit"] = 128000;
             if (source.contains("api_key_env")) profile["api_key_env"] = source.at("api_key_env");
         }
         if (source.contains("api_key") || source.value("require_key", false)) {
@@ -193,8 +203,7 @@ std::string Settings::save_provider(const ProviderSetup& setup, const ModelProfi
         file.check_target(global, *existing);
         if (!global.custom_providers.contains(name)) throw Error("提供商已变更，请重新打开配置。");
         for (const auto& [id, m] : global.profiles)
-            if (m.provider == name &&
-                std::find(setup.models.begin(), setup.models.end(), m.model) != setup.models.end())
+            if (m.provider == name && m.model == setup.model)
                 throw Error("模型列表已在其他会话更新，请重新打开配置。");
         provider = file.yaml.at("providers").at(name);
         // A session key follows models from the same confirmed service. Leave
@@ -235,15 +244,17 @@ std::string Settings::save_provider(const ProviderSetup& setup, const ModelProfi
         }
         ids[model] = id;
         taken.insert(id);
-        Json entry = {{"provider", name}, {"model", model},
-                      {"context_limit", setup.context_limit}, {"compact_ratio", setup.compact_ratio}};
+        Json entry = {{"provider", name}, {"model", model}};
+        if (auto it = setup.windows.find(model); it != setup.windows.end()) {
+            entry["context_limit"] = it->second.limit;
+            entry["compact_ratio"] = it->second.ratio;
+        }
         patch["profiles"][id] = entry;
         file.yaml["profiles"][id] = entry;
         return id;
     };
     const auto lead = add(setup.model);
     const auto worker = setup.executor_model.empty() ? lead : add(setup.executor_model);
-    for (const auto& model : setup.models) add(model);
 
     Settings staged = *this;
     staged.expand_providers(patch);
@@ -266,9 +277,10 @@ std::string Settings::save_provider(const ProviderSetup& setup, const ModelProfi
         auto& roles = file.yaml["roles"];
         set_default(roles, "commander", lead, effort);
         set_default(roles, "executor", worker, exec_effort);
-        roles["auditor"]["profile"] = lead;
         if (!configured()) {
             staged.data["roles"].merge_patch(roles);
+            staged.data["roles"]["auditor"]["profile"] = lead;
+            staged.follow_commander_ = true;
             staged.load_roles();
         }
     } else if (!configured()) {
@@ -314,6 +326,10 @@ void Settings::set_context(const std::string& name, uint32_t limit, double ratio
         def["context_limit"] = limit;
         def["compact_ratio"] = ratio;
         file.commit();
+        session_windows.erase(name);
+    } else {
+        session_windows[name] = {{"target", profile.target_id()}, {"context_limit", limit},
+                                 {"compact_ratio", ratio}};
     }
     profile.context_limit = limit;
     profile.compact_ratio = ratio;
@@ -352,7 +368,7 @@ void Settings::update_provider_key(const ModelProfile& profile, const std::strin
 Json Settings::worker_route(const std::string& name) const {
     const auto& m = profiles.at(name);
     const auto source = key_sources_.find(name);
-    return {{"target", worker_target(m)},
+    return {{"target", m.target_id()},
             {"session_key", source != key_sources_.end() && source->second == "session"},
             {"context_limit", m.context_limit},
             {"compact_ratio", m.compact_ratio}};
@@ -360,7 +376,7 @@ Json Settings::worker_route(const std::string& name) const {
 
 void Settings::restore_worker_route(const std::string& name, const Json& route) {
     auto it = profiles.find(name);
-    if (it == profiles.end() || route.at("target") != worker_target(it->second))
+    if (it == profiles.end() || route.at("target") != it->second.target_id())
         throw Error("执行模型配置已变更，请重新打开会话。");
     auto& m = it->second;
     const auto limit = route.at("context_limit").get<uint32_t>();

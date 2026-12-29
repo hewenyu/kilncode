@@ -26,8 +26,11 @@
 
 ## 输入与任务控制
 
-- **首次连接**　直接启动 `kilncode` 后按 Enter。连接服务、主力模型、执行模型、上下文和核对保存共五个阶段。执行模型可以跟随主力。按 Esc 返回，确认前不会写入配置。
-- **全屏与翻页**　支持备用屏幕的终端默认独占显示。PgUp 与 PgDn 翻页，End 回到最新一行，翻页时可以继续编辑。窗口变窄时先减少提示和装饰。启动时设置 `REDUCE_MOTION=1` 可跳过标志动效。退出、转入后台、Ctrl+Z 挂起都会交还原屏，运行 `fg` 回到挂起前的应用。管道、重定向和 `TERM=dumb` 不启用全屏工作区。
+- **首次连接**　直接启动 `kilncode` 后按 Enter。连接服务、主力模型、执行模型、上下文和核对保存共五个阶段。执行模型可以跟随主力，也可单独选择模型和推理强度。向导只保存所选模型。同一服务下两个角色选同一个模型时共用窗口和压缩比例，选不同模型时逐个设置。按 Esc 返回，确认前不会写入配置。
+- **选模型**　在 `/provider` 的已有服务中刷新目录或手填 ID，每次配置并确认一个新模型。用 `/model` 切换已配置的本地候选项，按空格分隔多个关键词，只保留同时匹配的结果。从强度页按 Esc 返回时保留筛选和高亮位置。选定的执行模型与强度用于下一波全部成员，派工参数和预设无法替换。
+- **全屏**　支持备用屏幕的终端默认独占显示。窗口变窄时先减少提示和装饰。启动时设置 `REDUCE_MOTION=1` 可跳过标志动效。退出、转入后台、Ctrl+Z 挂起都会交还原屏，运行 `fg` 回到挂起前的应用。管道、重定向和 `TERM=dumb` 不启用全屏工作区。
+- **回看和复制**　把指针放在对话区，滚轮每格移动三行。回复生成和工具执行时也能回看，草稿和光标位置保留。若终端未转发鼠标事件，编辑时可用 PgUp、PgDn 翻页，End 回到最新一行。需要复制时，在支持的终端按住 Shift 拖选文字，再用终端的复制快捷键。
+- **列表和审批**　指针位于命令或模型选择面板时，滚轮每格移动一项，在首尾停下。按 Enter 确认。审批界面忽略鼠标事件，输入裁决后按 Enter 提交。
 - **只清屏**　空闲时按 Ctrl+L 收起已显示的对话，模型仍然记得上一轮，未发草稿也会保留。此操作不会擦除 Shell 的滚动历史。无全屏时只显示提示。
 - **开始新对话**　单独输入 `/clear` 或 `clear` 后回车。新请求从当前模型和工具配置开始，旧任务、摘要和工具观测不再随请求发出。还未交付给模型的协作留言会保留并提示。若有排队消息，先用 Shift+← 或 Alt+↑ 取回处理。代号、路由、权限、文件和回滚账本不变。两个清屏操作都不调用模型。
 - **查看旧记录**　`/show` 可查看会话事件，`/context 1` 可查看第一个模型请求。Ctrl+R 仍可检索本进程的输入历史。删除离线历史使用不同的 `/clean` 命令。输入 `/cle` 后按 Enter 只补全，核对完整命令后再按 Enter。
@@ -58,6 +61,8 @@ kilncode rpc ci '{"op":"control","action":"resume"}'
 ```
 
 - `snapshot` 含 `routing`、`candidates`、`context`、`territory`、`active_units`、`last_units`、`changes` 和 `pending_approvals`。非法档位的 UDS 错误对象包含 `available_levels`，客户端 `rpc()` 抛出的 `RpcRejected` 亦完整保留该字段（直接 UDS 客户端可据此展示合法档位列表）。
+- **按轮查看蜂群进度**　`active_units` 列出当前波次，`last_units` 保留同一轮已结束的所有波次。按 `turn_id`、`wave_index` 和 `actor` 区分成员。`model` 和 `reasoning_level` 记录派工时的执行设置，`route_source=user_executor` 表示来源是用户选择的执行角色。
+- **核对实际启动**　`kilncode show ci --json` 中的 `subagent_spawn` 记录已分配任务，`wave_size` 是这波计划人数。子进程进入执行回合后才有 `subagent_started`。用 `subagent_result` 的 `started` 和 `status` 区分成功（`done`）、失败（`error`）、中断（`interrupted`）和未启动（`not_started`）。恢复时没有收到报告的成员单列为 `missing`。
 - 同一 `session_id` 内按 `revision` 比较快照新旧。每次刷新都会递增，即使日志序号和毫秒时间戳都未变化。控制台用列表确认代号对应的会话，丢弃较旧的状态和上一会话迟到的状态快照。网页请求携带所显示会话的 `target_session_id`。Web 查找和在线接收者在执行前核对会话，不匹配时返回 HTTP 409。旧客户端可省略该字段。
 - `subscribe` 除日志事件外还会推送 `state`、`offline`、`unit_state`、`urgent` 和 `blackboard` 控制事件。`text_delta` 含 `turn_id` 与从 1 开始的 `attempt`；收到指挥官的 `upstream_retry` 后丢弃本次显示的草稿，再从下一次尝试接收片段。
 - `control` 支持 `pause`、`resume`、`abort_tool`。`shutdown` 只适用于后台兵团。已关闭的兵团需要 `kilncode resume <代号>`。关闭后仍可以 `send` 投递离线消息。交互终端支持 `/quit` 与 `/exit` 退出。
