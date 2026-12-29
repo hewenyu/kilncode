@@ -156,4 +156,6 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)
     endforeach()
+    # Keep the CPU comparison independent of concurrent CLI workloads.
+    set_tests_properties(batch_context PROPERTIES RUN_SERIAL TRUE)
 endif()

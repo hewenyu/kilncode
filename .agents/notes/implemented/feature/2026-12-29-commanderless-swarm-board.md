@@ -44,3 +44,5 @@ Touches: CMakeLists.txt, config/defaults.json, src/core/**, src/corps/**, src/sw
 - 外部 Agent 与开发者可零指挥官启动多仓并发安全执行，同时保留原有普通兵团模式、`kilncode ui` 与 v1 全部验收契约不受影响。
 - 新增 `swarms/` 目录后，`next_id()`、`file_harness` 归属解析、`clean` 与 `gc_objects` 均需同时感知 `run/` 与 `swarms/`；`tests/contracts.py`、`tests/swarm_board.py`、`tests/overview.py` 与 `tests/dashboard.py`（Playwright）持续锁死只读隔离、单线排他、L2 禁权与 CAS 护栏。
 - 外部总指挥官异常退出未调用 `board stop --all` 时，由单成员 `timeout_sec`、`max_turns`、`max_concurrent_units` 与 `approval_timeout_sec` 兜底止损。
+
+批量上下文匹配测试交替执行已知与未知 ID 的测量，用子进程 CPU 时间中位数比较。CTest 单独调度这组基准以避免同机其他工作负载影响，性能比例和超时限制保持不变。
