@@ -5,4 +5,7 @@ inline constexpr char model_context[]=R"KILNASSET(@KILN_MODEL_CONTEXT@)KILNASSET
 inline constexpr char html[]=R"KILNASSET(@KILN_HTML@)KILNASSET";
 inline constexpr char css[]=R"KILNASSET(@KILN_CSS@)KILNASSET";
 inline constexpr char js[]=R"KILNASSET(@KILN_JS@)KILNASSET";
+inline constexpr char overview_html[]=R"KILNASSET(@KILN_OVERVIEW_HTML@)KILNASSET";
+inline constexpr char overview_css[]=R"KILNASSET(@KILN_OVERVIEW_CSS@)KILNASSET";
+inline constexpr char overview_js[]=R"KILNASSET(@KILN_OVERVIEW_JS@)KILNASSET";
 }

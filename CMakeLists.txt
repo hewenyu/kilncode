@@ -122,7 +122,8 @@ add_executable(kilncode
     src/swarm/wave_scheduler.cpp src/swarm/swarm_board.cpp src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
     src/tui/terminal.cpp src/tui/screen.cpp src/tui/activity.cpp src/tui/app_ui.cpp src/web/server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    config/defaults.json config/model-context.json ui/index.html ui/style.css ui/app.js)
+    config/defaults.json config/model-context.json ui/index.html ui/style.css ui/app.js
+    ui/overview.html ui/overview.css ui/overview.js)
 file(READ config/defaults.json KILN_DEFAULTS)
 file(READ config/model-context.json KILN_MODEL_CONTEXT)
 # Keep arbitrary public IDs from terminating the C++ raw string.
@@ -130,6 +131,9 @@ string(REPLACE ")" "\\u0029" KILN_MODEL_CONTEXT "${KILN_MODEL_CONTEXT}")
 file(READ ui/index.html KILN_HTML)
 file(READ ui/style.css KILN_CSS)
 file(READ ui/app.js KILN_JS)
+file(READ ui/overview.html KILN_OVERVIEW_HTML)
+file(READ ui/overview.css KILN_OVERVIEW_CSS)
+file(READ ui/overview.js KILN_OVERVIEW_JS)
 configure_file(src/core/assets.hpp.in generated/assets.hpp @ONLY)
 target_compile_features(kilncode PRIVATE cxx_std_20)
 target_compile_definitions(kilncode PRIVATE KILNCODE_VERSION="${KILNCODE_VERSION}")
@@ -147,7 +151,7 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contracts.py")
-    foreach(suite kernel collaboration swarm swarm_board extensions web rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context activity)
+    foreach(suite kernel collaboration swarm swarm_board extensions web overview rollback scans sessions protocols wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context activity)
         add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)
