@@ -18,6 +18,13 @@ if (process.argv.length !== 3) throw Error('Usage: node tools/verify-v1.mjs <bas
 const timeout = '120000'
 const result = spawnSync(process.execPath, [
   '--input-type=module', '-', '--project', '--base', process.argv[2], '--timeout-ms', timeout, '--json',
-], { input: source.replace(original, versioned), stdio: ['pipe', 'inherit', 'inherit'] })
+], { input: source.replace(original, versioned), stdio: ['pipe', 'pipe', 'inherit'] })
 if (result.error) throw result.error
+process.stdout.write(result.stdout)
+// Kiln shows only the tail of a failed job. Keep the JSON contract on stdout.
+if (result.status && result.stdout.length) {
+  for (const failure of JSON.parse(result.stdout).failures) {
+    console.error(`v1 failed [${failure.id}] ${failure.detail}`)
+  }
+}
 process.exitCode = result.status ?? 1
