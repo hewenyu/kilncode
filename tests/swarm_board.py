@@ -142,7 +142,7 @@ class SwarmBoard(CLI):
         )
         res2 = json.loads(
             self.cli("board", "dispatch", board2["session_id"], "--controller", "claude-main",
-                     "--unit", json.dumps({"name": "guard", "task": "try illegal"}), "--json").stdout
+                     "--unit", json.dumps({"name": "guard", "task": "try illegal"}), "--json", code=4).stdout
         )
         self.assertEqual(res2["state"], "stopped")
         tool_out = outputs(self.api.requests[-1][2])
@@ -394,7 +394,9 @@ class SwarmBoard(CLI):
             c_out, c_err = corp_proc.communicate(timeout=15)
             b_out, b_err = board_proc.communicate(timeout=15)
         self.assertIn(corp_proc.returncode, (0, 1), c_err)
-        self.assertEqual(board_proc.returncode, 0, b_err)
+        expected = 4 if "CAS conflict" in edit_outputs["swarm"] else 0
+        self.assertEqual(board_proc.returncode, expected, b_err)
+        self.assertEqual(json.loads(b_out)["wave_result"]["ok"], expected == 0)
 
         # Exactly one succeeded and one hit CAS conflict with last_actor + diff (zero silent overwrite).
         conflicts = [w for w, msg in edit_outputs.items() if "CAS conflict" in msg]
@@ -430,7 +432,7 @@ class SwarmBoard(CLI):
             self.cli("board", "dispatch", sid, "--controller", "claude",
                      "--unit", json.dumps({"name": "alpha", "task": "peer-alpha"}),
                      "--unit", json.dumps({"name": "beta", "task": "peer-beta"}),
-                     "--json").stdout
+                     "--json", code=4).stdout
         )
         self.assertEqual(race_res["state"], "stopped")
         self.assertEqual(sum("CAS conflict" in v for v in peer_outputs.values()), 1, peer_outputs)
