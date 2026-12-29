@@ -119,4 +119,5 @@ class Corps : public WaveHost {
 int start(Settings cfg, Options options);
 int run_wave_worker(int fd);
 int web(Settings cfg, Options options, const fs::path& binary);
+int web_overview(Settings cfg, Options options);
 } // namespace kilncode

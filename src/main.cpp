@@ -19,6 +19,7 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode provider add 名称 --base-url URL --model 模型 --api-key-env 变量名
                        [--protocol responses|messages]  新增全局 API 提供商
   kilncode ui [--port 端口]                启动仅本机可用的图形控制台
+  kilncode overview [--port 端口]          启动仅本机可用的全局只读态势总览
   kilncode send 代号 "内容" [--urgent]       向指挥官发送协作指令
   kilncode rpc 代号 '{"op":"snapshot"}'      向本机兵团发送控制请求
   kilncode sessions | show [代号]           查阅主会话和执行者存档
@@ -85,7 +86,7 @@ int cli(int argc, char** argv) {
     int slots = 0;
     static const std::set<std::string> commands = {
         "status",  "ls",       "resume",  "run",   "swarm",   "board",      "models",     "ui",
-        "plugins", "sessions", "show",    "stats", "scripts", "candidates", "forge",
+        "overview", "plugins", "sessions", "show",    "stats", "scripts", "candidates", "forge",
         "journal", "rollback", "context", "send",  "rpc",     "clean",      "provider"};
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -214,7 +215,7 @@ int cli(int argc, char** argv) {
     if (all && cmd != "status" && cmd != "ls" && !board_cmd)
         throw Error("--all requires status, ls, or board");
     if (urgent && cmd != "send") throw Error("--urgent requires send");
-    if (port_set && cmd != "ui") throw Error("--port requires ui");
+    if (port_set && cmd != "ui" && cmd != "overview") throw Error("--port requires ui or overview");
     if (opt.headless && !run_cmd) throw Error("--headless requires run, swarm, or resume");
     if (steps_set && !run_cmd) throw Error("--max-steps requires run, swarm, or resume");
     if (slots && !run_cmd && !board_cmd)
@@ -246,7 +247,9 @@ int cli(int argc, char** argv) {
     if (board_cmd && (!model.empty() || !provider.empty() || !cli_commander.empty() ||
                       !cli_commander_effort.empty()))
         throw Error("board uses --executor and --executor-effort (no commander model)");
-    if (opt.json && cmd == "ui") throw Error("--json is not supported with ui");
+    if (opt.json && (cmd == "ui" || cmd == "overview"))
+        throw Error("--json is not supported with " + cmd);
+    if (cmd == "overview" && !a.empty()) throw Error("overview takes no positional arguments");
     Paths paths(root);
     if (board_cmd) {
         if (a.empty())
@@ -344,6 +347,7 @@ int cli(int argc, char** argv) {
                                           !cli_commander.empty());
     fs::current_path(paths.root);
     if (cmd == "ui") return web(std::move(cfg), opt, program_path());
+    if (cmd == "overview") return web_overview(std::move(cfg), opt);
     for (const auto& [var, key] : cfg.secrets)
         unsetenv(var.c_str());
     if (opt.resume) {

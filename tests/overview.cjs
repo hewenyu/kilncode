@@ -282,10 +282,11 @@ async function run() {
     }
 
     // Save desktop full-window screenshot before filtering/narrowing.
-    if (process.env.OVERVIEW_SCREENSHOT) {
+    const shotPath = process.env.OVERVIEW_SCREENSHOT_PATH || process.env.OVERVIEW_SCREENSHOT;
+    if (shotPath) {
       await page.mouse.move(1, 1);
       await page.evaluate(() => document.fonts.ready);
-      await page.screenshot({path: process.env.OVERVIEW_SCREENSHOT, fullPage: true, animations: "disabled"});
+      await page.screenshot({path: shotPath, fullPage: true, animations: "disabled"});
     } else if (process.env.KILNCODE_SHOTS) {
       await page.mouse.move(1, 1);
       await page.evaluate(() => document.fonts.ready);
