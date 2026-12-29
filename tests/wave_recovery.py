@@ -68,7 +68,10 @@ class Waves(CLI):
         win = self.window("cancel", "--executor", "pair", "--executor-effort", "max")
         # Occupy the second worker's exact log path in this commander's workspace.
         sessions = next(self.home.glob("workspaces/*/sessions/cancel.jsonl")).parent
-        (sessions / "cancel.sub/wave-01-unit-2.jsonl").mkdir(parents=True)
+        # Match private_dir(0700) regardless of the developer or CI runner's umask.
+        sub = sessions / "cancel.sub"
+        sub.mkdir(mode=0o700)
+        (sub / "wave-01-unit-2.jsonl").touch(mode=0o600)
         win.send("/swarm review")
         try:
             # Cancel on the real request. The other worker may finish its setup
