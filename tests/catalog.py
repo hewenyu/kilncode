@@ -130,9 +130,9 @@ roles:
         self.assertEqual(aliases["lab/tiny.1"], "lab-tiny-1")
         self.assertEqual(len(set(aliases.values())), 5)
         for model in names:
-            self.cli("--model", model, "by id")
+            self.cli("run", "--model", model, "by id")
             self.assertEqual(self.api.requests[-1][2]["model"], model)
-            self.cli("--model", aliases[model], "by name")
+            self.cli("run", "--model", aliases[model], "by name")
             self.assertEqual(self.api.requests[-1][2]["model"], model)
 
     def test_refresh_real_id_beats_previous_alias_in_picker_and_on_the_wire(self):
@@ -152,9 +152,9 @@ roles:
         win.send("verify")
         win.expect("成功")
         self.assertEqual(self.api.requests[-1][2]["model"], name)
-        self.cli("--model", name, "by id")
+        self.cli("run", "--model", name, "by id")
         self.assertEqual(self.api.requests[-1][2]["model"], name)
-        self.cli("--profile", name, "by alias")
+        self.cli("run", "--profile", name, "by alias")
         self.assertEqual(self.api.requests[-1][2]["model"], "lab/coder.v2")
 
     def test_manual_model_does_not_require_catalog_access_or_create_duplicate(self):
@@ -171,7 +171,7 @@ roles:
         win.expect("已在列表中")
         self.assertEqual(previous, self.file.read_bytes())
         self.assertEqual(self.api.requests, [])
-        self.cli("--model", "private/new", "try")
+        self.cli("run", "--model", "private/new", "try")
         self.assertEqual(self.api.requests[0][2]["model"], "private/new")
         self.assertEqual(self.api.requests[0][1]["Authorization"], "Bearer " + KEY)
 
@@ -194,7 +194,7 @@ roles:
         self.assertEqual(self.api.requests[-1][2]["model"], "model-2")
         self.assertEqual(self.file.read_text().count(KEY), 1)
         self.assertNotIn(temporary, self.file.read_text())
-        self.cli("--model", "model-2", "next")
+        self.cli("run", "--model", "model-2", "next")
         self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer " + KEY)
 
     def session_worker(self, name):

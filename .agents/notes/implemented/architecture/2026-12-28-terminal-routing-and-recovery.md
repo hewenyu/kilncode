@@ -1,13 +1,15 @@
 # Agent Note: 终端选择、协作投递和波次复核
 
 Status: implemented
-Touches: CMakeLists.txt, config/model-context.json, tools/update-model-context.py, THIRD_PARTY.md, src/protocol/**, src/core/**, src/corps/**, src/tui/**, src/harness/**, src/swarm/**, src/tools/**, src/plugin/**, src/event/**, src/main.cpp, tests/**, ui/**, docs/**, examples/plugins/reader/plugin.json, README.md, README.zh-CN.md
+Touches: npm/test-launcher.mjs, CMakeLists.txt, config/model-context.json, tools/update-model-context.py, THIRD_PARTY.md, src/protocol/**, src/core/**, src/corps/**, src/tui/**, src/harness/**, src/swarm/**, src/tools/**, src/plugin/**, src/event/**, src/main.cpp, tests/**, ui/**, docs/**, examples/plugins/reader/plugin.json, README.md, README.zh-CN.md
 
 ## Problem
 
 用户切换提供商时可能在尚未完成选择前按下返回键。网页也可能同时改变模型或面对同一代号下的新会话。进程退出时，收件、成员报告、正文投影和快照各自可能只提交了一部分。
 
 ## Decision
+
+命令行只在明确给出 `run`、`--` 或管道输入时将普通文本当作任务。拼错首词不输出用户原文，不创建会话。看板逐子命令核对参数，特别是全局停止不接受项目限定。清理离线会话要求代号或显式 `--all`。交互批量清理先列出目标，在等待确认时释放名称锁，确认后重新核对身份。自动化通过非交互输入或 `--json` 搭配 `--all` 执行。
 
 终端的分步选择留在临时缓冲区中。最后确认时重查当前路由并调用已有切换入口。终端和命令行都用角色候选池解析 Profile。初始没有提供商。首个提供商在用户 `config.yaml` 中只保存选定的主力和执行模型。独立审核默认跟随主力，显式配置的审核角色保持独立。命令行只接受密钥环境变量名。终端 `/provider` 提供隐藏输入，用户可选择仅本次使用或保存明文密钥。项目配置不能改写提供商。对话草稿、筛选和配置输入各有独立生命周期。
 

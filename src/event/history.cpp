@@ -251,77 +251,108 @@ void gc_objects(const Paths& paths) {
         }
     }
 }
+struct CleanTarget {
+    bool has_meta;
+    std::string session_id;
+    fs::file_time_type modified;
+    bool operator==(const CleanTarget&) const = default;
+};
+
+std::map<std::string, CleanTarget> clean_targets(const Paths& paths, const std::string& id,
+                                                  bool all) {
+    std::map<std::string, CleanTarget> targets;
+    // A preview must not reap a stale process or change its metadata.
+    for (const auto& row : discover(paths, false, /*reap=*/false)) {
+        auto cid = row.at("corps_id").get<std::string>();
+        if (!all && cid != id) continue;
+        if (row.at("online")) {
+            if (!all) throw Error("cannot clean an online corps: " + id);
+            continue;
+        }
+        targets[cid] = {true, field(row, "session_id"), fs::last_write_time(paths.meta(cid))};
+    }
+    // An interrupted startup can leave only the session log. Boards own their own logs.
+    if (fs::is_directory(paths.sessions)) {
+        for (const auto& entry : fs::directory_iterator(paths.sessions)) {
+            if (entry.is_symlink() || !entry.is_regular_file() ||
+                entry.path().extension() != ".jsonl")
+                continue;
+            auto cid = entry.path().stem().string();
+            if ((!all && cid != id) || !identifier(cid) || targets.contains(cid)) continue;
+            if (fs::exists(paths.meta(cid)) || fs::exists(paths.swarm_meta(cid))) continue;
+            targets[cid] = {false, {}, entry.last_write_time()};
+        }
+    }
+    return targets;
 }
-int history(const Settings& cfg, const Options& opt) {
+
+bool confirm_batch() {
+    std::cerr << "输入 yes 确认清理，其他输入取消 > " << std::flush;
+    std::string reply;
+    return std::getline(std::cin, reply) && trim(reply) == "yes";
+}
+
+Json clean(const Settings& cfg, const Options& opt, const std::function<bool()>& confirm) {
+    const auto& paths = cfg.paths;
+    const bool all = opt.clean_all;
+    if (all ? !opt.args.empty() : opt.args.size() != 1 || !identifier(opt.args.front()))
+        throw Error("use kilncode clean <corps_id> or kilncode clean --all");
+    const auto id = all ? std::string{} : opt.args.front();
+    Json removed = Json::array();
+    if (!fs::is_directory(paths.run) && !fs::is_directory(paths.sessions)) return removed;
+
+    // Match start()'s lock order. Release the naming lock while the user decides,
+    // then revalidate the entire preview before removing even the first log.
+    auto names_path = paths.home / "workspaces" / ".names.lock";
+    auto names = lock_file(names_path, LOCK_EX);
+    auto targets = clean_targets(paths, id, all);
+    if (all && !targets.empty() && !opt.json && isatty(STDIN_FILENO)) {
+        names = Fd();
+        std::cerr << "工作区 " << printable(cfg.clean(paths.root.string())) << "\n"
+                  << "将清理 " << targets.size() << " 个离线兵团";
+        for (const auto& [cid, target] : targets) std::cerr << "  " << cid;
+        std::cerr << "\n将删除会话与执行者日志、收件箱、运行记录，回收无引用快照。"
+                     "保留项目文件和变更账本。\n";
+        if (!(confirm ? confirm() : confirm_batch()) || interrupted)
+            throw Error("已取消清理");
+        names = lock_file(names_path, LOCK_EX);
+        if (targets != clean_targets(paths, id, all))
+            throw Error("离线会话已变化，已取消清理。请重新核对。");
+    }
+
+    for (const auto& [cid, target] : targets) {
+        Fd owner;
+        if (fs::is_directory(paths.run)) {
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
+                if (owner) break;
+                poll(nullptr, 0, 15);
+            }
+            if (!owner) {
+                if (!all) throw Error("cannot clean an online corps: " + id);
+                continue;
+            }
+            // Never unlink the lock inode. Keep metadata until cleanup succeeds.
+            for (const char* ext : {".sock", ".whitelist.json", ".policy.lock", ".stderr.log"})
+                fs::remove(paths.run / (cid + ext));
+            remove_wave_dirs(paths.run, cid);
+            remove_log(paths.run / (cid + ".inbox.jsonl"));
+        }
+        fs::remove_all(paths.sessions / (cid + ".sub"));
+        remove_log(paths.sessions / (cid + ".jsonl"));
+        if (!target.has_meta || fs::remove(paths.meta(cid))) removed.push_back(cid);
+    }
+    if (!removed.empty()) gc_objects(paths);
+    return removed;
+}
+}
+int history(const Settings& cfg, const Options& opt, const std::function<bool()>& confirm_clean) {
     const auto& cmd = opt.command;
     const auto& args = opt.args;
     auto id = args.empty() ? std::string{} : args.front();
     if (cmd == "clean") {
-        if (args.size() > 1) throw Error("use kilncode clean [corps_id]");
-        if (!id.empty()) check_id(id);
-        Json removed = Json::array();
-        std::set<std::string> seen;
-        const auto& paths = cfg.paths;
-        if (fs::is_directory(paths.run) || fs::is_directory(paths.sessions)) {
-            // Match start()'s lock order. No name can be reused between discovery and removal.
-            auto names = lock_file(paths.home / "workspaces" / ".names.lock", LOCK_EX);
-            for (const auto& row : discover(paths, false)) {
-                auto cid = row.at("corps_id").get<std::string>();
-                seen.insert(cid);
-                if (!id.empty() && cid != id) continue;
-                Fd owner;
-                for (int attempt = 0; attempt < (row.value("online", false) ? 1 : 5); ++attempt) {
-                    owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
-                    if (owner) break;
-                    poll(nullptr, 0, 15);
-                }
-                if (!owner || row.value("online", false)) {
-                    if (!id.empty()) throw Error("cannot clean an online corps: " + id);
-                    continue;
-                }
-                // Never unlink the lock inode. Keep the discovery record until cleanup succeeds.
-                for (const char* ext : {".sock", ".whitelist.json", ".policy.lock", ".stderr.log"})
-                    fs::remove(paths.run / (cid + ext));
-                remove_wave_dirs(paths.run, cid);
-                remove_log(paths.run / (cid + ".inbox.jsonl"));
-                fs::remove_all(paths.sessions / (cid + ".sub"));
-                remove_log(paths.sessions / (cid + ".jsonl"));
-                if (fs::remove(paths.meta(cid))) removed.push_back(cid);
-            }
-            if (fs::is_directory(paths.sessions)) {
-                for (const auto& entry : fs::directory_iterator(paths.sessions)) {
-                    if (entry.is_symlink() || !entry.is_regular_file() ||
-                        entry.path().extension() != ".jsonl")
-                        continue;
-                    auto cid = entry.path().stem().string();
-                    if (!identifier(cid) || seen.contains(cid)) continue;
-                    if (!id.empty() && cid != id) continue;
-                    if (fs::exists(paths.meta(cid)) || fs::exists(paths.swarm_meta(cid))) continue;
-                    Fd owner;
-                    if (fs::is_directory(paths.run)) {
-                        for (int attempt = 0; attempt < 5; ++attempt) {
-                            owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
-                            if (owner) break;
-                            poll(nullptr, 0, 15);
-                        }
-                        if (!owner) {
-                            if (!id.empty()) throw Error("cannot clean an online corps: " + id);
-                            continue;
-                        }
-                        for (const char* ext :
-                             {".sock", ".whitelist.json", ".policy.lock", ".stderr.log"})
-                            fs::remove(paths.run / (cid + ext));
-                        remove_wave_dirs(paths.run, cid);
-                        remove_log(paths.run / (cid + ".inbox.jsonl"));
-                    }
-                    fs::remove_all(paths.sessions / (cid + ".sub"));
-                    remove_log(entry.path());
-                    removed.push_back(cid);
-                }
-            }
-            if (!removed.empty()) gc_objects(paths);
-        }
-        if (!id.empty() && removed.empty()) throw Error("unknown corps: " + id);
+        auto removed = clean(cfg, opt, confirm_clean);
+        if (!opt.clean_all && removed.empty()) throw Error("unknown corps: " + id);
         if (opt.json)
             print({{"cleaned", removed}}, true);
         else

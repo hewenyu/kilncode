@@ -52,7 +52,7 @@ class Collaboration(CLI):
             return answer(text="done")
 
         self.api.respond = respond
-        self.cli("--name", "ops", "ask")
+        self.cli("run", "--name", "ops", "ask")
         log = next(self.home.glob("workspaces/*/sessions/ops.jsonl"))
         meta = log.parent.parent / "run/ops.meta.json"
         snapshot = json.loads(meta.read_text())
@@ -71,7 +71,7 @@ class Collaboration(CLI):
                 self.assertEqual(self.rows("ops")[0]["mail_cursor"], inbox.stat().st_size)
 
     def test_interrupted_midturn_instruction_is_projected_before_answering(self):
-        self.cli("--name", "tx", "init")
+        self.cli("run", "--name", "tx", "init")
         inbox = next(self.home.rglob("tx.meta.json")).with_name("tx.inbox.jsonl")
 
         def respond(body):
@@ -82,7 +82,7 @@ class Collaboration(CLI):
             return answer(text="received")
 
         self.api.respond = respond
-        self.cli("--name", "rx", "inspect")
+        self.cli("run", "--name", "rx", "inspect")
         initial = json.loads(inbox.read_text())
         log = next(self.home.glob("workspaces/*/sessions/rx.jsonl"))
         meta = log.parent.parent / "run/rx.meta.json"
@@ -119,7 +119,7 @@ class Collaboration(CLI):
         self.assertTrue(self.rpc("idle")["online"])
 
     def test_undelivered_rejection_survives_resume_exactly_once(self):
-        self.cli("--name", "tx", "init")
+        self.cli("run", "--name", "tx", "init")
         receiver = self.window("rx", "--mode", "auto")
         inbox = next(self.home.rglob("tx.meta.json")).with_name("tx.inbox.jsonl")
         inbox.mkdir()
@@ -159,9 +159,9 @@ class Collaboration(CLI):
         self.assertEqual(len(self.api.requests), 2)
 
     def test_live_receiver_declines_stale_target_and_reply_cannot_cross_sessions(self):
-        self.cli("--name", "tx", "first")
+        self.cli("run", "--name", "tx", "first")
         old = self.rows("tx")[0]["session_id"]
-        self.cli("--name", "rx", "receive")
+        self.cli("run", "--name", "rx", "receive")
         self.cli("send", "--name", "tx", "rx", "question")
         self.cli("clean", "tx")
         self.window("tx")
@@ -174,7 +174,7 @@ class Collaboration(CLI):
         self.assertFalse(inbox.exists())
 
     def test_transport_failure_cannot_redeliver_to_a_recreated_session(self):
-        self.cli("--name", "replace", "initial")
+        self.cli("run", "--name", "replace", "initial")
         previous = self.rows("replace")[0]
         sock = Path(previous["socket"])
         # Suspend transport after lookup. A new instance can take the name before
@@ -193,7 +193,7 @@ class Collaboration(CLI):
                         self.assertEqual(json.loads(stream.readline())["content"], "old mail")
                     fcntl.flock(lock, fcntl.LOCK_UN)
                     self.cli("clean", "replace")
-                    self.cli("--name", "replace", "replacement")
+                    self.cli("run", "--name", "replace", "replacement")
                 _, stderr = sender.communicate(timeout=5)
                 self.assertEqual(sender.returncode, 1, stderr)
                 self.assertIn(b"session changed", stderr)
@@ -202,7 +202,7 @@ class Collaboration(CLI):
 
     @unittest.skipUnless(shutil.which("strace"), "requires strace syscall fault injection")
     def test_offline_queue_cannot_acknowledge_failed_sync(self):
-        self.cli("--name", "reader", "init")
+        self.cli("run", "--name", "reader", "init")
         inbox = Path(self.rows("reader")[0]["socket"]).with_suffix(".inbox.jsonl")
         probe = ["strace", "-qq", "-o", os.devnull, "-e", "inject=fsync:error=EIO:when=1"]
         if subprocess.run([*probe, "true"], capture_output=True).returncode:
@@ -268,13 +268,13 @@ class Collaboration(CLI):
         ops.expect("deployment 123 ready")
         self.assertIn("contract: build 123", json.dumps(self.api.requests[-1][2]))
         self.assertEqual(len(self.api.requests), 5)
-        self.assertIn("already assigned", self.cli("--name", "ops", "test", code=1).stderr)
+        self.assertIn("already assigned", self.cli("run", "--name", "ops", "test", code=1).stderr)
         self.assertIn("already online", self.cli("resume", "ops", code=1).stderr)
 
     def test_journal_preserves_complete_rows_and_quarantines_only_the_tail(self):
         self.sequence(answer(call("edit_file", {"path": "a", "new_str": "a"})), answer(text="done"),
                       answer(call("edit_file", {"path": "b", "new_str": "b"})), answer(text="done"))
-        self.cli("--name", "a", "write")
+        self.cli("run", "--name", "a", "write")
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
         prefix = journal.read_bytes()
         # More than one I/O block, cut in the middle of a UTF-8 character.
@@ -283,7 +283,7 @@ class Collaboration(CLI):
             f.write(tail)
         self.assertEqual(len(json.loads(self.cli("journal", "--json").stdout)), 1)
 
-        self.cli("--name", "b", "write")
+        self.cli("run", "--name", "b", "write")
         rows = json.loads(self.cli("journal", "--json").stdout)
         self.assertEqual([row["path"] for row in rows], ["a", "b"])
         self.assertTrue(journal.read_bytes().startswith(prefix))
@@ -300,7 +300,7 @@ class Collaboration(CLI):
         self.assertEqual(journal.read_bytes(), broken)
 
     def test_inbox_and_board_resume_at_last_complete_line(self):
-        self.cli("--name", "reader", "init")
+        self.cli("run", "--name", "reader", "init")
         sender = self.window("writer")
         space = Path(self.rows("reader")[0]["socket"]).parent.parent
         inbox = space / "run/reader.inbox.jsonl"
@@ -328,7 +328,7 @@ class Collaboration(CLI):
                 self.assertEqual(sum(f"{kind}-{token}" in text for text in notes), 1)
 
     def test_failed_inbox_append_rewinds_partial_write(self):
-        self.cli("--name", "reader", "init")
+        self.cli("run", "--name", "reader", "init")
         self.cli("send", "reader", "first")
         inbox = next(self.home.glob("workspaces/*/run/reader.inbox.jsonl"))
         prefix = inbox.read_bytes()
@@ -435,7 +435,7 @@ class Collaboration(CLI):
 
         self.api.respond = respond
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            list(pool.map(lambda who: self.cli("--name", who, who), ["one", "two"]))
+            list(pool.map(lambda who: self.cli("run", "--name", who, who), ["one", "two"]))
         trace = (self.root / "trace").read_text().splitlines()
         first = trace[0].split("-")[1]
         last = "two" if first == "one" else "one"
@@ -541,7 +541,7 @@ class Collaboration(CLI):
 
     def test_automatic_names_and_atomic_metadata(self):
         def launch(n):
-            self.cli("task " + str(n))
+            self.cli("run", "task " + str(n))
 
         with concurrent.futures.ThreadPoolExecutor(5) as pool:
             list(pool.map(launch, range(12)))
@@ -706,7 +706,7 @@ class Collaboration(CLI):
             return answer(text="lru ok")
         self.api.respond = respond
         # 260 real files and 264 tool calls in one CLI process, also under ASan/UBSan.
-        proc = self.cli("--name", "lru", "check lru", code=1, timeout=45)
+        proc = self.cli("run", "--name", "lru", "check lru", code=1, timeout=45)
         self.assertIn("lru ok", proc.stdout)
         self.assertEqual((self.root / "f000.txt").read_text(), "val-0\n")
         self.assertEqual((self.root / "f259.txt").read_text(), "updated\n")
@@ -870,7 +870,7 @@ class Collaboration(CLI):
 
     def test_corrupt_meta_in_workspace_does_not_break_discover_or_start(self):
         # F-09: Corrupt .meta.json in current or another workspace must never break discover()/start().
-        self.cli("--name", "healthy", "init")
+        self.cli("run", "--name", "healthy", "init")
         run = Path(self.rows("healthy")[0]["socket"]).parent
         (run / "broken.meta.json").write_bytes(b"{not valid json")
         (run / "badtype.meta.json").write_text('{"corps_id": 123, "online": true}\n')
@@ -881,7 +881,7 @@ class Collaboration(CLI):
         all_rows = self.rows("--all")
         self.assertEqual([r["corps_id"] for r in all_rows], ["healthy"])
         # Starting a new corps also invokes discover(); it must succeed cleanly.
-        res = self.cli("--name", "fresh", "hello")
+        res = self.cli("run", "--name", "fresh", "hello")
         self.assertEqual(res.returncode, 0)
         self.assertEqual(sorted(r["corps_id"] for r in self.rows("--all")), ["fresh", "healthy"])
 
@@ -971,7 +971,7 @@ class Collaboration(CLI):
 
     def test_startup_only_session_resumes_without_meta_json(self):
         # F-16: find_corps(..., for_resume=true) populates corps_id & socket for startup-only logs.
-        self.cli("--name", "seed", "init")
+        self.cli("run", "--name", "seed", "init")
         space = Path(self.rows("seed")[0]["socket"]).parent.parent
         log = space / "sessions" / "ghost.jsonl"
         log.write_text(json.dumps({

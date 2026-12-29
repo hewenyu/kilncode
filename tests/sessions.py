@@ -351,7 +351,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
 
     def test_no_room_for_tool_summary_rejects_oversized_request(self):
         self.config({"profiles": {"pair": {"context_limit": 8192}}}, local=True)
-        self.cli("--name", "size", "probe")
+        self.cli("run", "--name", "size", "probe")
         setup = next(e["payload"] for e in self.events("size")
                      if e["type"] == "session_meta" and e["payload"]["kind"] == "setup")
         text = json.dumps(setup, ensure_ascii=False, separators=(",", ":"))
@@ -374,7 +374,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
         (self.root / "large").write_text("line " * 2600)
         self.sequence(*(answer(call("read_file", {"path": "large"}, "same")) for _ in range(8)),
                       answer(text="first answer"), answer(text="second answer"))
-        self.cli("--name", "long", "first task")
+        self.cli("run", "--name", "long", "first task")
         w = self.window("long", resume=True)
         w.send("second task")
         w.expect("second answer")
@@ -401,7 +401,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
                       answer(call("read_file", {"path": "large"}, "second")),
                       answer(call("read_file", {"path": "."}, "legacy/id")),
                       answer(text="completed"))
-        self.cli("--name", "repair", "keep this goal")
+        self.cli("run", "--name", "repair", "keep this goal")
         log = next(self.home.rglob("repair.jsonl"))
         snapshot = next(self.home.rglob("repair.meta.json"))
         data = self.events("repair")
@@ -434,7 +434,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
             return answer(text="committed")
 
         self.api.respond = respond
-        self.cli("--name", "dev", "original task")
+        self.cli("run", "--name", "dev", "original task")
         meta = saved["snapshot"]
         self.assertTrue(meta["unfinished"])
         meta.update(online=False, pid=0)
@@ -529,7 +529,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
         self.assertFalse(self.rows("rx")[0].get("reply_pending"))
 
     def test_reply_survives_failed_enqueue_and_stale_pending_snapshot(self):
-        self.cli("--name", "tx", "init")
+        self.cli("run", "--name", "tx", "init")
         w = self.window("rx")
         inbox = next(self.home.rglob("tx.meta.json")).with_name("tx.inbox.jsonl")
         inbox.mkdir()
@@ -631,37 +631,37 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
         self.check_idle_note(32000)
 
     def prepare_startup(self):
-        self.cli("--name", "ready", "init")
+        self.cli("run", "--name", "ready", "init")
         return next(self.home.rglob("ready.meta.json")).parent
 
     def test_failed_bind_does_not_reserve_session_name(self):
         run = self.prepare_startup()
         blocker = run / "dev.sock"
         blocker.mkdir()
-        self.assertIn("bind corps socket", self.cli("--name", "dev", "first", code=1).stderr)
+        self.assertIn("bind corps socket", self.cli("run", "--name", "dev", "first", code=1).stderr)
         blocker.rmdir()
         self.assertFalse((run.parent / "sessions/dev.jsonl").exists())
-        self.cli("--name", "dev", "retry")
+        self.cli("run", "--name", "dev", "retry")
 
     def test_unwritable_first_event_does_not_reserve_session_name(self):
         run = self.prepare_startup()
         p = subprocess.run(["/bin/sh", "-c", 'trap "" XFSZ; ulimit -f 0 || exit 2; exec "$@"',
-                            "sh", BIN, "--name", "dev", "first"], cwd=self.root, env=self.env,
+                            "sh", BIN, "run", "--name", "dev", "first"], cwd=self.root, env=self.env,
                            capture_output=True, timeout=10)
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertFalse((run.parent / "sessions/dev.jsonl").exists())
-        self.cli("--name", "dev", "retry")
+        self.cli("run", "--name", "dev", "retry")
 
     def test_failed_first_snapshot_preserves_history_for_resume(self):
         run = self.prepare_startup()
         # Block only the atomic temporary snapshot for this process.
         p = subprocess.run(["/bin/sh", "-c", 'mkdir "$1/dev.meta.json.$$.1.tmp"; shift; exec "$@"',
-                            "sh", str(run), BIN, "--name", "dev", "first"],
+                            "sh", str(run), BIN, "run", "--name", "dev", "first"],
                            cwd=self.root, env=self.env, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, 1, p.stderr)
         first, = self.events("dev")
         self.assertEqual(first["payload"]["kind"], "open")
-        self.cli("--name", "dev", "overwrite", code=1)
+        self.cli("run", "--name", "dev", "overwrite", code=1)
         self.assertEqual(self.events("dev"), [first])
         self.cli("resume", "dev", "retry")
         self.assertEqual(self.rows("dev")[0]["session_id"], first["payload"]["session_id"])
@@ -672,7 +672,7 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
         log = run.parent / "sessions/dev.jsonl"
         log.touch()
         inode = log.stat().st_ino
-        self.cli("--name", "dev", "overwrite", code=1)
+        self.cli("run", "--name", "dev", "overwrite", code=1)
         self.assertEqual(log.stat().st_ino, inode)
 
     def test_reconcile_restores_board_and_midturn_mail_cursors(self):
@@ -706,8 +706,8 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
             answer(call("edit_file", {"path": "keep.txt", "new_str": "keep-content"})),
             answer(text="keep done"),
         )
-        self.cli("--name", "old1", "edit old")
-        self.cli("--name", "keep", "edit keep")
+        self.cli("run", "--name", "old1", "edit old")
+        self.cli("run", "--name", "keep", "edit keep")
         space = next(p for p in self.home.glob("workspaces/*") if p.is_dir())
         objects = space / "objects"
         leases = space / "run/leases"
@@ -729,7 +729,7 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
 
         # Negative test 2: holding leases/scan.lock also blocks gc_objects().
         self.api.respond = lambda _: answer(text="ok")
-        self.cli("--name", "old2", "noop")
+        self.cli("run", "--name", "old2", "noop")
         with (leases / "scan.lock").open("a+") as slk:
             fcntl.flock(slk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.cli("clean", "old2")
@@ -738,14 +738,14 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
 
         # Negative test 3: an online corps holding keep.lock prevents GC while active.
         w = self.window("keep", resume=True)
-        self.cli("--name", "old3", "noop")
+        self.cli("run", "--name", "old3", "noop")
         self.cli("clean", "old3")
         self.assertTrue(orphan.exists())
         w.exit()
 
         # Positive test: once locks are free, GC deletes orphan & cleaned-session objects
         # while preserving live offline session "keep" so rollback still works.
-        self.cli("--name", "old4", "noop")
+        self.cli("run", "--name", "old4", "noop")
         self.cli("clean", "old4")
         self.assertFalse(orphan.exists())
         for h in old_hashes:
@@ -763,7 +763,7 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
             answer(call("shell", {"command": f"echo {marker}"})),
             answer(text="saw marker cleanly"),
         )
-        self.cli("--name", "thrash", big_task)
+        self.cli("run", "--name", "thrash", big_task)
         self.assertEqual(len(self.api.requests), 2)
         # Step 2 must see the verbatim tool_result before any compaction can crush it.
         step2_input = json.dumps(self.api.requests[1][2]["input"])
@@ -787,7 +787,7 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
             answer(call("shell", {"command": "echo hi"}), text="narration before failure"),
             (400, {"error": {"message": "bad upstream request detail"}}),
         )
-        self.cli("--name", "errturn", "aborted goal text", code=1)
+        self.cli("run", "--name", "errturn", "aborted goal text", code=1)
         w = self.window("errturn", resume=True)
         turns = self.rpc("errturn", "tail_turns")["turns"]
         self.assertIn("narration before failure", turns[-1]["summary"])
@@ -819,7 +819,7 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
     def test_crashed_nonfinal_assistant_without_tool_calls_repairs_and_rejects_oversize_event(self):
         from support import anthropic
         self.sequence(anthropic(text="initial"))
-        self.cli("--name", "crash", "--commander", "budget", "start")
+        self.cli("run", "--name", "crash", "--commander", "budget", "start")
         log_path = next(self.home.rglob("crash.jsonl"))
         rows = [json.loads(line) for line in log_path.read_text().splitlines()]
         # Simulate crash right after assistant_output(final=false) with zero tool_calls recorded.

@@ -1,5 +1,6 @@
 #include "corps/commander.hpp"
-#include "swarm/swarm_board.hpp"
+#include "swarm/board_cli.hpp"
+#include <numeric>
 #include <charconv>
 #include <cstdlib>
 #include <iostream>
@@ -10,7 +11,7 @@ namespace {
 constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
 
   kilncode [选项]                         启动一个独立兵团
-  kilncode [选项] "任务"                   单次执行，支持管道输入
+  kilncode run [选项] "任务"               单次执行，也可用 kilncode -- "任务" 或管道输入
   kilncode swarm "目标"                    在同一目录并发派工
   kilncode board <子命令> [选项]            无指挥官蜂群看板（open/takeover/dispatch/complete/list/read/approve/stop/close/resume）
   kilncode resume 代号或session_id [任务]   续接历史兵团或无指挥官蜂群看板
@@ -28,7 +29,7 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode candidates | forge 哈希 插件名     聚类重复命令或生成插件
   kilncode journal [代号] [--repair]       查看变更，显式修复待确认记录
   kilncode rollback 代号 [轮次]             仅在版本仍匹配时回滚
-  kilncode clean [代号]                    清理本工作区已离线的历史兵团
+  kilncode clean 代号 | clean --all         清理指定离线兵团或本工作区全部离线历史
 
   -C 目录      --name 代号      --mode full|auto      --max-steps N
   -m, --model 模型名或配置名  -p, --profile 配置名  --provider 提供商  --effort 档位
@@ -58,6 +59,36 @@ std::string join(const std::vector<std::string>& words, size_t begin = 0) {
     }
     return out;
 }
+// Never echo a mistyped command: it might be a whole prompt, including credentials.
+std::string unknown_command(std::string_view word, const std::set<std::string>& commands) {
+    std::string message = "unknown command";
+    size_t best = 3;
+    std::string hint;
+    if (!word.empty() && word.size() <= 16) {
+        for (const auto& cmd : commands) {
+            std::vector<size_t> row(cmd.size() + 1);
+            std::iota(row.begin(), row.end(), 0);
+            for (char c : word) {
+                size_t prev = row[0]++;
+                for (size_t j = 1; j < row.size(); ++j) {
+                    size_t next = std::min({row[j] + 1, row[j - 1] + 1,
+                                            prev + (c != cmd[j - 1])});
+                    prev = row[j];
+                    row[j] = next;
+                }
+            }
+            if (row.back() < best) {
+                best = row.back();
+                hint = cmd;
+            } else if (row.back() == best) hint.clear();
+        }
+    }
+    if (!hint.empty()) message += " · 你是想用 kilncode " + hint + " 吗？";
+    message += "\n查看命令用 kilncode --help，执行任务用 kilncode run \"任务\" 或 kilncode -- \"任务\"。";
+    if (const auto* key = std::getenv("KILNCODE_API_KEY"); key && !*key)
+        message += "\n环境变量为空 (missing KILNCODE_API_KEY)。";
+    return message;
+}
 void install_signals() {
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sig{};
@@ -83,6 +114,8 @@ int cli(int argc, char** argv) {
     std::string model, provider, base_url, key_env, protocol;
     bool literal = false, all = false, urgent = false, port_set = false, steps_set = false;
     bool board_flag_used = false;
+    std::set<std::string> flags;
+    std::string duplicate;
     int slots = 0;
     static const std::set<std::string> commands = {
         "status",  "ls",       "resume",  "run",   "swarm",   "board",      "models",     "ui",
@@ -90,8 +123,14 @@ int cli(int argc, char** argv) {
         "journal", "rollback", "context", "send",  "rpc",     "clean",      "provider"};
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
+        if (!literal && arg.starts_with('-') && arg != "--" && !flags.insert(arg).second &&
+            arg != "--unit" && arg != "--repo")
+            duplicate = arg;
         auto value = [&]() -> std::string {
-            if (++i >= argc || !*argv[i]) throw Error("missing value for " + arg);
+            std::string_view next = ++i < argc ? argv[i] : "";
+            if (next.empty() || next.starts_with("--") || next == "-C" || next == "-h" ||
+                next == "-m" || next == "-p" || next == "-c")
+                throw Error("missing value for " + arg);
             return argv[i];
         };
         if (literal)
@@ -99,7 +138,13 @@ int cli(int argc, char** argv) {
         else if (arg == "--")
             literal = true;
         else if (arg == "--help" || arg == "-h") {
-            std::cout << help;
+            if (opt.command == "board")
+                std::cout << board_help(opt.args.empty() ? "" : opt.args.front()) << "\n";
+            else if (opt.command == "run")
+                std::cout << "kilncode run [选项] \"任务\"  ·  也可用 kilncode -- \"任务\" 或管道输入\n"
+                             "  -C 目录   --provider 名称   --model 模型   --effort 档位   --mode full|auto\n";
+            else
+                std::cout << help;
             return 0;
         } else if (arg == "--version") {
             std::cout << "kilncode " KILNCODE_VERSION "\n";
@@ -199,9 +244,10 @@ int cli(int argc, char** argv) {
             board_flag_used = true;
         } else if (arg.starts_with('-'))
             throw Error("unknown option: " + arg.substr(0, arg.find('=')));
-        else if (opt.command.empty() && opt.args.empty() && commands.contains(arg))
+        else if (opt.command.empty()) {
+            if (!commands.contains(arg)) throw Error(unknown_command(arg, commands));
             opt.command = arg;
-        else
+        } else
             opt.args.push_back(arg);
     }
     install_signals();
@@ -209,11 +255,24 @@ int cli(int argc, char** argv) {
     auto cmd = opt.command;
     const bool run_cmd = cmd.empty() || cmd == "run" || cmd == "swarm" || cmd == "resume";
     const bool board_cmd = cmd == "board";
+    if ((board_cmd || cmd == "clean") && !duplicate.empty()) throw Error("duplicate option: " + duplicate);
+    if (literal && a.empty()) throw Error("expected a task or argument after --");
+    if ((cmd == "run" || cmd.empty()) && !opt.headless &&
+        (a.empty() ? cmd == "run" && isatty(STDIN_FILENO) : trim(join(a)).empty()))
+        throw Error("use kilncode run \"任务\" or pipe a task on stdin");
+    static const std::set<std::string> no_args = {
+        "models", "plugins", "sessions", "stats", "candidates", "ui", "overview"};
+    static const std::set<std::string> optional_arg = {
+        "show", "context", "journal", "scripts", "status", "ls"};
+    if (no_args.contains(cmd) && !a.empty()) throw Error(cmd + " takes no positional arguments");
+    if (optional_arg.contains(cmd) && a.size() > 1)
+        throw Error(cmd + " takes at most one positional argument");
     if (board_flag_used && !board_cmd) throw Error("board option requires board subcommand");
     if (opt.repair && cmd != "journal") throw Error("--repair requires journal");
     if (opt.step && cmd != "context") throw Error("--step requires context");
-    if (all && cmd != "status" && cmd != "ls" && !board_cmd)
-        throw Error("--all requires status, ls, or board");
+    if (all && cmd != "status" && cmd != "ls" && cmd != "clean" && !board_cmd)
+        throw Error("--all requires status, ls, clean or board");
+    opt.clean_all = cmd == "clean" && all;
     if (urgent && cmd != "send") throw Error("--urgent requires send");
     if (port_set && cmd != "ui" && cmd != "overview") throw Error("--port requires ui or overview");
     if (opt.headless && !run_cmd) throw Error("--headless requires run, swarm, or resume");
@@ -249,8 +308,7 @@ int cli(int argc, char** argv) {
         throw Error("board uses --executor and --executor-effort (no commander model)");
     if (opt.json && (cmd == "ui" || cmd == "overview"))
         throw Error("--json is not supported with " + cmd);
-    if (cmd == "overview" && !a.empty()) throw Error("overview takes no positional arguments");
-    Paths paths(root);
+
     if (board_cmd) {
         if (a.empty())
             throw Error("use kilncode board open|takeover|dispatch|complete|list|read|approve|close|stop|resume");
@@ -263,10 +321,11 @@ int cli(int argc, char** argv) {
         bopt.slots = slots;
         bopt.all = all;
         bopt.json = opt.json;
-        return swarm_board_cli(paths, std::move(bopt));
+        validate_board_cli(bopt, flags);
+        return swarm_board_cli(Paths(root), std::move(bopt));
     }
+    Paths paths(root);
     if (cmd == "status" || cmd == "ls") {
-        if (a.size() > 1) throw Error("expected at most one corps ID");
         auto rows = a.empty() ? discover(paths, all) : Json::array({find_corps(paths, a.front())});
         show_status(rows, opt.json);
         return 0;

@@ -63,7 +63,7 @@ class Scans(CLI):
 
     def check_irreversible(self, command, name="job.log"):
         self.sequence(answer(call("shell", {"command": command})), answer(text="done"))
-        self.cli("--name", "dev", "change the log")
+        self.cli("run", "--name", "dev", "change the log")
         self.assertIn("not reversible", self.cli("rollback", "dev", code=1).stderr)
         row, = json.loads(self.cli("journal", "dev", "--json").stdout)
         self.assertEqual(row["path"], name)
@@ -127,7 +127,7 @@ class Scans(CLI):
         with path.open("wb") as f:
             f.truncate(65 * 1024 * 1024)
         self.sequence(answer(call("shell", {"command": "printf new > result"})), answer(text="done"))
-        self.cli("--name", "dev", "write result")
+        self.cli("run", "--name", "dev", "write result")
         self.cli("rollback", "dev")
         self.assertFalse((self.root / "result").exists())
         self.assertEqual(path.stat().st_size, 65 * 1024 * 1024)
@@ -149,7 +149,7 @@ class Scans(CLI):
         errors = []
         def do_edit():
             try:
-                self.cli("--name", "ed", "edit vendor")
+                self.cli("run", "--name", "ed", "edit vendor")
             except BaseException as exc:
                 errors.append(exc)
         t = threading.Thread(target=do_edit)
@@ -171,7 +171,7 @@ class Scans(CLI):
                "Path(\"sub/.ds_store\").write_bytes(b\"\\x00\\x01\"); "
                "Path(\"note.txt\").write_text(\"hello\\n\")'")
         self.sequence(answer(call("shell", {"command": cmd})), answer(text="done"))
-        self.cli("--name", "mac", "write note and finder metadata")
+        self.cli("run", "--name", "mac", "write note and finder metadata")
         rows = json.loads(self.cli("journal", "mac", "--json").stdout)
         self.assertEqual([r["path"] for r in rows], ["note.txt"])
         self.cli("rollback", "mac")
@@ -184,7 +184,7 @@ class Scans(CLI):
                    call("shell", {"command": "printf after_ok", "timeout_sec": 5}, "next")),
             answer(text="survived"))
         t0 = time.monotonic()
-        self.cli("--name", "bg", "run noisy grandchild")
+        self.cli("run", "--name", "bg", "run noisy grandchild")
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 4.5, f"noisy grandchild hung for {elapsed:.2f}s")
         out = outputs(self.api.requests[-1][2])
@@ -202,7 +202,7 @@ class Scans(CLI):
                        "timeout_sec": 1
                    }, "tout")),
             answer(text="done"))
-        self.cli("--name", "racy", "check racy and timeout", code=1)
+        self.cli("run", "--name", "racy", "check racy and timeout", code=1)
         out = outputs(self.api.requests[-1][2])
         self.assertIn("TAIL_MARK", out[1])
         self.assertNotIn("HEAD_MARK", out[1])
@@ -217,7 +217,7 @@ class Scans(CLI):
                 "command": "python3 -c 'import sys; sys.stdout.write(\"z\" * (1024*1024 - 100) + \"" + long_secret + "\" + \"tail\")'"
             })),
             answer(text="redacted"))
-        self.cli("--name", "red", "check long secret", env={"KILNCODE_API_KEY": long_secret})
+        self.cli("run", "--name", "red", "check long secret", env={"KILNCODE_API_KEY": long_secret})
         tool_out = [e["payload"]["content"] for e in self.events("red") if e["type"] == "tool_result"][-1]
         self.assertNotIn("sk-jwt-AAAA", tool_out)
         self.assertNotIn("ENDSECRET", tool_out)
@@ -232,7 +232,7 @@ class Scans(CLI):
         self.sequence(
             answer(call("shell", {"command": "printf small > z_small.txt"})),
             answer(text="done"))
-        self.cli("--name", "bigrepo", "create small file in large repo")
+        self.cli("run", "--name", "bigrepo", "create small file in large repo")
         rows = json.loads(self.cli("journal", "bigrepo", "--json").stdout)
         self.assertEqual([r["path"] for r in rows], ["z_small.txt"])
         self.assertTrue(rows[0]["reversible"])
@@ -251,7 +251,7 @@ class Scans(CLI):
         w.send("run")
         self.wait((self.base / "ready").exists)
         try:
-            self.cli("--name", "managed", "edit")
+            self.cli("run", "--name", "managed", "edit")
         finally:
             (self.base / "go").touch()
         w.expect("scan complete")
@@ -332,14 +332,14 @@ class Scans(CLI):
         self.assertFalse((self.root / "x").exists())
 
     def test_scan_archive_failure_preserves_prefix_and_reports_real_changes(self):
-        self.cli("--name", "init", "initialize")
+        self.cli("run", "--name", "init", "initialize")
         objects = next(self.home.glob("workspaces/*/objects"))
         # Block only the second object's destination, including when testing as root.
         blocked = objects / hashlib.sha256(b"second").hexdigest()
         blocked.mkdir()
         self.sequence(answer(call("shell", {"command": "printf first > a; printf second > b"})),
                       answer(text="inspect"))
-        self.cli("--name", "archive", "write", code=1)
+        self.cli("run", "--name", "archive", "write", code=1)
         events = self.events("archive")
         result, = [e["payload"] for e in events if e["type"] == "tool_result"]
         self.assertEqual(result["status"], "error")
@@ -374,14 +374,14 @@ Path("x").write_text("changed")
 print("not-json")
 """)
         script.chmod(0o700)
-        self.cli("--name", "init", "initialize")
+        self.cli("run", "--name", "init", "initialize")
         objects = next(self.home.glob("workspaces/*/objects"))
         blocked = objects / hashlib.sha256(b"changed").hexdigest()
         blocked.mkdir()
         if not can_stage:
             (objects.parent / "file_journal.pending.jsonl").mkdir()
         self.sequence(answer(call("writer", {})), answer(text="inspect"))
-        self.cli("--name", "double", "write", code=1)
+        self.cli("run", "--name", "double", "write", code=1)
         result, = [e["payload"] for e in self.events("double") if e["type"] == "tool_result"]
         self.assertEqual((self.root / "x").read_text(), "changed")
         self.assertEqual(result["status"], "error")
@@ -411,14 +411,14 @@ for i in range(9):
 print('{}')
 """)
         script.chmod(0o700)
-        self.cli("--name", "init", "initialize")
+        self.cli("run", "--name", "init", "initialize")
         objects = next(self.home.glob("workspaces/*/objects"))
         blocked = [objects / hashlib.sha256(bytes([65+i]) * (1024 * 1024)).hexdigest()
                    for i in range(9)]
         for path in blocked:
             path.mkdir()
         self.sequence(answer(call("batch", {})), answer(text="review"))
-        self.cli("--name", "writer", "write", code=1)
+        self.cli("run", "--name", "writer", "write", code=1)
         result, = [e["payload"] for e in self.events("writer") if e["type"] == "tool_result"]
         self.assertTrue(result["changed"], result)
         self.assertEqual(result["status"], "error")
@@ -442,7 +442,7 @@ print('{}')
         self.assertFalse(any(self.root.iterdir()))
 
     def test_pending_scan_metadata_is_not_limited_by_single_json_object_size(self):
-        self.cli("--name", "init", "initialize")
+        self.cli("run", "--name", "init", "initialize")
         objects = next(self.home.glob("workspaces/*/objects"))
         blocked = objects / hashlib.sha256(bytes([1]) * 3500).hexdigest()
         blocked.mkdir()
@@ -450,11 +450,11 @@ print('{}')
         command = ("python3 -c 'from pathlib import Path; "
                    "[Path(str(i)).write_bytes(bytes([1])*3500) for i in range(420)]'")
         self.sequence(answer(call("shell", {"command": command})), answer(text="review"))
-        self.cli("--name", "batch", "write", code=1)
+        self.cli("run", "--name", "batch", "write", code=1)
         blocked.rmdir()
         # A new managed write must finish the workspace's pending batch first.
         self.sequence(answer(call("edit_file", {"path": "last", "new_str": "ok"})), answer(text="done"))
-        self.cli("--name", "last_edit", "add")
+        self.cli("run", "--name", "last_edit", "add")
         with (objects.parent / "file_journal.jsonl").open() as journal:
             self.assertEqual(sum(1 for _ in journal), 421)
         self.assertFalse(any(objects.parent.glob("file_journal.pending*")))
@@ -477,7 +477,7 @@ print('{}')
                 with (self.root / str(i)).open("wb") as f:
                     f.truncate(8 * 1024 * 1024)
             name = "scan" + str(count)
-            self.cli("--name", name, "write", env={"ASAN_OPTIONS": opts})
+            self.cli("run", "--name", name, "write", env={"ASAN_OPTIONS": opts})
             self.cli("rollback", name)
             self.assertFalse((self.root / "note").exists())
         self.assertLess(peaks[1] - peaks[0], 40 * 1024, peaks)
@@ -488,7 +488,7 @@ print('{}')
             answer(call("shell", {"command": "printf wrote > side.txt; sleep 5", "timeout_sec": 10})),
             answer(text="unreachable"))
         proc = subprocess.Popen(
-            [BIN, "--name", "cancel_attr", "run side effect"],
+            [BIN, "run", "--name", "cancel_attr", "run side effect"],
             cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             self.wait(lambda: (self.root / "side.txt").exists(), timeout=8)

@@ -19,9 +19,9 @@ class Rollback(CLI):
     def test_reusing_name_after_clean_isolates_the_first_turn(self):
         self.sequence(create("old"), answer(text="done"), create("new"), answer(text="done"),
                       create("later"), answer(text="done"))
-        self.cli("--name", "dev", "first")
+        self.cli("run", "--name", "dev", "first")
         self.cli("clean", "dev")
-        self.cli("--name", "dev", "second")
+        self.cli("run", "--name", "dev", "second")
         first, second = self.journal()
         self.assertEqual(first["turn_id"], second["turn_id"])
         self.cli("rollback", "dev")
@@ -61,7 +61,7 @@ class Rollback(CLI):
 
     def test_untagged_history_is_readable_but_not_a_rollback_target(self):
         self.sequence(create("old"), answer(text="done"))
-        self.cli("--name", "dev", "first")
+        self.cli("run", "--name", "dev", "first")
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
         meta = journal.parent / "run/dev.meta.json"
         for path in (journal, meta):
@@ -108,7 +108,7 @@ class Rollback(CLI):
 
     def test_journal_commit_failure_reports_write_and_recovers_once(self):
         self.sequence(create("base"), answer(text="done"), create("late"), answer(text="review"))
-        self.cli("--name", "base", "init")
+        self.cli("run", "--name", "base", "init")
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
         # Reading the offset succeeds, but the append after replacement must fail.
         # macOS can allow O_APPEND on a file already above RLIMIT_FSIZE.
@@ -117,11 +117,11 @@ class Rollback(CLI):
             # A privileged Linux test process can still write read-only files.
             journal.write_bytes(b" " * (512 * 1024) + journal.read_bytes())
             p = subprocess.run(["/bin/sh", "-c", 'trap "" XFSZ; ulimit -f 256 || exit 2; exec "$@"',
-                                "sh", BIN, "--name", "dev", "change"],
+                                "sh", BIN, "run", "--name", "dev", "change"],
                                cwd=self.root, env=self.env, capture_output=True, timeout=10)
             self.assertEqual(p.returncode, 1, p.stderr)
         else:
-            self.cli("--name", "dev", "change", code=1)
+            self.cli("run", "--name", "dev", "change", code=1)
         journal.chmod(0o600)
         self.assertEqual((self.root / "late").read_text(), "late")
         result, = [e["payload"] for e in self.events("dev") if e["type"] == "tool_result"]
@@ -140,7 +140,7 @@ class Rollback(CLI):
 
     def test_recovery_never_repeats_a_write_or_guesses_at_a_conflict(self):
         self.sequence(create("a"), answer(text="done"))
-        self.cli("--name", "dev", "write")
+        self.cli("run", "--name", "dev", "write")
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
         pending = journal.with_name("file_journal.pending")
         path = self.root / "a"
@@ -188,7 +188,7 @@ class Rollback(CLI):
 
     def test_read_only_queries_do_not_wait_for_inner_journal_lock(self):
         self.sequence(create("x"), answer(text="done"))
-        self.cli("--name", "dev", "init")
+        self.cli("run", "--name", "dev", "init")
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
         w = self.window("viewer")
         with journal.open() as fd:
@@ -234,7 +234,7 @@ class Rollback(CLI):
         self.sequence(create("first"), answer(text="saved"), create("scratch"),
                       answer(call("edit_file", {"path": "scratch", "delete": True}, "remove")),
                       answer(text="done"))
-        self.cli("--name", "dev", "save")
+        self.cli("run", "--name", "dev", "save")
         self.cli("resume", "dev", "temporary")
         turn = str(self.journal()[-1]["turn_id"])
         self.assertIn("rolled back 0 files", self.cli("rollback", "dev").stdout)
@@ -246,7 +246,7 @@ class Rollback(CLI):
 
     def test_rollback_resumes_only_unfinished_paths(self):
         self.sequence(create("a"), create("b"), answer(text="done"))
-        self.cli("--name", "dev", "create both")
+        self.cli("run", "--name", "dev", "create both")
         self.cli("rollback", "dev")
         # Restore the exact prefix after the first file was undone. A later
         # external edit to that path must survive retrying the interrupted turn.
@@ -265,7 +265,7 @@ class Rollback(CLI):
     def test_failure_on_second_path_reports_progress_and_can_resume(self):
         (self.root / "z").mkdir()
         self.sequence(create("a"), create("z/b"), answer(text="done"))
-        self.cli("--name", "dev", "create both")
+        self.cli("run", "--name", "dev", "create both")
         directory = self.root / "z"
         directory.chmod(0o500)
         try:
@@ -283,7 +283,7 @@ class Rollback(CLI):
     def test_umask_0077_crlf_patch_and_symlink_pending(self):
         # Under umask 0077, new file mode matches WAL after_mode without conflict.
         self.sequence(create("secret_mode.txt"), answer(text="done"))
-        p = subprocess.run(["/bin/sh", "-c", 'umask 0077; exec "$@"', "sh", BIN, "--name", "um", "make"],
+        p = subprocess.run(["/bin/sh", "-c", 'umask 0077; exec "$@"', "sh", BIN, "run", "--name", "um", "make"],
                            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(p.returncode, 0, p.stderr)
         row = self.journal("um")[0]
@@ -296,7 +296,7 @@ class Rollback(CLI):
             answer(call("read_file", {"path": "win.txt"})),
             answer(call("edit_file", {"path": "win.txt", "old_str": "bar", "new_str": "Xbar\nbaz"})),
             answer(text="ok"))
-        self.cli("--name", "cr", "edit crlf")
+        self.cli("run", "--name", "cr", "edit crlf")
         self.assertEqual(crlf.read_bytes(), b"foo\r\nXbar\r\nbaz\r\n")
         cr_row = self.journal("cr")[0]
         self.assertIn("-bar", cr_row["patch"])
@@ -321,13 +321,13 @@ class Rollback(CLI):
             answer(call("read_file", {"path": "win2.txt"})),
             answer(call("edit_file", {"path": "win2.txt", "old_str": "\n", "new_str": "\nmid\n"})),
             answer(text="ok"))
-        self.cli("--name", "cr2", "edit crlf newline")
+        self.cli("run", "--name", "cr2", "edit crlf newline")
         self.assertEqual(crlf2.read_bytes(), b"alpha\r\nmid\r\nbeta")
 
     def test_journal_view_nonblocking_and_pending_conflict_triage(self):
         import threading
         self.sequence(create("base.txt"), answer(text="done"))
-        self.cli("--name", "dev", "init")
+        self.cli("run", "--name", "dev", "init")
         journal = next(self.home.glob("workspaces/*/file_journal.jsonl"))
         pending = journal.with_name("file_journal.pending")
         jlock = journal.parent / "run/leases/journal.lock"
@@ -397,7 +397,7 @@ class Rollback(CLI):
                       wave("one"), edit("B", "C"), answer(text="first worker"),
                       wave("two"), edit("C", "D"), answer(text="second worker"),
                       answer(text="done"))
-        self.cli("--name", "chief", "first")
+        self.cli("run", "--name", "chief", "first")
         self.cli("resume", "chief", "second")
         turn = str(self.journal("chief")[-1]["turn_id"])
         self.assertEqual(path.read_text(), "D")
@@ -491,7 +491,7 @@ class Rollback(CLI):
                    call("read_file", {"path": ".aws/credentials"}, "p5"),
                    call("edit_file", {"path": "huge.txt", "new_str": "x" * (1024 * 1024 + 10)}, "big")),
             answer(text="checked"))
-        self.cli("--name", "sec", "check boundaries", code=1)
+        self.cli("run", "--name", "sec", "check boundaries", code=1)
         results = [e["payload"] for e in self.events("sec") if e["type"] == "tool_result"]
         for r in results[:5]:
             self.assertEqual(r["status"], "error")

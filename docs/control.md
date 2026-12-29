@@ -23,7 +23,7 @@
 | 全局只读态势总览 | — | `kilncode overview [--port 端口]` |
 | 调度控制 | `/pause [代号]`、`/resume [代号]`、`/abort 代号` | 通过 `rpc` 发送 `control` |
 | 账本与回滚 | `/journal [代号]`（无参默认当前兵团）、`/rollback [轮次]` | `kilncode journal [代号]`（无参查全项目）、`kilncode rollback 代号 [轮次]` |
-| 插件与清理 | `/forge 哈希 插件名`、`/clean [代号]` | `kilncode forge 哈希 插件名`、`kilncode clean [代号]` |
+| 插件与清理 | `/forge 哈希 插件名`、`/clean 代号`、`/clean --all` | `kilncode forge 哈希 插件名`、`kilncode clean 代号`、`kilncode clean --all` |
 
 `/status`、`/corps`、`/boards` 和控制台浏览操作不会唤醒模型。模型可以调用 `corps_list(all=true)` 发现其他项目，`corps_inspect` 获取摘要，`corps_send` 发送协作指令，`board_read` 只读查询公开的无指挥官蜂群看板（`auto` 模式下默认白名单放行，对 L2 执行者完全禁用）。`wait_seconds` 最多等待 60 秒，按消息编号匹配回执。对方未及时回复时保留异步回信。回复和留言不会自动再唤起推理，避免对答循环。回信按原消息编号写入收件箱，即使发件人的控制连接暂时不可用也能投递。写入失败时保留待发内容，在续接时重试。停机后如用新任务替代旧任务，原发送方只会收到中断通知。暂停会中止当前任务并回收执行者，继续只恢复接收新任务。紧急消息立即提醒，需要停止工具时明确使用中止操作。
 
@@ -36,7 +36,7 @@
 - **列表和审批**　指针位于命令或模型选择面板时，滚轮每格移动一项，在首尾停下。按 Enter 确认。审批界面忽略鼠标事件，输入裁决后按 Enter 提交。
 - **只清屏**　空闲时按 Ctrl+L 收起已显示的对话，模型仍然记得上一轮，未发草稿也会保留。此操作不会擦除 Shell 的滚动历史。无全屏时只显示提示。
 - **开始新对话**　单独输入 `/clear` 或 `clear` 后回车。新请求从当前模型和工具配置开始，旧任务、摘要和工具观测不再随请求发出。还未交付给模型的协作留言会保留并提示。若有排队消息，先用 Shift+← 或 Alt+↑ 取回处理。代号、路由、权限、文件和回滚账本不变。两个清屏操作都不调用模型。
-- **查看旧记录**　`/show` 可查看会话事件，`/context 1` 可查看第一个模型请求。Ctrl+R 仍可检索本进程的输入历史。删除离线历史使用不同的 `/clean` 命令。输入 `/cle` 后按 Enter 只补全，核对完整命令后再按 Enter。
+- **查看旧记录**　`/show` 可查看会话事件，`/context 1` 可查看第一个模型请求。Ctrl+R 仍可检索本进程的输入历史。删除指定离线历史用 `/clean 代号`，批量用 `/clean --all`，查看名单之后输入 `yes` 确认。输入 `/cle` 后按 Enter 只补全，核对完整命令后再按 Enter。
 
 - **命令与草稿**　输入 `/` 逐字筛选，↑↓ 移动，Tab 补全，Enter 确认，Esc 收起。清理、退出、回滚和带必填参数的命令用前缀确认时只补全。空行按 `?`，编辑时按 Ctrl+G 查看快捷键。Alt+Enter 换行，长粘贴折叠成行数提示，提交时还原原文。
 - **文件与协作者**　在行首或空白后输入 `@` 加名称片段。←→ 在全部、文件、协作者间切换，↑↓ 选择，Enter 或 Tab 插入，Esc 保留原文。文件只插入相对路径，带空格的路径通常会加引号。补全跳过隐藏项、符号链接和常见构建目录。只有行首的 `@代号 指令` 会触发协作投递。
@@ -124,4 +124,4 @@ kilncode board resume <session_id_1> <session_id_2> --json
 
 需要交互式控制单个或多个普通兵团时，运行 `kilncode ui`，或指定 `--port 8321`。服务只监听 IPv4 环回地址，随机生成访问凭据。网址片段不会发给 HTTP 服务，页面读取后将其移入当前标签页的会话存储并清除网址片段。请使用启动时的完整链接。
 
-控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。服务校验唯一 `Host`、`Origin`、`Sec-Fetch-Site`（仅接受缺省、`same-origin` 或 `none`），所有 API 请求使用常量时间比对 `X-Kiln-Token`。`/api/events` 同时最多允许 16 条并发 SSE 流（超出返回 HTTP `429`），多标签页通过 Web Locks 与 `BroadcastChannel` 共享单条连接以免耗尽浏览器连接或服务端线程。网页还支持 `journal`（按兵团真实工作区路径解析，兼容 `-C` 与相对 `KILNCODE_HOME`，待确认冲突时仍只读返回已提交记录）、`board`、`resume`，以及对历史兵团的 `tail_turns`（`limit` 限 `1..50`）。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程，并将标准错误重定向至 `run/<代号>.stderr.log`（随 `kilncode clean` 一并清理）以便排查启动失败；启动超时会终止并回收子进程组。通过 `-C` 从其他目录启动时，后台进程继承解析后的绝对状态目录。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。单次 CLI 调用也支持显式 `run` 子命令与 `--max-steps N` 步数上限（退出码 `0` 正常、`1` 错误、`3` 五次尝试后停机、`130` 中断）。
+控制台通过 `GET /api/corps` 扫描本机兵团，通过 `GET /api/events` 聚合 UDS 实时事件，通过 `POST /api/corps/<代号>` 发送上述操作。服务校验唯一 `Host`、`Origin`、`Sec-Fetch-Site`（仅接受缺省、`same-origin` 或 `none`），所有 API 请求使用常量时间比对 `X-Kiln-Token`。`/api/events` 同时最多允许 16 条并发 SSE 流（超出返回 HTTP `429`），多标签页通过 Web Locks 与 `BroadcastChannel` 共享单条连接以免耗尽浏览器连接或服务端线程。网页还支持 `journal`（按兵团真实工作区路径解析，兼容 `-C` 与相对 `KILNCODE_HOME`，待确认冲突时仍只读返回已提交记录）、`board`、`resume`，以及对历史兵团的 `tail_turns`（`limit` 限 `1..50`）。`resume` 启动与当前控制台同一个二进制的 `--headless` 进程，并将标准错误重定向至 `run/<代号>.stderr.log`（随 `kilncode clean 代号` 一并清理）以便排查启动失败；启动超时会终止并回收子进程组。通过 `-C` 从其他目录启动时，后台进程继承解析后的绝对状态目录。关闭网页或控制台服务后后台兵团仍在本机运行。用网页「关闭兵团」或 `kilncode rpc ci '{"op":"control","action":"shutdown"}'` 释放它。单次 CLI 调用通过 `kilncode run "任务"`、`kilncode -- "任务"` 或管道输入触发。可用 `--max-steps N` 步数上限（退出码 `0` 正常、`1` 错误、`3` 五次尝试后停机、`130` 中断）。

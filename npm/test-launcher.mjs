@@ -124,9 +124,9 @@ printf 'args:%s\\n' "$*"
   );
   chmodSync(mockBin, 0o755);
 
-  const echoRes = spawnSync(launcher, ["hello", "world"], { encoding: "utf8" });
+  const echoRes = spawnSync(launcher, ["run", "hello", "world"], { encoding: "utf8" });
   assert.equal(echoRes.status, 0, echoRes.stderr);
-  assert.equal(echoRes.stdout.trim(), "args:hello world");
+  assert.equal(echoRes.stdout.trim(), "args:run hello world");
 
   const exitRes = spawnSync(launcher, ["--exit", "42"], { encoding: "utf8" });
   assert.equal(exitRes.status, 42);

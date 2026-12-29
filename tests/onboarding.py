@@ -21,7 +21,7 @@ class FirstRun(CLI):
         before = legacy.read_bytes()
         empty = json.loads(self.cli("models", env={"KILNCODE_API_KEY": KEY}).stdout)
         self.assertEqual(empty, {"routing": {}, "candidates": {"commander": [], "executor": []}})
-        self.assertIn("/provider", self.cli("hello", code=1).stderr)
+        self.assertIn("/provider", self.cli("run", "hello", code=1).stderr)
         self.assertFalse(self.file.exists())
         self.assertEqual(legacy.read_bytes(), before)
         self.assertFalse(self.api.requests)
@@ -54,7 +54,7 @@ roles:
         self.assertEqual(models["executor"]["model"], "123")
         self.assertEqual(models["commander"]["context_limit"], 512000)
         self.assertEqual(models["commander"]["compact_ratio"], 0.7)
-        self.cli("hello")
+        self.cli("run", "hello")
         self.assertEqual(len(self.api.requests), 1)
         path, headers, body = self.api.requests[0]
         self.assertEqual(path, "/v1/responses")

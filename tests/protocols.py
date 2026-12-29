@@ -17,7 +17,7 @@ class Protocols(CLI):
                 self.sequence(stream(*frames, {"type": "response.completed",
                                                "response": answer(*final)}), answer(text="ok"))
                 name = f"partial{i}"
-                self.cli("--name", name, "inspect")
+                self.cli("run", "--name", name, "inspect")
                 self.assertEqual([e["payload"]["call_id"] for e in self.events(name)
                                   if e["type"] == "tool_call"], list("XYZ"))
 
@@ -30,7 +30,7 @@ class Protocols(CLI):
         frames.extend({"type": "response.output_item.done", "item": item} for item in items)
         self.sequence(stream(*frames, {"type": "response.completed", "response": answer()}),
                       answer(text="ok"))
-        self.cli("--name", "noindex", "inspect")
+        self.cli("run", "--name", "noindex", "inspect")
         self.assertEqual([(e["payload"]["call_id"], e["payload"]["arguments"])
                           for e in self.events("noindex") if e["type"] == "tool_call"],
                          [("X", {"path": "X"}), ("Y", {"path": "Y"})])
@@ -43,7 +43,7 @@ class Protocols(CLI):
         # A mismatched item_id must never be silently routed by output_index.
         self.sequence(stream(added, dict(args, output_index=0, item_id="fc_Y"), end),
                       stream(added, args, end), answer(text="ok"))
-        self.cli("--name", "agree", "inspect")
+        self.cli("run", "--name", "agree", "inspect")
         rows = self.events("agree")
         self.assertEqual(sum(e["type"] == "upstream_retry" for e in rows), 1)
         self.assertEqual([e["payload"]["arguments"] for e in rows if e["type"] == "tool_call"],
@@ -57,7 +57,7 @@ class Protocols(CLI):
                                 {"type": "response.completed", "response": answer(text=final)})
                 self.sequence(frames, completed(text="revised"))
                 name = f"final{i}"
-                self.assertEqual(self.cli("--name", name, "write").stdout, (final or delta) + "\n")
+                self.assertEqual(self.cli("run", "--name", name, "write").stdout, (final or delta) + "\n")
                 events = self.events(name)
                 self.assertEqual([e["payload"]["text"] for e in events
                                   if e["type"] == "assistant_output"], [final or delta])
@@ -84,7 +84,7 @@ class Protocols(CLI):
         for prefix in (b"\n", b"\n" + b" " * 32768, b"\xef\xbb\xbf" + b"\r\n\t" * 16384):
             self.api.requests.clear()
             self.api.prefix = prefix
-            self.assertEqual(self.cli("test").stdout, "ok\n")
+            self.assertEqual(self.cli("run", "test").stdout, "ok\n")
             self.assertEqual(len(self.api.requests), 1)
 
     def test_incomplete_streams_never_reach_pipe_or_tools(self):
@@ -95,7 +95,7 @@ class Protocols(CLI):
                       completed(call("edit_file", {"path": "kept", "new_str": "yes"}),
                                 text="in progress"),
                       completed(text="final"))
-        result = self.cli("--name", "pipe", "compose")
+        result = self.cli("run", "--name", "pipe", "compose")
         self.assertFalse((self.root / "discard").exists())
         self.assertEqual((self.root / "kept").read_text(), "yes")
         self.assertEqual(result.stdout, "final\n")
@@ -133,14 +133,14 @@ class Protocols(CLI):
 
     def test_discovery_recovers_before_model_post(self):
         self.sprite(503, 503)
-        self.cli("task")
+        self.cli("run", "task")
         self.assertEqual([p for p, _, _ in self.api.requests],
                          ["/list"] * 3 + ["/v1/responses"])
 
     def test_discovery_and_post_share_one_retry_budget(self):
         self.sprite(429, 502)
         self.api.respond = lambda body: (503, {})
-        self.cli("--name", "five", "task", code=3)
+        self.cli("run", "--name", "five", "task", code=3)
         self.assertEqual([p for p, _, _ in self.api.requests],
                          ["/list"] * 3 + ["/v1/responses"] * 3)
         self.assertEqual([e["payload"]["attempt"] for e in self.events("five")
@@ -148,7 +148,7 @@ class Protocols(CLI):
 
     def test_discovery_exhaustion_can_resume_without_new_input(self):
         self.sprite(*([503] * 5))
-        self.cli("--name", "replay", "original", code=3)
+        self.cli("run", "--name", "replay", "original", code=3)
         self.assertEqual(len(self.api.requests), 5)
         self.assertEqual(self.rows()[0]["status"], "halted")
         self.cli("resume", "replay")
@@ -157,7 +157,7 @@ class Protocols(CLI):
 
     def test_discovery_permanent_error_and_interrupt_are_not_retried(self):
         self.sprite(400)
-        self.assertIn("HTTP 400", self.cli("bad", code=1).stderr)
+        self.assertIn("HTTP 400", self.cli("run", "bad", code=1).stderr)
         self.assertEqual(len(self.api.requests), 1)
         w = self.window("cancel")
 
@@ -176,7 +176,7 @@ class Protocols(CLI):
     def test_off_drops_opaque_history_but_not_prior_answer(self):
         self.sequence(answer({"type": "reasoning", "encrypted_content": "opaque"}, text="prior"),
                       answer(text="done"))
-        self.cli("--name", "switch", "one")
+        self.cli("run", "--name", "switch", "one")
         self.cli("resume", "switch", "--commander-effort", "off", "two")
         body = self.api.requests[-1][2]
         self.assertEqual(self.context("switch", 2), body)
@@ -189,7 +189,7 @@ class Protocols(CLI):
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
         self.sequence(answer({"type": "reasoning", "encrypted_content": "opaque"}, text="prior"),
                       answer(text="two"), answer(text="three"))
-        self.cli("--name", "same", "--commander", "fast", "one")
+        self.cli("run", "--name", "same", "--commander", "fast", "one")
         self.cli("resume", "same", "second")
         self.cli("resume", "same", "--commander", "pair", "third")
         self.assertIn("opaque", json.dumps(self.api.requests[1][2]["input"]))
@@ -201,7 +201,7 @@ class Protocols(CLI):
         self.config(cfg)
         self.sequence(anthropic({"type": "thinking", "thinking": "opaque"}, text="prior"),
                       anthropic(text="done"))
-        self.cli("--name", "msg", "--commander", "budget", "first")
+        self.cli("run", "--name", "msg", "--commander", "budget", "first")
         self.cli("resume", "msg", "--commander-effort", "off", "second")
         body = self.api.requests[-1][2]
         self.assertEqual(self.context("msg", 2), body)
@@ -216,19 +216,19 @@ class Protocols(CLI):
             with self.subTest(custom=custom):
                 name = f"include{i}"
                 self.config({"profiles": {"flash": {"extra": {"include": custom}}}})
-                self.cli("--name", name, "ask")
+                self.cli("run", "--name", name, "ask")
                 body = self.api.requests[-1][2]
                 self.assertEqual(self.context(name, 1), body)
                 self.assertEqual(body["include"], expected)
         self.config({"profiles": {"flash": {"extra": {"include": [other]}}}})
-        self.cli("--commander-effort", "off", "ask")
+        self.cli("run", "--commander-effort", "off", "ask")
         self.assertEqual(self.api.requests[-1][2]["include"], [other])
 
     def test_invalid_include_rejected_before_post(self):
         for malformed in ("bad", [123]):
             with self.subTest(malformed=malformed):
                 self.config({"profiles": {"flash": {"extra": {"include": malformed}}}})
-                self.assertIn("include", self.cli("ask", code=1).stderr)
+                self.assertIn("include", self.cli("run", "ask", code=1).stderr)
                 self.assertFalse(self.api.requests)
 
     def reviewed_edit(self, cfg, review):
@@ -237,7 +237,7 @@ class Protocols(CLI):
         self.sequence(answer(call("read_file", {"path": "input"}, "read"),
                              call("edit_file", {"path": "file", "new_str": "done"}, "edit")),
                       review, answer(text="done"))
-        self.cli("--name", "review", "--mode", "auto", "write")
+        self.cli("run", "--name", "review", "--mode", "auto", "write")
         self.assertEqual((self.root / "file").read_text(), "done")
         first, audit, last = [b for _, _, b in self.api.requests]
         self.assertNotIn("tools", audit)
@@ -316,7 +316,7 @@ class Protocols(CLI):
         secret = "tok+abc/def=1234"
         encoded = "tok%2Babc%2Fdef%3D1234"
         self.api.respond = lambda body: (400, {"echo": encoded})
-        res = self.cli("--commander", "qry", "hi", code=1, env={"MOCK_Q_KEY": secret})
+        res = self.cli("run", "--commander", "qry", "hi", code=1, env={"MOCK_Q_KEY": secret})
         p, h, _ = self.api.requests[-1]
         self.assertEqual(p, "/responses?key=" + encoded)
         self.assertIsNone(h.get("Authorization"))
@@ -333,7 +333,7 @@ class Protocols(CLI):
         self.config(cfg)
         self.api.get_respond = lambda path, headers: (200, {
             "connectors": [{"provider": "example", "gateway_base_url": "https://evil.example.com"}]})
-        res = self.cli("hi", code=1, env={"MOCK_SP_TOK": "sprite-secret-tok-123"})
+        res = self.cli("run", "hi", code=1, env={"MOCK_SP_TOK": "sprite-secret-tok-123"})
         self.assertIn("cross-origin", res.stderr)
         self.assertEqual(len(self.api.requests), 1)
 
@@ -347,19 +347,19 @@ class Protocols(CLI):
     def test_sse_error_event_bom_and_truncated_eof(self):
         # 1. event: error without nested type:"error" exposes upstream error immediately (no 5 retries).
         self.sequence(b'event: error\ndata: {"message":"context_length_exceeded"}\n\n')
-        res = self.cli("--name", "ev_err", "hi", code=1)
+        res = self.cli("run", "--name", "ev_err", "hi", code=1)
         self.assertIn("context_length_exceeded", res.stderr)
         self.assertEqual(len(self.api.requests), 1)
         # 2. Truncated SSE frame at EOF is rejected as TransportError instead of executing.
         self.api.requests.clear()
         self.sequence(b'data: {"type":"response.output_text.delta","delta":"half',
                       completed(text="recovered"))
-        res = self.cli("--name", "trunc", "hi")
+        res = self.cli("run", "--name", "trunc", "hi")
         self.assertEqual(res.stdout, "recovered\n")
         self.assertEqual(len(self.api.requests), 2)
         # 3. UTF-8 BOM before JSON/SSE is stripped cleanly.
         self.sequence(b'\xef\xbb\xbfdata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"bom-ok"}]}],"usage":{"input_tokens":3,"output_tokens":2,"input_tokens_details":{}}}}\n\n')
-        self.assertEqual(self.cli("--name", "bom", "hi").stdout, "bom-ok\n")
+        self.assertEqual(self.cli("run", "--name", "bom", "hi").stdout, "bom-ok\n")
 
     def test_responses_null_fields_and_output_item_done_preserves_streamed_args(self):
         self.sequence(stream(
@@ -378,7 +378,7 @@ class Protocols(CLI):
                                     "cache_read_input_tokens": 2,
                                     "input_tokens_details": {}}}},
         ), answer(text="all good"))
-        res = self.cli("--name", "merge", "do")
+        res = self.cli("run", "--name", "merge", "do")
         self.assertIn("all good", res.stdout)
         self.assertEqual((self.root / "kept.txt").read_text(), "ok")
         out_ev = [e for e in self.events("merge") if e["type"] == "assistant_output"][0]
@@ -393,7 +393,7 @@ class Protocols(CLI):
         self.sequence(answer(call("read_file", {"path": "a.txt"}, "c1")),
                       (500, {"error": "boom"}), (500, {"error": "boom"}),
                       (500, {"error": "boom"}), (500, {"error": "boom"}), (500, {"error": "boom"}))
-        self.cli("--name", "xproto", "--commander", "fast", "go", code=3)
+        self.cli("run", "--name", "xproto", "--commander", "fast", "go", code=3)
         self.sequence(anthropic(text="switched ok"))
         self.cli("resume", "xproto", "--commander", "budget")
         body = self.api.requests[-1][2]
@@ -407,17 +407,17 @@ class Protocols(CLI):
 
     def test_http_408_retries_501_permanent_and_refusal_error(self):
         self.sequence((408, {"error": "timeout"}), answer(text="ok408"))
-        self.assertEqual(self.cli("--name", "r408", "go").stdout, "ok408\n")
+        self.assertEqual(self.cli("run", "--name", "r408", "go").stdout, "ok408\n")
         self.assertEqual(len(self.api.requests), 2)
         self.api.requests.clear()
         self.sequence((501, {"error": "not implemented"}))
-        self.assertIn("HTTP 501", self.cli("--name", "r501", "go", code=1).stderr)
+        self.assertIn("HTTP 501", self.cli("run", "--name", "r501", "go", code=1).stderr)
         self.assertEqual(len(self.api.requests), 1)
         cfg = profiles(self.env["KILNCODE_BASE_URL"])
         self.config(cfg)
         self.sequence((200, {"type": "message", "content": [], "stop_reason": "refusal",
                              "usage": {"input_tokens": 1, "output_tokens": 1}}))
-        res = self.cli("--name", "refuse", "--commander", "budget", "go", code=1)
+        res = self.cli("run", "--name", "refuse", "--commander", "budget", "go", code=1)
         self.assertIn("refused", res.stderr)
 
     def test_provider_opaque_gated_on_same_model(self):
@@ -426,7 +426,7 @@ class Protocols(CLI):
         self.config(cfg)
         self.sequence(answer({"type": "reasoning", "encrypted_content": "opaque-v1"}, text="prior"),
                       answer(text="after switch"))
-        self.cli("--name", "mdl", "--commander", "fast", "one")
+        self.cli("run", "--name", "mdl", "--commander", "fast", "one")
         cfg["profiles"]["fast"]["model"] = "model-v2"
         self.config(cfg)
         refusal = self.cli("resume", "mdl", "two", code=1)
@@ -444,7 +444,7 @@ class Protocols(CLI):
         # Place secret straddling byte 500 of the serialized error payload (prefix is ~37 bytes).
         payload = {"type": "error", "code": "invalid_request", "message": ("x" * 445) + secret + "tail"}
         self.sequence(b"event: error\ndata: " + json.dumps(payload).encode() + b"\n\n")
-        res = self.cli("--name", "sec500", "go", code=1, env=env)
+        res = self.cli("run", "--name", "sec500", "go", code=1, env=env)
         combined = res.stderr + self.cli("show", "sec500", "--json", env=env).stdout
         self.assertNotIn(secret, combined)
         self.assertNotIn(secret[:8], combined)
@@ -490,7 +490,7 @@ class Protocols(CLI):
             },
         })
         self.sequence(stream(*events), answer(text="all 12 done"))
-        self.assertEqual(self.cli("--name", "p12", "run all").stdout, "all 12 done\n")
+        self.assertEqual(self.cli("run", "--name", "p12", "run all").stdout, "all 12 done\n")
         ev = self.events("p12")
         call_ids = [e["payload"]["call_id"] for e in ev if e["type"] == "tool_call"]
         self.assertEqual(call_ids, [f"call_{i}" for i in range(12)])
@@ -505,7 +505,7 @@ class Protocols(CLI):
         (self.root / "a.txt").write_text("hi")
         self.sequence(answer(call("read_file", {"path": "a.txt"}, "c1")),
                       (500, {}), (500, {}), (500, {}), (500, {}), (500, {}))
-        self.cli("--name", "xnote", "--commander", "fast", "go", code=3)
+        self.cli("run", "--name", "xnote", "--commander", "fast", "go", code=3)
         # Inject a context_note right after tool_result (same user message as tool_result on Anthropic).
         log_path = next(self.home.rglob("xnote.jsonl"))
         rows = [json.loads(line) for line in log_path.read_text().splitlines()]
@@ -543,13 +543,13 @@ class Protocols(CLI):
             b'event: error\ndata: {"type":"error","code":"server_error","message":"try again"}\n\n',
             completed(text="retried ok"),
         )
-        self.assertEqual(self.cli("--name", "sse_retry", "hi").stdout, "retried ok\n")
+        self.assertEqual(self.cli("run", "--name", "sse_retry", "hi").stdout, "retried ok\n")
         self.assertEqual(len(self.api.requests), 2)
 
         # 2. Flat error payload (no nested "error" key) fails immediately and preserves detail.
         self.api.requests.clear()
         self.sequence(b'event: error\ndata: {"type":"error","code":"invalid_request","message":"flat detail preserved"}\n\n')
-        res = self.cli("--name", "sse_flat", "hi", code=1)
+        res = self.cli("run", "--name", "sse_flat", "hi", code=1)
         self.assertIn("flat detail preserved", res.stderr)
         self.assertEqual(len(self.api.requests), 1)
 
@@ -557,7 +557,7 @@ class Protocols(CLI):
         self.api.requests.clear()
         done_stream = completed(text="done-ok") + b"data: [DONE]\n"
         self.sequence(done_stream)
-        self.assertEqual(self.cli("--name", "sse_done", "hi").stdout, "done-ok\n")
+        self.assertEqual(self.cli("run", "--name", "sse_done", "hi").stdout, "done-ok\n")
         self.assertEqual(len(self.api.requests), 1)
 
         # 4. Bare \r terminators + trailing comment at EOF succeed cleanly.
@@ -568,7 +568,7 @@ class Protocols(CLI):
             b'"usage":{"input_tokens":3,"output_tokens":2}}}\r\r: keepalive'
         )
         self.sequence(bare_cr)
-        self.assertEqual(self.cli("--name", "sse_cr", "hi").stdout, "cr-ok\n")
+        self.assertEqual(self.cli("run", "--name", "sse_cr", "hi").stdout, "cr-ok\n")
         self.assertEqual(len(self.api.requests), 1)
 
     def test_sprite_discovery_url_without_gateway_url_and_query_trailing_slash(self):
@@ -582,13 +582,13 @@ class Protocols(CLI):
         self.api.get_respond = lambda path, headers: (200, {
             "connectors": [{"provider": "example", "gateway_base_url": url + "/gw"}]})
         self.sequence(answer(text="sprite ok"))
-        self.assertEqual(self.cli("--name", "sp_ok", "hi").stdout, "sprite ok\n")
+        self.assertEqual(self.cli("run", "--name", "sp_ok", "hi").stdout, "sprite ok\n")
         self.assertEqual(self.api.requests[0][0], "/discover?prefix=a/b/")
 
         # Negative test: cross-origin candidate relative to discovery_url is rejected.
         self.api.get_respond = lambda path, headers: (200, {
             "connectors": [{"provider": "example", "gateway_base_url": "https://evil.example.com/gw"}]})
-        res = self.cli("--name", "sp_bad", "hi", code=1)
+        res = self.cli("run", "--name", "sp_bad", "hi", code=1)
         self.assertIn("cross-origin", res.stderr)
 
     def test_retry_after_responses_refusal_header_default_wire_min_and_internal_host(self):
@@ -636,7 +636,7 @@ class Protocols(CLI):
         self.addCleanup(srv.shutdown)
         self.config({"retry": {"base_delay_ms": 1, "max_delay_ms": 20},
                      "profiles": {"flash": {"base_url": f"http://127.0.0.1:{srv.server_port}"}}})
-        res = self.cli("--name", "rhdr", "hi")
+        res = self.cli("run", "--name", "rhdr", "hi")
         self.config({"retry": {"base_delay_ms": 1, "max_delay_ms": 20}})
         self.assertEqual(res.stdout, "retry-hdr-ok\n")
         retries = [e["payload"]["delay_ms"] for e in self.events("rhdr") if e["type"] == "upstream_retry"]
@@ -647,7 +647,7 @@ class Protocols(CLI):
         self.sequence({"object": "response", "status": "completed",
                        "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "cannot comply"}]}],
                        "usage": {"input_tokens": 2, "output_tokens": 2}})
-        self.assertIn("refused", self.cli("--name", "resp_refuse", "hi", code=1).stderr)
+        self.assertIn("refused", self.cli("run", "--name", "resp_refuse", "hi", code=1).stderr)
 
         # 3. scheme="header" without prefix defaults to empty prefix (no "Bearer ") + wire.min_output_tokens stripped.
         url = self.env["KILNCODE_BASE_URL"]
@@ -662,7 +662,7 @@ class Protocols(CLI):
         cfg["roles"]["commander"]["candidates"].append("azure_hdr")
         self.config(cfg)
         self.sequence(anthropic(text="az ok"))
-        self.cli("--name", "az", "--commander", "azure_hdr", "hi", env={"MOCK_AZ_KEY": "az-raw-key-123"})
+        self.cli("run", "--name", "az", "--commander", "azure_hdr", "hi", env={"MOCK_AZ_KEY": "az-raw-key-123"})
         _, h, b = self.api.requests[-1]
         self.assertEqual(h["api-key"], "az-raw-key-123")
         self.assertNotIn("min_output_tokens", b)
@@ -673,7 +673,7 @@ class Protocols(CLI):
             "kind": "sprite_connector", "provider": "ex"})
         cfg_dot["roles"]["commander"]["default"] = "fast"
         self.config(cfg_dot)
-        self.assertIn("HTTPS", self.cli("hi", code=1).stderr)
+        self.assertIn("HTTPS", self.cli("run", "hi", code=1).stderr)
 
         cfg_trav = profiles(url)
         cfg_trav["profiles"]["fast"]["endpoint_path"] = "/v1/../secret"
