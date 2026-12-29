@@ -201,8 +201,15 @@ void SessionScreen::follow(std::string_view prompt) {
                   : std::string::npos;
 }
 
+void SessionScreen::restore_session_input() const {
+    if (!suspended) tcsetattr(STDIN_FILENO, TCSANOW, &session_mode);
+}
+
 void SessionScreen::toggle_details() {
     details_ = !details_;
+    // The reader can span a tool, a model request and the next prompt.
+    // Ctrl+C belongs to it even between the editor's raw-input scopes.
+    session_mode.c_cc[VINTR] = details_ ? _POSIX_VDISABLE : shell_mode.c_cc[VINTR];
     if (details_) detail_top_ = 0;
     dirty_ = true;
     invalidated = 1;

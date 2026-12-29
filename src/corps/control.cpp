@@ -1191,31 +1191,8 @@ bool Corps::command(const std::string& line) {
         if (raw_rows.empty()) {
             std::cout << "没有无指挥官蜂群看板。\n";
         } else {
-            for (const auto& row : raw_rows) {
-                auto b = sanitize_swarm_public(row, &cfg_, 5, /*include_pending_ids=*/false);
-                const auto state = b.value("state", "open");
-                const auto status = b.value("status", state);
-                const bool active = b.value("active", false);
-                const auto& ctrl = b.at("controller");
-                std::cout << (active ? "● " : "○ ") << printable(b.value("name", "")) << "  ("
-                          << printable(b.value("session_id", "")) << ")  " << printable(state);
-                if (status != state) std::cout << "/" << printable(status);
-                std::cout << "  " << printable(b.value("permission_mode", "full"));
-                if (ctrl.value("taken_over", false))
-                    std::cout << "  controller=" << printable(ctrl.value("owner", ""));
-                if (!b.value("executor_model", "").empty())
-                    std::cout << "  exec=" << printable(b.value("executor_model", ""));
-                std::cout << "  " << printable(one_line(b.value("root", ""), 160)) << "\n";
-                if (!b.value("goal", "").empty())
-                    std::cout << "  goal: " << printable(one_line(b.value("goal", ""), 200))
-                              << "\n";
-                for (const auto& r : b.value("reports", Json::array())) {
-                    std::cout << "  ↳ [" << (r.value("ok", false) ? "ok" : "fail") << "] "
-                              << printable(r.value("name", "")) << " ("
-                              << printable(r.value("unit_id", ""))
-                              << "): " << printable(one_line(r.value("summary", ""), 160)) << "\n";
-                }
-            }
+            for (const auto& row : raw_rows)
+                print_board_line(sanitize_swarm_public(row, &cfg_, 5, /*include_pending_ids=*/false));
         }
     } else if (cmd == "/corps" || cmd == "/board") {
         if (cmd == "/corps") show_status(discover(cfg_.paths, next_word(input) == "--all"), false);

@@ -318,30 +318,6 @@ std::set<uint64_t> reconcile_board_workers(Json& meta, Log& log, const Settings&
     return waves;
 }
 
-std::string build_progress_summary(const Json& raw) {
-    const auto state = raw.value("board_state", "open");
-    const auto status = raw.value("status", state);
-    const auto active = raw.contains("active_units") && raw.at("active_units").is_array()
-                            ? raw.at("active_units").size()
-                            : size_t{};
-    size_t ok_count = 0, fail_count = 0;
-    if (raw.contains("reports") && raw.at("reports").is_array()) {
-        for (const auto& r : raw.at("reports")) {
-            if (r.is_object() && r.value("ok", false))
-                ++ok_count;
-            else
-                ++fail_count;
-        }
-    }
-    const auto controller = raw.value("controller", "");
-    std::string out = status;
-    if (!controller.empty()) out += " · controller=" + controller;
-    if (active) out += " · active=" + std::to_string(active);
-    if (ok_count || fail_count)
-        out += " · done=" + std::to_string(ok_count) + " failed=" + std::to_string(fail_count);
-    return one_line(out, 300);
-}
-
 std::unique_ptr<Settings> make_scrubber(const Paths& base_paths, const std::string& root) {
     try {
         if (!root.empty() && fs::is_directory(root)) return std::make_unique<Settings>(Paths(root));
@@ -359,31 +335,50 @@ void print_lease_hint() {
                  "结束接管用 kilncode board complete。\n";
 }
 
+} // namespace
+
 void print_board_line(const Json& b) {
-    const auto state = b.value("state", "open");
-    const auto status = b.value("status", state);
-    const bool active = b.value("active", false);
+    auto label = [](const std::string& status) -> std::string {
+        static const std::map<std::string, std::string> labels = {
+            {"open", "待接管"}, {"claimed", "已接管"}, {"closed", "已关闭"},
+            {"stopped", "已停止"}, {"assigned", "排队中"}, {"running", "执行中"},
+            {"thinking", "推理中"}, {"tool_running", "调用工具"}, {"awaiting_approval", "待审批"},
+            {"interrupted", "已中断"}, {"not_started", "未启动"}, {"done", "完成"}, {"error", "失败"}};
+        auto it = labels.find(status);
+        return it == labels.end() ? printable(status) : it->second;
+    };
     const auto& ctrl = b.at("controller");
-    std::cout << (active ? "● " : "○ ") << printable(b.value("name", "")) << "  ("
-              << printable(b.value("session_id", "")) << ")  " << printable(state);
-    if (status != state) std::cout << "/" << printable(status);
-    std::cout << "  " << printable(b.value("permission_mode", "full"));
+    std::cout << (b.value("active", false) ? "● " : "○ ") << printable(b.value("name", ""))
+              << "  ·  " << label(b.value("status", "open")) << "  ·  "
+              << printable(b.value("permission_mode", "full"));
     if (ctrl.value("taken_over", false))
-        std::cout << "  controller=" << printable(ctrl.value("owner", ""));
+        std::cout << "  ·  主控 " << printable(ctrl.value("owner", ""));
     if (!b.value("executor_model", "").empty())
-        std::cout << "  exec=" << printable(b.value("executor_model", ""));
-    std::cout << "  " << printable(one_line(b.value("root", ""), 160)) << "\n";
+        std::cout << "  ·  " << printable(b.value("executor_model", ""));
+    std::cout << "\n  " << printable(b.value("session_id", "")) << "  "
+              << one_line(b.value("root", ""), 160) << "\n";
     if (!b.value("goal", "").empty())
-        std::cout << "  goal: " << printable(one_line(b.value("goal", ""), 200)) << "\n";
-    if (b.contains("reports") && b.at("reports").is_array() && !b.at("reports").empty()) {
-        for (const auto& r : b.at("reports")) {
-            std::cout << "  ↳ [" << (r.value("ok", false) ? "ok" : "fail") << "] "
-                      << printable(r.value("name", "")) << " (" << printable(r.value("unit_id", ""))
-                      << "): " << printable(one_line(r.value("summary", ""), 160)) << "\n";
-        }
+        std::cout << "  " << one_line(b.value("goal", ""), 200) << "\n";
+    std::cout << "  执行中 " << b.at("active_workers") << "  ·  排队 " << b.at("queued_workers")
+              << "  ·  已完成 " << b.at("completed_workers") << "  ·  失败 " << b.at("failed_workers")
+              << "\n";
+    for (const auto& u : b.at("active_units")) {
+        std::cout << "  → 第 " << u.at("wave_index") << " 波  执行者 " << printable(u.value("name", ""))
+                  << "  ·  " << label(u.value("status", "assigned"));
+        if (!u.value("tool", "").empty())
+            std::cout << "  ·  " << printable(u.value("tool", "")) << "  "
+                      << one_line(u.value("path", ""), 160);
+        std::cout << "\n    " << one_line(u.value("task", ""), 200) << "\n";
+    }
+    for (const auto& r : b.at("reports")) {
+        std::cout << (r.value("ok", false) ? "  ✓ " : "  × ") << "第 " << r.at("wave_index")
+                  << " 波  " << printable(r.value("name", "")) << "  ·  "
+                  << label(r.value("status", "done")) << "  "
+                  << one_line(r.value("summary", ""), 160) << "\n";
     }
 }
 
+namespace {
 class SwarmBoardRunner final : public WaveHost {
     Settings cfg_;
     std::string session_id_, name_;
@@ -918,7 +913,7 @@ Json apply_resume(PreparedResume& plan, const std::string& task) {
 
 } // namespace
 
-Json discover_swarms(const Paths& paths, bool all, bool reap) {
+Json discover_swarms(const Paths& paths, bool all, bool reap, size_t* omitted) {
     Json rows = Json::array();
     auto root = paths.home / "workspaces";
     std::error_code ec;
@@ -956,8 +951,10 @@ Json discover_swarms(const Paths& paths, bool all, bool reap) {
                         row.value("kind", "") != "swarm_board" ||
                         !row.contains("session_id") || !row.at("session_id").is_string() ||
                         row.at("session_id").get<std::string>() !=
-                            file.path().stem().stem().string())
+                            file.path().stem().stem().string()) {
+                        if (omitted) ++*omitted;
                         continue;
+                    }
                     const bool was_online = row.value("online", false);
                     const bool live = board_alive(row, swarms, reap);
                     row["online"] = live;
@@ -981,6 +978,7 @@ Json discover_swarms(const Paths& paths, bool all, bool reap) {
                     row["_space"] = work.path().string();
                     rows.push_back(std::move(row));
                 } catch (const std::exception&) {
+                    if (omitted) ++*omitted;
                     continue;
                 }
             }
@@ -989,8 +987,9 @@ Json discover_swarms(const Paths& paths, bool all, bool reap) {
         }
     }
     std::sort(rows.begin(), rows.end(), [](const Json& a, const Json& b) {
-        auto ta = a.value("created_ms", int64_t{});
-        auto tb = b.value("created_ms", int64_t{});
+        // A malformed timestamp must not abort sorting the other boards.
+        auto ta = a.value("created_ms", Json(0));
+        auto tb = b.value("created_ms", Json(0));
         if (ta != tb) return ta < tb;
         return a.at("session_id") < b.at("session_id");
     });
@@ -1047,14 +1046,17 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
         for (const auto& u : raw.at("active_units")) {
             if (!u.is_object()) continue;
             const auto ust = u.value("status", "assigned");
-            if (ust != "done" && ust != "error" && ust != "interrupted" && ust != "not_started")
-                ++active_workers;
+            if (unit_finished(ust)) continue;
+            const bool started = u.value("started", false);
+            if (started) ++active_workers;
             active_units.push_back(
                 {{"unit_id", u.value("actor", "")},
                  {"name", clean_str(u.value("name", ""))},
                  {"wave_index", u.value("wave_index", uint64_t{})},
                  {"status", ust},
-                 {"started", u.value("started", false)},
+                 {"role", "executor"},
+                 {"started", started},
+                 {"active", started},
                  {"model", clean_str(u.value("model", u.value("profile", "")))},
                  {"reasoning_level", u.value("reasoning_level", Json(nullptr))},
                  {"tool", clean_str(u.value("tool", ""))},
@@ -1062,6 +1064,10 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
                  {"task", one_line(clean_str(u.value("task", "")), 240)}});
         }
     }
+
+    const auto queued_workers = active_units.size() - active_workers;
+    std::stable_partition(active_units.begin(), active_units.end(),
+                          [](const Json& unit) { return unit.at("started").get<bool>(); });
 
     size_t completed_workers = 0;
     size_t failed_workers = 0;
@@ -1142,6 +1148,14 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
         }
     }
 
+    std::string progress = status;
+    if (!owner.empty()) progress += " · controller=" + owner;
+    if (active_workers || queued_workers) progress += " · active=" + std::to_string(active_workers);
+    if (queued_workers) progress += " · queued=" + std::to_string(queued_workers);
+    if (completed_workers || failed_workers)
+        progress += " · done=" + std::to_string(completed_workers) +
+                    " failed=" + std::to_string(failed_workers);
+
     Json out = {{"session_id", raw.value("session_id", "")},
                 {"name", clean_str(raw.value("name", ""))},
                 {"root", clean_str(raw.value("root", ""))},
@@ -1160,13 +1174,14 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
                  raw.value("approval_timeout_sec", kDefaultApprovalTimeoutSec)},
                 {"wave", raw.value("wave", uint64_t{})},
                 {"active_workers", active_workers},
+                {"queued_workers", queued_workers},
                 {"completed_workers", completed_workers},
                 {"failed_workers", failed_workers},
                 {"changes_count", changes_count},
                 {"changes", std::move(changes)},
                 {"goal", clip(clean_str(raw.value("task", "")), 300)},
                 {"label", clean_str(raw.value("label", ""))},
-                {"progress_summary", clean_str(build_progress_summary(raw))},
+                {"progress_summary", one_line(clean_str(progress), 300)},
                 {"active_units", std::move(active_units)},
                 {"pending_approvals_count", pending_count},
                 {"reports", std::move(reports)},

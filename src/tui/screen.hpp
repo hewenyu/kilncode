@@ -78,6 +78,7 @@ class SessionScreen final : private std::streambuf {
     void start_tool(const std::string& name, const std::string& target);
     void finish_tool(const std::string& name, const std::string& target, const Json& result);
     void toggle_details();
+    void restore_session_input() const;
     bool details_open() const { return details_; }
     void editing(bool value) { editing_ = value; }
     bool changed() const { return dirty_; }

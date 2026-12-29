@@ -97,6 +97,7 @@ const CORPS_LABELS = {
   paused: "已暂停",
   halted: "已停机",
   assigned: "已派发",
+  running: "执行中",
   awaiting_approval: "待审批",
   done: "已完成",
   offline: "已离线",
@@ -138,7 +139,8 @@ let lastData = null;
 let lastRevision = -1;
 let lastGeneratedMs = 0;
 let lastRenderedSig = "";
-let refreshSeq = 0;
+let refreshPending = null;
+let lastReceived = 0;
 let filterMode = "all";
 let activeOnly = false;
 let searchQuery = "";
@@ -160,6 +162,9 @@ function updateConnectionBadge() {
   if (authFailed) {
     liveEl.className = "state error";
     textEl.textContent = "凭据失效";
+  } else if (lastData && (!httpOnline || Date.now() - lastReceived > 8000)) {
+    liveEl.className = "state waiting";
+    textEl.textContent = "同步延迟";
   } else if (sseOnline) {
     liveEl.className = "state running";
     textEl.textContent = "实时推送";
@@ -292,6 +297,7 @@ function normalizeOverview(raw) {
     generated_ms: Number(raw?.generated_ms || Date.now()),
     revision: raw?.revision != null ? Number(raw.revision) : null,
     summary: {
+      omitted_records: Number(rawSummary.omitted_records || 0),
       active_corps,
       total_corps,
       active_swarms,
@@ -405,6 +411,51 @@ function makeTag(className, iconName, text, titleText) {
   return tag;
 }
 
+function appendUnits(card, source, units, title) {
+  if (!Array.isArray(units)) return;
+  if (units.length > 0) {
+    const unitsBox = el("div", "units-box");
+    const uHead = el("div", "units-head");
+    uHead.appendChild(el("span", null, title));
+    uHead.appendChild(el("span", "mono", fmt(source.active_workers) + " / " + fmt(source.max_concurrent_units || 0) + " 活跃"));
+    unitsBox.appendChild(uHead);
+
+    const uList = el("div", "units-list");
+    for (const u of units) {
+      const uCard = el("div", "unit-card");
+      if (u.unit_id) uCard.title = u.unit_id;
+      const uTop = el("div", "unit-top");
+      uTop.appendChild(el("span", "unit-name", u?.name || "unit"));
+      const uStatus = u?.status || "assigned";
+      uTop.appendChild(makeStateChip(CORPS_LABELS[uStatus] || uStatus, corpsTone(uStatus)));
+      uCard.appendChild(uTop);
+
+      const info = [u.wave_index ? "第 " + fmt(u.wave_index) + " 波" : "", u.model].filter(Boolean);
+      if (info.length) uCard.appendChild(el("div", "unit-meta", info.join(" · ")));
+      const toolPart = [u?.tool, u?.path].filter(Boolean).join(" · ");
+      if (toolPart) {
+        const tEl = el("div", "unit-tool", toolPart);
+        tEl.title = toolPart;
+        uCard.appendChild(tEl);
+      }
+      if (u?.task || u?.summary) {
+        uCard.appendChild(el("div", "unit-task", u.summary || u.task));
+      }
+      uList.appendChild(uCard);
+    }
+    unitsBox.appendChild(uList);
+    if (source.units_omitted)
+      unitsBox.appendChild(el("p", "unit-meta", "另有 " + fmt(source.units_omitted) + " 条历史记录未显示"));
+    card.appendChild(unitsBox);
+  }
+}
+
+function unitSearch(units) {
+  return Array.isArray(units)
+    ? units.map(u => [u?.unit_id, u?.name, u?.task, u?.tool, u?.path, u?.model, u?.summary].join(" ")).join(" ")
+    : "";
+}
+
 function buildSwarmCard(s, coexistingRoots) {
   const state = String(s.state || "closed");
   const card = el("article", "board-card swarm-card is-" + state);
@@ -458,8 +509,10 @@ function buildSwarmCard(s, coexistingRoots) {
 
   const goalBlock = el("div", "goal-block");
   goalBlock.appendChild(el("p", "goal-text", s.goal || "暂未设置任务目标"));
-  if (s.progress_summary) {
-    goalBlock.appendChild(el("p", "progress-line", s.progress_summary));
+  if (s.wave) {
+    const progress = "第 " + fmt(s.wave) + " 波  ·  执行中 " + fmt(s.active_workers) +
+      "  ·  已完成 " + fmt(s.completed_workers) + "  ·  失败 " + fmt(s.failed_workers);
+    goalBlock.appendChild(el("p", "progress-line", progress));
   }
   card.appendChild(goalBlock);
 
@@ -471,6 +524,8 @@ function buildSwarmCard(s, coexistingRoots) {
     card.appendChild(notice);
   }
 
+  appendUnits(card, s, s.active_units, "当前成员" +
+    (s.queued_workers ? " · " + fmt(s.queued_workers) + " 等待中" : ""));
   const reports = Array.isArray(s.reports) ? s.reports : [];
   if (reports.length > 0) {
     const sid = String(s.session_id || "");
@@ -645,38 +700,7 @@ function buildCorpsCard(c, summary, coexistingRoots) {
     card.appendChild(notice);
   }
 
-  const units = Array.isArray(c.units) ? c.units : [];
-  if (units.length > 0) {
-    const unitsBox = el("div", "units-box");
-    const uHead = el("div", "units-head");
-    uHead.appendChild(el("span", null, (c.wave ? "第 " + fmt(c.wave) + " 波执行者" : "活跃波次成员")));
-    uHead.appendChild(el("span", "mono", fmt(c.active_workers) + " / " + fmt(c.max_concurrent_units || 0) + " 活跃"));
-    unitsBox.appendChild(uHead);
-
-    const uList = el("div", "units-list");
-    for (const u of units) {
-      const uCard = el("div", "unit-card");
-      const uTop = el("div", "unit-top");
-      uTop.appendChild(el("span", "unit-name", u?.name || "unit"));
-      const uStatus = u?.status || "assigned";
-      uTop.appendChild(makeStateChip(CORPS_LABELS[uStatus] || uStatus, corpsTone(uStatus)));
-      uCard.appendChild(uTop);
-
-      if (u?.model) uCard.appendChild(el("div", "unit-meta", u.model));
-      const toolPart = [u?.tool, u?.path].filter(Boolean).join(" · ");
-      if (toolPart) {
-        const tEl = el("div", "unit-tool", toolPart);
-        tEl.title = toolPart;
-        uCard.appendChild(tEl);
-      }
-      if (u?.task || u?.summary) {
-        uCard.appendChild(el("div", "unit-task", u.summary || u.task));
-      }
-      uList.appendChild(uCard);
-    }
-    unitsBox.appendChild(uList);
-    card.appendChild(unitsBox);
-  }
+  appendUnits(card, c, c.units, "执行者与历史波次");
 
   const stats = el("div", "stats-row");
   const statItems = el("div", "stats-items");
@@ -757,7 +781,7 @@ function render(force = false) {
           : "";
         return matchesSearch([
           s.name, s.session_id, s.root, s.goal, s.progress_summary,
-          s.executor_model, s.controller?.owner, s.state, reportText,
+          s.executor_model, s.controller?.owner, s.state, reportText, unitSearch(s.active_units),
         ], q);
       })
       .sort((a, b) => Number(isSwarmActive(b)) - Number(isSwarmActive(a)) || Number(b.updated_ms || 0) - Number(a.updated_ms || 0));
@@ -779,12 +803,9 @@ function render(force = false) {
       .filter((c) => {
         if (filterMode === "multi-corps" && !isCorpsMulti(c, data.summary)) return false;
         if (activeOnly && !c.online) return false;
-        const unitText = Array.isArray(c.units)
-          ? c.units.map((u) => [u?.name, u?.task, u?.tool, u?.path, u?.model].join(" ")).join(" ")
-          : "";
         return matchesSearch([
           c.corps_id, c.session_id, c.label, c.root, c.task, c.summary,
-          c.commander_model, c.executor_model, c.status, unitText,
+          c.commander_model, c.executor_model, c.status, unitSearch(c.units),
         ], q);
       })
       .sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)) || Number(b.updated_ms || 0) - Number(a.updated_ms || 0));
@@ -804,15 +825,20 @@ function render(force = false) {
   }
 }
 
-function applyOverview(raw, fromPoll) {
+function applyOverview(raw) {
   const next = normalizeOverview(raw);
-  if (!fromPoll && lastData) {
-    if (next.revision != null && lastRevision >= 0 && next.revision < lastRevision) return;
-    if (next.revision == null && next.generated_ms < lastGeneratedMs) return;
+  if (lastData) {
+    if (next.revision != null && next.revision < lastRevision) return;
+    if ((next.revision == null || next.revision === lastRevision) && next.generated_ms < lastGeneratedMs) return;
   }
-  if (next.revision != null) lastRevision = fromPoll ? next.revision : Math.max(lastRevision, next.revision);
-  lastGeneratedMs = fromPoll ? next.generated_ms : Math.max(lastGeneratedMs, next.generated_ms);
+  if (next.revision != null) lastRevision = next.revision;
+  lastGeneratedMs = next.generated_ms;
+  lastReceived = Date.now();
   lastData = next;
+  httpOnline = true;
+  const skipped = next.summary.omitted_records;
+  showBanner(skipped ? "已跳过 " + fmt(skipped) + " 条异常记录，其余会话正常显示。" : "");
+  updateConnectionBadge();
 
   // Prune stale expanded state for removed swarm sessions (F-54 state hygiene).
   const liveSwarmIds = new Set(next.swarms.map((s) => String(s?.session_id || "")));
@@ -824,6 +850,7 @@ function applyOverview(raw, fromPoll) {
 
 async function fetchOverview() {
   const res = await fetch("/api/overview", {
+    signal: AbortSignal.timeout(15000),
     method: "GET",
     headers: {"X-Kiln-Token": token || ""},
   });
@@ -838,39 +865,27 @@ async function fetchOverview() {
   return json;
 }
 
-async function refresh() {
-  if (authFailed) return;
-  const seq = ++refreshSeq;
-  try {
-    const raw = await fetchOverview();
-    if (seq !== refreshSeq || authFailed) return;
-    httpOnline = true;
-    showBanner("");
-    updateConnectionBadge();
-    applyOverview(raw, true);
-  } catch (err) {
-    if (seq !== refreshSeq) return;
+function refresh() {
+  if (authFailed || refreshPending) return refreshPending;
+  const before = lastData;
+  refreshPending = fetchOverview().then(raw => {
+    if (!authFailed) applyOverview(raw);
+  }).catch(err => {
+    if (authFailed || lastData !== before) return;
     httpOnline = false;
     updateConnectionBadge();
     showBanner(err.message || "无法连接本机只读总览服务");
-  }
+  }).finally(() => {
+    refreshPending = null;
+  });
+  return refreshPending;
 }
 
 function handleEvent(msg) {
   if (!msg || typeof msg !== "object" || authFailed) return;
-  if (msg.snapshot && typeof msg.snapshot === "object" &&
-      (Array.isArray(msg.snapshot.corps) || Array.isArray(msg.snapshot.swarms))) {
-    httpOnline = true;
-    showBanner("");
-    updateConnectionBadge();
-    applyOverview(msg.snapshot, false);
-    return;
-  }
-  if (msg.summary && (Array.isArray(msg.corps) || Array.isArray(msg.swarms))) {
-    httpOnline = true;
-    showBanner("");
-    updateConnectionBadge();
-    applyOverview(msg, false);
+  const data = msg.snapshot || msg;
+  if (Array.isArray(data.corps) || Array.isArray(data.swarms)) {
+    applyOverview(data);
     return;
   }
   scheduleRefresh(120);
@@ -994,5 +1009,6 @@ updateConnectionBadge();
 refresh();
 subscribe();
 pollTimer = setInterval(() => {
+  updateConnectionBadge();
   if (!authFailed) refresh();
 }, 3000);

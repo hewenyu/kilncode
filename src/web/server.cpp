@@ -3,6 +3,7 @@
 #include "swarm/swarm_board.hpp"
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <fcntl.h>
 #include <httplib.h>
 #include <iostream>
@@ -444,45 +445,17 @@ struct OverviewRevision {
     }
 };
 
-std::string overview_fingerprint(const Json& corps_rows, const Json& swarm_rows) {
-    Json fp = {{"corps", Json::array()}, {"swarms", Json::array()}};
-    for (const auto& c : corps_rows) {
-        if (!c.is_object()) continue;
-        size_t active_u = 0;
-        if (c.value("online", false) && c.contains("active_units") && c.at("active_units").is_array()) {
-            for (const auto& u : c.at("active_units")) {
-                if (!u.is_object()) continue;
-                const auto st = u.value("status", "");
-                if (u.value("started", false) && st != "done" && st != "error" &&
-                    st != "interrupted" && st != "not_started")
-                    ++active_u;
-            }
+std::string overview_fingerprint(const Json& corps, const Json& swarms, size_t omitted) {
+    // A repaired row may have the same revision and timestamp. Hash the records without
+    // assuming field types or keeping the unsanitized contents in the revision tracker.
+    return sha256_chunks([&](const TextSink& append) {
+        append(std::to_string(omitted));
+        for (const auto* rows : {&corps, &swarms}) {
+            append("[");
+            for (const auto& row : *rows) append(dump(row));
+            append("]");
         }
-        fp["corps"].push_back(
-            {c.value("corps_id", ""), c.value("session_id", ""), c.value("online", false),
-             c.value("status", ""), c.value("revision", uint64_t{}),
-             c.value("updated_ms", int64_t{}), active_u,
-             c.contains("pending_approvals") && c.at("pending_approvals").is_array()
-                 ? c.at("pending_approvals").size()
-                 : size_t{},
-             c.value("wave", uint64_t{}), c.value("tool", "")});
-    }
-    for (const auto& s : swarm_rows) {
-        if (!s.is_object()) continue;
-        fp["swarms"].push_back(
-            {s.value("session_id", ""), s.value("name", ""), s.value("board_state", ""),
-             s.value("status", ""), s.value("online", false), s.value("controller", ""),
-             s.value("revision", uint64_t{}), s.value("updated_ms", int64_t{}),
-             s.contains("active_units") && s.at("active_units").is_array()
-                 ? s.at("active_units").size()
-                 : size_t{},
-             s.contains("reports") && s.at("reports").is_array() ? s.at("reports").size()
-                                                                 : size_t{},
-             s.contains("pending_approvals") && s.at("pending_approvals").is_array()
-                 ? s.at("pending_approvals").size()
-                 : size_t{}});
-    }
-    return dump(fp);
+    });
 }
 
 struct OverviewDiscoveryCache {
@@ -500,9 +473,10 @@ struct OverviewDiscoveryCache {
         auto now = Clock::now();
         if (updated == Clock::time_point{} ||
             now - updated >= std::chrono::milliseconds(ttl_ms)) {
-            cached.corps = discover(paths, true, /*reap=*/false);
-            cached.swarms = discover_swarms(paths, true, /*reap=*/false);
-            cached.revision = rev.advance(overview_fingerprint(cached.corps, cached.swarms));
+            size_t omitted = 0;
+            cached.corps = discover(paths, true, /*reap=*/false, &omitted);
+            cached.swarms = discover_swarms(paths, true, /*reap=*/false, &omitted);
+            cached.revision = rev.advance(overview_fingerprint(cached.corps, cached.swarms, omitted));
             updated = now;
         }
         return cached;
@@ -514,8 +488,11 @@ struct OverviewDiscoveryCache {
     }
 };
 
-Json sanitize_corps_unit(const Json& u, const Settings& cfg) {
-    return {{"name", cfg.clean(u.value("name", ""))},
+Json sanitize_corps_unit(const Json& u, const Settings& cfg, bool active) {
+    return {{"unit_id", cfg.clean(u.value("actor", ""))},
+            {"wave_index", u.value("wave_index", uint64_t{})},
+            {"active", active},
+            {"name", cfg.clean(u.value("name", ""))},
             {"status", u.value("status", "assigned")},
             {"started", u.value("started", false)},
             {"model", cfg.clean(u.value("model", u.value("profile", "")))},
@@ -525,9 +502,7 @@ Json sanitize_corps_unit(const Json& u, const Settings& cfg) {
             {"summary", clip(cfg.clean(u.value("summary", "")), 400)}};
 }
 
-Json sanitize_corps_public(const Json& row, const Settings& cfg, size_t active_corps,
-                           const std::set<std::string>& active_swarm_roots,
-                           size_t& active_workers_out) {
+Json sanitize_corps_public(const Json& row, const Settings& cfg, size_t& active_workers_out) {
     const bool online = row.value("online", false);
     const std::string raw_status = row.value("status", "idle");
     const std::string status = (!online && raw_status != "halted") ? "offline" : raw_status;
@@ -547,24 +522,31 @@ Json sanitize_corps_public(const Json& row, const Settings& cfg, size_t active_c
         }
     }
 
-    size_t active_workers = 0;
+    // Preserve every outstanding assignment, even when the whole wave exceeds
+    // the usual 20-row preview. Only retain the newest history that still fits.
+    size_t active_workers = 0, units_omitted = 0;
     Json units = Json::array();
-    auto push_units = [&](const char* key, bool count_active) {
+    std::deque<const Json*> history;
+    auto push_units = [&](const char* key, bool current) {
         if (!row.contains(key) || !row.at(key).is_array()) return;
         for (const auto& u : row.at(key)) {
             if (!u.is_object()) continue;
-            if (count_active && online) {
-                const auto ust = u.value("status", "");
-                if (u.value("started", false) && ust != "done" && ust != "error" &&
-                    ust != "interrupted" && ust != "not_started")
-                    ++active_workers;
+            if (current && online && !unit_finished(u.value("status", ""))) {
+                const bool active = u.value("started", false);
+                if (active) ++active_workers;
+                units.push_back(sanitize_corps_unit(u, cfg, active));
+            } else {
+                history.push_back(&u);
             }
-            units.push_back(sanitize_corps_unit(u, cfg));
+            if (!history.empty() && units.size() + history.size() > 20) {
+                history.pop_front();
+                ++units_omitted;
+            }
         }
     };
     push_units("last_units", false);
     push_units("active_units", true);
-    if (units.size() > 20) units.erase(units.begin(), units.end() - 20);
+    for (const auto* u : history) units.push_back(sanitize_corps_unit(*u, cfg, false));
     active_workers_out = active_workers;
 
     Json territory = Json::array();
@@ -588,8 +570,6 @@ Json sanitize_corps_public(const Json& row, const Settings& cfg, size_t active_c
                 {"root", cfg.clean(root)},
                 {"online", online},
                 {"status", status},
-                {"multi_corps", online && active_corps >= 2},
-                {"coexisting", online && !root.empty() && active_swarm_roots.contains(root)},
                 {"permission_mode", row.value("permission_mode", "full")},
                 {"commander_model", std::move(commander_model)},
                 {"executor_model", std::move(executor_model)},
@@ -603,6 +583,7 @@ Json sanitize_corps_public(const Json& row, const Settings& cfg, size_t active_c
                 {"changes_count", changes_count},
                 {"pending_approvals_count", pending_count},
                 {"territory", std::move(territory)},
+                {"units_omitted", units_omitted},
                 {"units", std::move(units)},
                 {"revision", row.value("revision", uint64_t{})},
                 {"updated_ms", row.value("updated_ms", int64_t{})}};
@@ -612,17 +593,31 @@ Json sanitize_corps_public(const Json& row, const Settings& cfg, size_t active_c
 
 Json build_overview_snapshot(const Settings& cfg, OverviewRevision& rev) {
     // Strict zero-disk-write discovery across all workspaces.
-    auto corps_rows = discover(cfg.paths, true, /*reap=*/false);
-    auto swarm_rows = discover_swarms(cfg.paths, true, /*reap=*/false);
-    const uint64_t revision = rev.advance(overview_fingerprint(corps_rows, swarm_rows));
+    size_t omitted = 0;
+    auto corps_rows = discover(cfg.paths, true, /*reap=*/false, &omitted);
+    auto swarm_rows = discover_swarms(cfg.paths, true, /*reap=*/false, &omitted);
+    const auto revision = rev.advance(overview_fingerprint(corps_rows, swarm_rows, omitted));
 
-    size_t active_corps = 0;
+    // Count only rows that can be displayed. Compare original roots before redaction.
+    Json corps = Json::array();
+    size_t active_corps = 0, active_corps_workers = 0;
     std::set<std::string> active_corps_roots;
+    std::vector<std::string> corps_roots;
     for (const auto& c : corps_rows) {
-        if (!c.is_object() || !c.value("online", false)) continue;
-        ++active_corps;
-        const auto r = c.value("root", "");
-        if (!r.empty()) active_corps_roots.insert(r);
+        try {
+            size_t workers = 0;
+            auto pub = sanitize_corps_public(c, cfg, workers);
+            auto root = c.value("root", "");
+            if (c.value("online", false)) {
+                ++active_corps;
+                if (!root.empty()) active_corps_roots.insert(root);
+            }
+            active_corps_workers += workers;
+            corps_roots.push_back(std::move(root));
+            corps.push_back(std::move(pub));
+        } catch (const Json::exception&) {
+            ++omitted;
+        }
     }
 
     size_t running_swarms = 0;
@@ -634,9 +629,14 @@ Json build_overview_snapshot(const Settings& cfg, OverviewRevision& rev) {
 
     Json swarms = Json::array();
     for (const auto& s : swarm_rows) {
-        if (!s.is_object()) continue;
-        auto pub = sanitize_swarm_public(s, &cfg, /*report_limit=*/20,
+        Json pub;
+        try {
+            pub = sanitize_swarm_public(s, &cfg, /*report_limit=*/20,
                                          /*include_pending_ids=*/false);
+        } catch (const Json::exception&) {
+            ++omitted;
+            continue;
+        }
         const auto st = pub.value("state", "closed");
         if (st == "running")
             ++running_swarms;
@@ -654,13 +654,10 @@ Json build_overview_snapshot(const Settings& cfg, OverviewRevision& rev) {
         swarms.push_back(std::move(pub));
     }
 
-    size_t active_corps_workers = 0;
-    Json corps = Json::array();
-    for (const auto& c : corps_rows) {
-        if (!c.is_object()) continue;
-        size_t w = 0;
-        corps.push_back(sanitize_corps_public(c, cfg, active_corps, active_swarm_roots, w));
-        active_corps_workers += w;
+    for (size_t i = 0; i < corps.size(); ++i) {
+        const bool online = corps[i].at("online");
+        corps[i]["multi_corps"] = online && active_corps >= 2;
+        corps[i]["coexisting"] = online && active_swarm_roots.contains(corps_roots[i]);
     }
 
     std::set<std::string> active_projects = active_corps_roots;
@@ -674,7 +671,8 @@ Json build_overview_snapshot(const Settings& cfg, OverviewRevision& rev) {
     Json out = {{"generated_ms", now_ms()},
                 {"revision", revision},
                 {"summary",
-                 {{"active_corps", active_corps},
+                 {{"omitted_records", omitted},
+                  {"active_corps", active_corps},
                   {"total_corps", corps.size()},
                   {"active_swarms", active_swarms},
                   {"running_swarms", running_swarms},
