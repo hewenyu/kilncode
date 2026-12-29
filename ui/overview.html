@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/overview.css">
+  <title>kilncode · 全局只读态势总览</title>
+  <script defer src="/overview.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <div class="brand" aria-label="kilncode">
+          <svg viewBox="0 0 36 36" width="30" height="30" aria-hidden="true">
+            <path fill="#ff884f" d="M3 9 14 3v13L26 3l8 6-9 9 9 10-9 6-11-13v13L3 28Z"/>
+            <path fill="#ffd0a1" d="M14 16 26 3l8 6-13 9Z"/>
+            <path fill="#d7572e" d="m14 21 7-3 13 10-9 6Z"/>
+          </svg>
+          <span class="wordmark">kilncode</span>
+        </div>
+        <span class="divider" aria-hidden="true"></span>
+        <h1 class="page-title">全局只读态势总览</h1>
+        <span class="readonly-pill" id="readonly-badge">
+          <span class="icon-slot" data-icon="lock"></span>
+          <span>只读视图 · 无写控制</span>
+        </span>
+      </div>
+      <div class="status-group">
+        <span id="live" class="state muted" aria-live="polite">
+          <i class="dot"></i>
+          <span id="live-text">正在连接</span>
+        </span>
+        <span class="updated-meta" id="updated-at" title="上次同步时间">尚未同步</span>
+        <button type="button" class="icon-btn" id="refresh-btn" data-action="refresh" title="刷新总览" aria-label="刷新总览">
+          <span class="icon-slot" data-icon="refresh"></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="banner" class="banner" role="alert" hidden></div>
+
+    <section class="hero" aria-label="全局运行态势">
+      <div class="hero-grid">
+        <article class="kpi-card kpi-corps" id="hero-corps">
+          <div class="kpi-head">
+            <span class="kpi-label">
+              <span class="kpi-icon corps-tint" data-icon="commander"></span>
+              运行中军团 / 兵团
+            </span>
+            <span class="mode-chip muted" id="hero-corps-mode">检测中</span>
+          </div>
+          <div class="kpi-value-row">
+            <strong class="kpi-num" id="count-active-corps">0</strong>
+            <span class="kpi-sub" id="count-total-corps">/ 0 总计</span>
+          </div>
+          <p class="kpi-foot" id="hero-corps-foot">在线指挥官 0 · 活跃执行者 0</p>
+        </article>
+
+        <article class="kpi-card kpi-swarms" id="hero-swarms">
+          <div class="kpi-head">
+            <span class="kpi-label">
+              <span class="kpi-icon swarm-tint" data-icon="swarm"></span>
+              运行中纯蜂群
+            </span>
+            <span class="mode-chip muted" id="hero-swarms-mode">纯蜂群·无指挥官</span>
+          </div>
+          <div class="kpi-value-row">
+            <strong class="kpi-num" id="count-active-swarms">0</strong>
+            <span class="kpi-sub" id="count-total-swarms">/ 0 总计</span>
+          </div>
+          <div class="breakdown-row" id="swarm-breakdown">
+            <span class="mini-pill running">接管运行 <b id="count-running-swarms">0</b></span>
+            <span class="mini-pill idle">待接管 <b id="count-open-swarms">0</b></span>
+            <span class="mini-pill neutral">已停跑·归档 <b id="count-archived-swarms">0</b></span>
+          </div>
+        </article>
+
+        <article class="kpi-card kpi-workload" id="hero-workload">
+          <div class="kpi-head">
+            <span class="kpi-label">
+              <span class="kpi-icon work-tint" data-icon="workers"></span>
+              活跃执行者与仓库
+            </span>
+            <span class="mode-chip muted" id="hero-coexist-chip">同仓共存 0</span>
+          </div>
+          <div class="split-metrics">
+            <div class="metric-cell">
+              <strong class="kpi-num compact" id="count-active-workers">0</strong>
+              <span class="metric-caption" id="workers-breakdown">兵团 0 · 纯蜂群 0</span>
+            </div>
+            <span class="split-sep" aria-hidden="true"></span>
+            <div class="metric-cell">
+              <strong class="kpi-num compact" id="count-active-projects">0</strong>
+              <span class="metric-caption">活跃仓库</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="mode-bar-card" id="mode-strip" aria-label="运行模式分布">
+        <div class="mode-bar-top">
+          <span class="mode-bar-title">运行模式分布</span>
+          <div class="mode-badges" id="mode-badges">
+            <span class="mode-pill" data-mode-badge="corps" data-active="false">
+              <i class="dot"></i>
+              <span>默认/兵团模式</span>
+              <b class="pill-count" id="mode-corps-count">0</b>
+            </span>
+            <span class="mode-pill" data-mode-badge="multi-corps" data-active="false">
+              <i class="dot"></i>
+              <span>多战团协作</span>
+              <b class="pill-count" id="mode-multi-count">0</b>
+            </span>
+            <span class="mode-pill" data-mode-badge="pure-swarm" data-active="false">
+              <i class="dot"></i>
+              <span>纯蜂群·无指挥官</span>
+              <b class="pill-count" id="mode-swarm-count">0</b>
+            </span>
+            <span class="mode-pill coexist" data-mode-badge="coexisting" data-active="false">
+              <i class="dot"></i>
+              <span>同仓共存</span>
+              <b class="pill-count" id="mode-coexist-count">0</b>
+            </span>
+          </div>
+        </div>
+        <div class="dist-track" id="dist-track" role="img" aria-label="活跃兵团与纯蜂群占比条">
+          <div class="dist-seg seg-corps" id="dist-corps"></div>
+          <div class="dist-seg seg-swarm" id="dist-swarm"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="toolbar" aria-label="本地视图筛选">
+      <div class="filter-pills" role="group" aria-label="按模式筛选">
+        <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">
+          <span>全部</span><span class="filter-count" id="fc-all">0</span>
+        </button>
+        <button type="button" class="filter-btn" data-filter="corps" aria-pressed="false">
+          <span>默认/兵团</span><span class="filter-count" id="fc-corps">0</span>
+        </button>
+        <button type="button" class="filter-btn" data-filter="multi-corps" aria-pressed="false">
+          <span>多战团协作</span><span class="filter-count" id="fc-multi">0</span>
+        </button>
+        <button type="button" class="filter-btn" data-filter="swarm" aria-pressed="false">
+          <span>纯蜂群</span><span class="filter-count" id="fc-swarm">0</span>
+        </button>
+        <button type="button" class="filter-btn toggle-active" data-filter-active="toggle" aria-pressed="false">
+          <span>仅看活跃</span>
+        </button>
+      </div>
+      <label class="search-box">
+        <span class="icon-slot" data-icon="search"></span>
+        <input id="search" type="search" placeholder="筛选仓库、代号、session ID 或任务…" aria-label="筛选仓库、代号、session ID 或任务" autocomplete="off" spellcheck="false">
+        <kbd>/</kbd>
+      </label>
+    </section>
+
+    <div id="empty-global" class="empty-card" hidden>
+      <div class="empty-icon" data-icon="radar"></div>
+      <h2>当前本机暂无运行中的兵团或纯蜂群</h2>
+      <p>此页面为全局只读态势墙，检测到任意工作区启动普通兵团或无指挥官蜂群看板后会自动实时刷新。</p>
+      <div class="cmd-hints">
+        <span>普通兵团：<code>kilncode</code></span>
+        <span>纯蜂群看板：<code>kilncode board open --repo .</code></span>
+      </div>
+    </div>
+
+    <section class="board-section" id="swarms-section" aria-labelledby="swarms-heading">
+      <div class="section-head">
+        <h2 id="swarms-heading">
+          <span class="section-accent swarm-accent" aria-hidden="true"></span>
+          <span>公开纯蜂群看板</span>
+          <span class="section-count" id="swarms-section-count">0</span>
+        </h2>
+        <span class="section-sub">无指挥官 · 单线排他接管 · 看板完全公开只读</span>
+      </div>
+      <div class="cards-grid" id="swarms-grid"></div>
+      <p class="section-empty" id="swarms-empty" hidden></p>
+    </section>
+
+    <section class="board-section" id="corps-section" aria-labelledby="corps-heading">
+      <div class="section-head">
+        <h2 id="corps-heading">
+          <span class="section-accent corps-accent" aria-hidden="true"></span>
+          <span>军团 / 兵团指挥官实时动态</span>
+          <span class="section-count" id="corps-section-count">0</span>
+        </h2>
+        <span class="section-sub">指挥官实时状态与活跃波次 · 如需干预或审批请前往终端或 <code>kilncode ui</code></span>
+      </div>
+      <div class="cards-grid" id="corps-grid"></div>
+      <p class="section-empty" id="corps-empty" hidden></p>
+    </section>
+  </main>
+
+  <footer class="footbar">
+    <span>kilncode 全局只读态势总览 · 仅通过本机回环只读接口聚合状态，不提供任何写控制或命令执行入口</span>
+  </footer>
+</body>
+</html>
