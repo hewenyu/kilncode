@@ -101,9 +101,12 @@ class RawInput {
         sigaction(SIGTSTP, &prev_tstp_, nullptr);
         sigaction(SIGCONT, &prev_cont_, nullptr);
         sigaction(SIGWINCH, &prev_winch_, nullptr);
-        tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
-        // The full-screen session also accepts bracketed paste during tools.
-        if (!SessionScreen::current()) SessionScreen::display() << "\033[?2004l" << std::flush;
+        if (auto* screen = SessionScreen::current()) {
+            screen->restore_session_input();
+        } else {
+            tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+            SessionScreen::display() << "\033[?2004l" << std::flush;
+        }
     }
 };
 
@@ -1050,8 +1053,10 @@ bool Terminal::details_key(const std::string& key, bool pasting) {
         if (pasting || key != "\024") return false;
         details_paste_ = false;
     } else if (paste_packet(key, details_paste_)) return true;
-    if (key == "\024" || key == "\033" || key == "\003") screen->toggle_details();
-    else screen->scroll(key);
+    if (key == "\024" || key == "\033" || key == "\003") {
+        screen->toggle_details();
+        if (!g_raw_active) screen->restore_session_input();
+    } else screen->scroll(key);
     return true;
 }
 
