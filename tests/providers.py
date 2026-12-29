@@ -5,7 +5,7 @@ import stat
 import subprocess
 import unittest
 
-from support import BIN, CLI, profiles
+from support import BIN, CLI, answer, call, profiles
 
 
 class Providers(CLI):
@@ -42,6 +42,28 @@ class Providers(CLI):
         path, headers, body = self.api.requests[0]
         self.assertEqual((path, headers["Authorization"], body["model"]),
                          ("/gateway/v1/responses", "Bearer temporary-mock-value", "team-model"))
+
+    def test_implicit_auditor_uses_chosen_commander_for_auto_review(self):
+        self.file.unlink()
+        self.cli(*self.add())
+        self.cli(*self.add("second", model="chosen"))
+        self.sequence(answer(call("shell", {"command": "printf hello"})),
+                      answer(text='{"decision":"allow","reason":"ok"}'), answer(text="done"))
+        self.cli("--mode", "auto", "--commander", "second", "--executor", "second", "inspect")
+        self.assertEqual([b["model"] for _, _, b in self.api.requests], ["chosen"] * 3)
+
+    def test_executor_candidates_do_not_pin_the_implicit_auditor(self):
+        self.file.unlink()
+        self.cli(*self.add())
+        self.cli(*self.add("second", model="chosen"))
+        self.config({"roles": {"executor": {"candidates": ["custom"]}}}, local=True)
+        state = json.loads(self.cli("models", "--model", "chosen", "--effort", "high").stdout)
+        self.assertEqual(state["routing"]["auditor"], state["routing"]["commander"])
+        self.config({"roles": {"commander": {"default": "second"}}}, local=True)
+        routes = json.loads(self.cli("models").stdout)["routing"]
+        self.assertEqual(routes["commander"]["model"], "chosen")
+        self.assertEqual(routes["auditor"]["model"], "team-model")
+        self.assertFalse(self.api.requests)
 
     def test_messages_preserves_global_settings_and_ignores_project_overrides(self):
         global_cfg = profiles(self.url)

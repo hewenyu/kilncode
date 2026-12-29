@@ -73,7 +73,8 @@ async function streamOrdering(browser) {
         return new Promise(resolve => {finish = () => resolve(new Response("{}"));});
       }
       if (["control","switch_model","set_reasoning"].includes(body?.op)) {
-        addressedControls[body.op] = body.target_session_id === first.session_id;
+        addressedControls[body.op] = body.target_session_id === first.session_id &&
+          (body.op === "control" || body.expected_profile === first.routing.commander.profile);
         return new Promise(() => {}); // delayed past the replacement
       }
       return captured(url, init);
@@ -240,6 +241,15 @@ async function run() {
     await ready("更新项目版本号，并检查发布前的准备工作。");
     await shot("corps");
     assert.equal(await page.locator("[data-unit]").count(), 3);
+    const multiWave = await page.evaluate(() => {
+      const c = current(), unit = c.active_units[0];
+      const preview = document.createElement("div");
+      preview.innerHTML = graph({...c, active_units:[{...unit, status:"assigned", started:false}],
+        last_units:[{...unit, status:"not_started", started:false}]});
+      return [preview.querySelectorAll("[data-unit]").length,
+              preview.textContent.includes("未启动"), preview.querySelector(".hrow code").textContent];
+    });
+    assert.deepEqual(multiWave, [2, true, "0 / 4"]);
     await click('[data-unit="0"]');
     await ready("构建命令行程序");
     await click('[data-action="close"]');
@@ -250,6 +260,7 @@ async function run() {
     await ready("单元测试与发布清单需同时通过。");
     await click('[data-tab="tail_turns"]');
     await $("#task").fill("留在草稿中");
+    assert.match(await $('#commander-profile option[value="pair"]').textContent(), /two/);
     await $("#commander-profile").selectOption("pair");
     await page.waitForFunction(() => document.querySelector("#commander-effort").options.length===2);
     await $("#commander-effort").selectOption("max");

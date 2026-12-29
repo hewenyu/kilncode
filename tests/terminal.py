@@ -6,9 +6,10 @@ import signal
 import struct
 import termios
 import threading
+import time
 import unittest
 
-from support import CLI, Window, answer, profiles
+from support import CLI, Window, answer, call, profiles
 
 
 class Terminal(CLI):
@@ -55,6 +56,98 @@ class Terminal(CLI):
         w.expect("pages › 草稿")
         self.assertEqual(len(self.api.requests), 1)
         os.write(w.master, b"\025")
+
+    def test_mouse_wheel_scrolls_three_rows_without_recalling_or_editing_the_prompt(self):
+        rows = ["row-%03d" % n for n in range(70)]
+        self.sequence(answer(text="\n".join(rows)), answer(text="draft received"))
+        self.w.send("list")
+        self.w.expect(rows[-1])
+        self.w.expect("Ctrl+C ×2 退出")
+        self.type("草稿\033[D")
+        self.w.expect("Ctrl+C 清空")
+        self.type("\033[<64;12;5M")
+        older = self.w.expect("term › 草稿", timeout=2)
+        self.assertIn("回看 ↑3", older)
+        self.assertIn(rows[-4], older)
+        self.assertNotIn(rows[-1], older)
+        # SGR release, clicks and horizontal scrolling are not key presses.
+        self.type("\033[<64;12;5m\033[<0;1;1M\033[<0;1;1m\033[<66;12;5M")
+        self.type("\033[M" + chr(32 + 64) + ",%")  # X10 fallback
+        self.w.expect("回看 ↑6", timeout=2)
+        self.type("\033[<65;12;5M\033[<65;12;5M")
+        self.w.expect(rows[-1], timeout=2)
+        self.type("原\r")
+        self.w.expect("draft received")
+        self.assertEqual(self.tasks(), ["list", "草原稿"])
+
+    def test_split_mouse_report_and_trackpad_burst_keep_the_draft_intact(self):
+        rows = ["batch-%02d" % n for n in range(60)]
+        self.sequence(answer(text="\n".join(rows)), answer(text="draft received"))
+        self.w.send("list")
+        self.w.expect(rows[-1])
+        self.w.expect("Ctrl+C ×2 退出")
+        self.type("draft\033[<64;10;")
+        time.sleep(.12)  # longer than the lone-Escape timeout on a slow connection
+        self.type("9M")
+        self.w.expect("回看 ↑3", timeout=2)
+        self.w.expect("term › draft")
+        self.type("\033[<64;10;9M" * 8)
+        output = self.w.expect("回看 ↑27", timeout=2)
+        self.assertLess(output.count("回看 ↑"), 7)
+        self.type("\r")
+        self.w.expect("draft received")
+        self.assertEqual(self.tasks(), ["list", "draft"])
+
+    def test_wheel_targets_the_list_under_the_pointer_and_does_not_confirm(self):
+        self.type("/")
+        self.w.expect("› /model")
+        self.type("\033[<65;12;20M")
+        self.w.expect("› /provider", timeout=2)
+        self.type("\025/model\r")
+        self.w.expect("› 主力模型")
+        self.type("\033[<65;12;22M")
+        self.w.expect("› 执行模型", timeout=2)
+        self.type("\033[<64;12;4M\r")
+        self.w.expect("选择模型 · 执行模型", timeout=2)
+        self.type("\003")
+        self.w.expect("term ›")
+        self.assertFalse(self.api.requests)
+
+    def test_three_line_picker_keeps_wheel_focus_visible_across_resize(self):
+        self.w.expect("Ctrl+C ×2 退出")
+        fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", 3, 8, 0, 0))
+        self.w.send("/model")
+        self.w.expect("› 主", timeout=2)
+        self.type("\033[<65;4;3M")
+        self.w.expect("› 执", timeout=2)
+        fcntl.ioctl(self.w.master, termios.TIOCSWINSZ, struct.pack("hhhh", 24, 80, 0, 0))
+        self.w.p.send_signal(signal.SIGWINCH)
+        self.w.expect("› 执行模型", timeout=2)
+        self.type("\003")
+        self.w.expect("term ›")
+        self.assertFalse(self.api.requests)
+
+    def test_tool_wait_scrolls_without_echo_or_discarding_typeahead(self):
+        release = self.root / "done"
+        self.sequence(answer(text="\n".join("item-%02d" % n for n in range(60))),
+                      answer(call("shell", {"command": "touch ready; while [ ! -f done ]; do sleep .05; done"})),
+                      answer(text="tool finished"))
+        self.w.send("list")
+        self.w.expect("item-59")
+        self.w.expect("Ctrl+C ×2 退出")
+        self.w.send("run")
+        try:
+            self.wait((self.root / "ready").exists)
+            self.type("draft\033[<64;12;5M")
+            frame = self.w.expect("回看 ↑3", timeout=2)
+            self.assertNotIn("^[[<", frame)
+        finally:
+            release.touch()
+        self.w.expect("term › draft", timeout=3)
+        self.type("\033[F")
+        self.w.expect("tool finished")
+        self.type("\025")
+        self.assertEqual(self.tasks(), ["list", "run"])
 
     def test_ctrl_l_only_clears_view_without_losing_prompt_or_context(self):
         self.sequence(answer(text="先前的答复"), answer(text="后续答复"))

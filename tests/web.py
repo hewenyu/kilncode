@@ -60,6 +60,17 @@ class Console(CLI):
         self.fetch(api, {**msg, "target_session_id": row["session_id"]})
         self.wait(lambda: len(self.api.requests) == 1)
 
+    def test_stale_effort_cannot_change_a_different_model_in_the_same_session(self):
+        self.window("shift")
+        api = "/api/corps/shift"
+        self.fetch(api, {"op": "switch_model", "role": "commander", "profile": "locked"})
+        before = self.rpc("shift")["seq"]
+        req = {"op": "set_reasoning", "role": "commander", "reasoning_level": "high"}
+        self.fetch(api, {**req, "expected_profile": "pair"}, 409)
+        self.assertEqual(before, self.rpc("shift")["seq"])
+        self.fetch(api, {**req, "expected_profile": "locked"})
+        self.assertFalse(self.api.requests)
+
     def test_recreated_name_rejects_stale_controls_and_routes(self):
         self.cli("--name", "same", "old task")
         previous = self.rows("same")[0]["session_id"]

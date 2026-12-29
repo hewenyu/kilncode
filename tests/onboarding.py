@@ -85,6 +85,98 @@ roles:
         self.assertIn("base_url", self.cli("models", code=1).stderr)
         self.assertFalse(self.api.requests)
 
+    def discover(self, models):
+        self.api.get_respond = lambda *_: (200, {"data": [{"id": m} for m in models]})
+        win = self.window("catalog")
+        for label, value in [("Enter 开始配置", ""), ("Base URL", self.url), ("输入 API 密钥", KEY)]:
+            win.expect(label)
+            win.send(value)
+        win.expect("选择模型")
+        return win
+
+    def save_shared(self, win):
+        for label, value in [("选择推理强度", "high"), ("执行模型", ""), ("上下文窗口", "128K"),
+                             ("自动压缩比例", "80%"), ("确认提供商", "")]:
+            win.expect(label)
+            win.send(value)
+        win.expect("已保存")
+        return self.rpc("catalog")
+
+    def test_only_selected_model_is_saved_and_offered(self):
+        win = self.discover(["other", "deepseek-v4.1-flash", "other-large"])
+        win.send("deepseek-v4.1-flash")
+        state = self.save_shared(win)
+        for role in ("commander", "executor"):
+            self.assertEqual([m["model"] for m in state["candidates"][role]], ["deepseek-v4.1-flash"])
+        self.assertNotIn("other", self.file.read_text())
+        self.assertEqual(self.file.read_text().count("context_limit:"), 1)
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_public_context_is_a_visible_suggestion_and_can_be_overridden(self):
+        win = self.discover(["deepseek-v4.1-flash"])
+        for value, label in [("", "选择推理强度"), ("high", "执行模型"), ("", "上下文窗口")]:
+            win.send(value)
+            win.expect(label)
+        frame = win.expect("Enter 确认")
+        self.assertIn("› 1M", frame)
+        self.assertIn("models.dev", frame)
+        self.assertIn("有差异", frame)
+        win.send("256K")
+        win.expect("自动压缩比例")
+        self.assertIn("› 80%（约 204.8K）", win.expect("Enter 确认"))
+        win.send("70%")
+        win.expect("确认提供商")
+        win.send("")
+        win.expect("已保存")
+        r = json.loads(self.cli("models").stdout)["routing"]["commander"]
+        self.assertEqual((r["context_limit"], r["compact_ratio"]), (256000, 0.7))
+
+    def test_provider_limit_overrides_public_suggestion(self):
+        self.api.get_respond = lambda *_: (200, {"data": [
+            {"id": "deepseek-v4.1-flash", "context_length": 96000}]})
+        win = self.window("local")
+        for label, value in [("Enter 开始配置", ""), ("Base URL", self.url), ("输入 API 密钥", KEY),
+                             ("选择模型", ""), ("选择推理强度", ""), ("执行模型", "")]:
+            win.expect(label)
+            win.send(value)
+        win.expect("上下文窗口")
+        frame = win.expect("Enter 确认")
+        self.assertIn("› 96K", frame)
+        self.assertIn("提供商", frame)
+        win.send("")
+        win.expect("自动压缩比例")
+        win.send("")
+        win.expect("确认提供商")
+        win.send("")
+        win.expect("已保存")
+        self.assertEqual(self.rpc("local")["routing"]["executor"]["context_limit"], 96000)
+
+    def test_exact_id_beats_longer_prefix_in_discovery(self):
+        win = self.discover(["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"])
+        win.send("deepseek-v4.1-flash")
+        state = self.save_shared(win)
+        self.assertEqual(state["routing"]["commander"]["model"], "deepseek-v4.1-flash")
+
+    def test_multiword_search_and_back_preserve_query_and_selection(self):
+        win = self.discover(["other-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"])
+        os.write(win.master, b"DeepSeek flash")
+        win.expect("筛选  DeepSeek flash", 2)
+        os.write(win.master, b"\033[B\r")
+        win.expect("选择推理强度", 2)
+        os.write(win.master, b"\033")
+        win.expect("筛选  DeepSeek flash", 2)
+        win.send("")
+        state = self.save_shared(win)
+        self.assertEqual(state["routing"]["commander"]["model"], "deepseek-v4.1-flash")
+        win.send("/model")
+        win.expect("选择角色")
+        win.send("")
+        win.expect("选择模型")
+        win.send("flash DeepSeek")
+        win.expect("选择推理强度", 2)
+        os.write(win.master, b"\033")
+        win.expect("筛选  flash DeepSeek", 2)
+
     def test_model_catalog_duplicate_and_similar_ids_never_shadow_real_selection(self):
         self.api.get_respond = lambda *_: (200, {"data": [
             {"id": "vendor/a"}, {"id": "custom"}, {"id": "vendor/a"}, {"id": "model-3"}]})
@@ -93,12 +185,13 @@ roles:
                              ("选择模型", "vendor/a"), ("选择推理强度", "auto"),
                              ("执行模型", "单独选择"), ("选择模型", "custom"),
                              ("选择推理强度", "low"), ("上下文窗口", "128K"),
-                             ("自动压缩比例", "80%"), ("确认提供商", "")]:
+                             ("自动压缩比例", "80%"), ("上下文窗口", "512K"),
+                             ("自动压缩比例", "70%"), ("确认提供商", "")]:
             win.expect(label)
             win.send(value)
         win.expect("已保存")
         result = json.loads(self.cli("models", "--model", "custom").stdout)
-        self.assertEqual(len(result["candidates"]["commander"]), 3)
+        self.assertEqual(len(result["candidates"]["commander"]), 2)
         for role in ("commander", "executor"):
             self.assertEqual(result["routing"][role]["model"], "custom")
         self.assertEqual(len(self.api.requests), 1)

@@ -48,6 +48,28 @@ class Routing(CLI):
         self.cli("-m", "two", "--provider", "second", "demo")
         self.assertNotIn("reasoning", self.api.requests[-1][2])
 
+    def test_exact_model_id_wins_over_a_preexisting_profile_alias(self):
+        # A previously generated alias can become a real upstream ID on refresh.
+        self.data["profiles"]["locked"]["model"] = "pair"
+        self.config(self.data)
+        for flags, expected in [(["--model", "pair"], "pair"),
+                                (["--provider", "first", "-m", "pair"], "pair"),
+                                (["--profile", "pair"], "two")]:
+            with self.subTest(flags=flags):
+                self.cli(*flags, "demo")
+                self.assertEqual(self.api.requests[-1][2]["model"], expected)
+
+    def test_duplicate_real_model_ids_require_explicit_selection_even_when_one_is_an_alias(self):
+        self.data["profiles"]["pair"]["model"] = "pair"
+        self.data["profiles"]["fast"]["model"] = "pair"
+        self.config(self.data)
+        self.assertIn("ambiguous", self.cli("-m", "pair", "demo", code=1).stderr)
+        self.assertEqual(self.api.requests, [])
+        for flags, expected in [(["--profile", "pair"], "first"),
+                                (["--provider", "second", "-m", "pair"], "second")]:
+            route = json.loads(self.cli("models", *flags).stdout)["routing"]["commander"]
+            self.assertEqual(route["provider"], expected)
+
     @staticmethod
     def model_menu(win, role="主力模型"):
         win.send("/model")
@@ -90,7 +112,8 @@ class Routing(CLI):
         self.assertEqual(self.rpc("picker")["routing"]["commander"]["profile"], "fast")
         os.write(win.master, b"\033")
         win.expect("选择模型")
-        win.send("pair")
+        win.expect("筛选  pair")
+        win.send("")
         win.expect("选择推理强度")
         win.send("max")
         self.scope(win)
@@ -326,7 +349,7 @@ class Routing(CLI):
     def test_back_to_model_keeps_focus_on_pending_choice_without_moving_current_marker(self):
         win = self.window("modelback")
         self.model_menu(win)
-        win.send("budget")
+        os.write(win.master, b"\033[A\r")  # Unfiltered, keep both the pending and current rows visible.
         win.expect("选择推理强度")
         os.write(win.master, b"\033")
         win.expect("选择模型")
@@ -414,6 +437,23 @@ class Routing(CLI):
         win.expect("512K · 压缩阈值 80%（约 409.6K） · 仅本次会话")
         self.assertEqual(self.rpc("units")["context"]["limit"], 512000)
 
+    def test_window_can_edit_an_inactive_model_without_switching(self):
+        win = self.window("idlewindow")
+        before = self.rpc("idlewindow")["routing"]
+        win.send("/window")
+        win.expect("选择要调整的角色")
+        win.send("thinking")
+        win.expect("上下文窗口 · second · thinking", 2)
+        win.send("256K")
+        win.expect("自动压缩比例")
+        win.send("70%")
+        self.scope(win, default=True)
+        win.expect("已设为默认")
+        self.assertEqual(self.rpc("idlewindow")["routing"], before)
+        model = json.loads(self.cli("models", "-m", "thinking").stdout)["routing"]["commander"]
+        self.assertEqual((model["context_limit"], model["compact_ratio"]), (256000, 0.7))
+        self.assertFalse(self.api.requests)
+
     def test_executor_window_can_be_saved_independently_or_backed_out(self):
         win = self.window("execwin")
         win.send("/window")
@@ -488,6 +528,8 @@ class Routing(CLI):
         self.config(self.data)
         win = self.window("manual")
         win.send("/window")
+        win.expect("选择要调整的角色或模型")
+        win.send("")
         win.expect("上下文窗口 · 主力与执行共用 · two")
         win.send("自定义")
         win.expect("输入上下文窗口")
@@ -560,10 +602,10 @@ class Routing(CLI):
         win.send("")
         self.provider_limits(win)
 
-    def provider_limits(self, win):
+    def provider_limits(self, win, separate=False):
         win.expect("上下文窗口")
         sizes = win.expect("Enter 确认")
-        self.assertIn("此提供商的所有模型", sizes)
+        self.assertIn("主力模型 · left" if separate else "主力与执行共用", sizes)
         self.assertIn("› 128K", sizes)
         self.assertNotIn("(当前)", sizes)
         win.send("256K")
@@ -572,6 +614,15 @@ class Routing(CLI):
         self.assertIn("› 80%（约 204.8K）", ratios)
         self.assertNotIn("(当前)", ratios)
         win.send("80%")
+        if separate:
+            win.expect("上下文窗口 · 执行模型 · right")
+            os.write(win.master, b"\033")
+            win.expect("自动压缩比例")
+            win.send("")
+            win.expect("上下文窗口 · 执行模型 · right")
+            win.send("512K")
+            win.expect("自动压缩比例")
+            win.send("70%")
         return win.expect("确认提供商")
 
     def test_empty_routes_allow_offline_status_and_model_shortcuts_to_setup(self):
@@ -638,7 +689,8 @@ class Routing(CLI):
         win.expect("选择推理强度")
         win.send("low")
         win.expect("4/5 上下文")
-        summary = self.provider_limits(win)
+        summary = self.provider_limits(win, separate=True)
+        self.assertIn("512K · 压缩阈值 70%（约 358.4K）", summary)
         self.assertIn("5/5 核对保存", summary)
         self.assertIn("256K · 压缩阈值 80%（约 204.8K）", summary)
         self.assertNotIn("256000", summary)
@@ -653,6 +705,8 @@ class Routing(CLI):
         self.assertEqual(file.stat().st_mode & 0o777, 0o600)
         self.assertIn(key, file.read_text())
         for routes in [self.rpc("fresh")["routing"], json.loads(self.cli("models").stdout)["routing"]]:
+            for role, window, ratio in [("commander", 256000, 0.8), ("executor", 512000, 0.7)]:
+                self.assertEqual((routes[role]["context_limit"], routes[role]["compact_ratio"]), (window, ratio))
             for role, model, level in [("commander", "left", "high"), ("executor", "right", "low")]:
                 self.assertEqual((routes[role]["model"], routes[role]["reasoning_level"]), (model, level))
         win.send("first request")
@@ -683,6 +737,7 @@ class Routing(CLI):
         self.assertEqual(self.api.requests[-1][2]["reasoning"]["effort"], "medium")
         self.assertEqual(self.api.requests[-1][1]["Authorization"], "Bearer " + key)
         self.assertEqual(self.rpc("fresh")["routing"]["executor"]["reasoning_level"], "low")
+        self.assertEqual(self.rpc("fresh")["routing"]["auditor"]["model"], "right")
 
     def test_invalid_provider_fields_can_be_corrected_without_an_early_request(self):
         win = self.window("badfields")

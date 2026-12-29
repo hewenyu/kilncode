@@ -6,15 +6,121 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
-from support import BIN, CLI, answer, call, outputs
+from support import BIN, CLI, answer, call, outputs, profiles
 import extensions
 
 
 class Waves(CLI):
     install = extensions.Extensions.install
+
+    def test_turn_keeps_every_wave_and_its_actual_route_on_resume(self):
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+        self.sequence(answer(call("spawn_unit", {"name": "docs", "task": "review"}, "a")),
+                      answer(text="reviewed"),
+                      answer(call("spawn_unit", {"name": "build", "task": "try", "max_turns": 1}, "b")),
+                      answer(call("read_file", {"path": "."})), answer(text="end"))
+        cmd = self.cli("--name", "lead", "--executor", "pair", "--executor-effort", "max", "swarm", "review")
+        self.assertIn("本轮 · 计划 2 · 启动 2 · 成功 1 · 失败 1", cmd.stderr)
+        events = self.events("lead")
+        rows = self.rows("lead")[0]["last_units"]
+        self.assertEqual([(r["name"], r["status"]) for r in rows], [("docs", "done"), ("build", "error")])
+        for row in rows:
+            lifecycle = [e["payload"] for e in events if e["type"].startswith("subagent_")
+                         and e["payload"]["actor"] == row["actor"]]
+            self.assertEqual([p["status"] for p in lifecycle], ["assigned", "running", row["status"]])
+            for p in [row, *lifecycle]:
+                self.assertEqual((p["model"], p["reasoning_level"], p["route_source"]),
+                                 ("two", "max", "user_executor"))
+                self.assertEqual(p["wave_index"], row["wave_index"])
+                self.assertEqual(p.get("wave_size"), 1)
+                self.assertEqual(p["turn_id"], row["turn_id"])
+        snapshot = next(self.home.glob("workspaces/*/run/lead.meta.json"))
+        meta = json.loads(snapshot.read_text())
+        meta.update(seq=rows[0]["turn_id"], wave=0, last_units=[])
+        snapshot.write_text(json.dumps(meta))
+        self.cli("resume", "lead")
+        recovered = self.rows("lead")[0]["last_units"]
+        self.assertEqual([(r["name"], r["status"], r["started"]) for r in recovered],
+                         [("docs", "done", True), ("build", "error", True)])
+        status = self.cli("status", "lead").stdout
+        for label in ("成功", "失败", "two", "max", "用户选择"):
+            self.assertIn(label, status)
+
+    def test_cancelled_worker_is_counted_only_after_a_real_start(self):
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def respond(body):
+            if len(self.api.requests) == 1:
+                return answer(call("spawn_unit", {"units": [
+                    {"task": "inspect", "name": "reader"}, {"task": "review", "name": "blocked"}]}))
+            release.wait(8)
+            return answer(text="late")
+
+        self.api.respond = respond
+        win = self.window("cancel", "--executor", "pair", "--executor-effort", "max")
+        # A pre-existing worker log prevents the second member entering its turn.
+        sessions = next(self.home.glob("workspaces/*/sessions"))
+        (sessions / "cancel.sub").mkdir(exist_ok=True)
+        (sessions / "cancel.sub/wave-01-unit-2.jsonl").touch()
+        win.send("/swarm review")
+        try:
+            self.wait(lambda: len(self.api.requests) == 2)
+            self.wait(lambda: any(r["name"] == "blocked" and "summary" in r
+                                  for r in self.rpc("cancel")["active_units"]))
+            self.rpc("cancel", "control", action="abort_tool")
+            self.wait(lambda: not self.rpc("cancel")["active_units"])
+        finally:
+            release.set()
+        unit, blocked = self.rpc("cancel")["last_units"]
+        self.assertEqual((unit["status"], unit.get("started")), ("interrupted", True))
+        self.assertEqual(unit["route_source"], "user_executor")
+        self.assertEqual((unit.get("wave_size"), blocked.get("wave_size")), (2, 2))
+        self.assertEqual((blocked["status"], blocked["started"]), ("not_started", False))
+        win.expect("计划 2", timeout=2)
+        win.expect("two · max")
+        win.expect("用户选择")
+        win.expect("已分配  reader")
+        win.expect("运行中  reader")
+        win.expect("中断  reader")
+        win.expect("本轮 · 计划 2 · 启动 1 · 成功 0 · 失败 0 · 中断 1 · 未启动 1")
+        events = self.events("cancel")
+        self.assertEqual([e["payload"]["name"] for e in events if e["type"] == "subagent_started"], ["reader"])
+        self.assertCountEqual([(e["payload"]["status"], e["payload"]["started"]) for e in events
+                               if e["type"] == "subagent_result"], [("interrupted", True), ("not_started", False)])
+
+    def test_setup_failure_is_assigned_but_never_claimed_as_running(self):
+        data = profiles(self.env["KILNCODE_BASE_URL"])
+        self.config(data)
+
+        def respond(body):
+            if len(self.api.requests) == 1:
+                # The worker reloads its configuration before accepting the assignment.
+                data["profiles"]["fast"]["model"] = "changed"
+                self.config(data)
+                return answer(call("spawn_unit", {"task": "review", "name": "reader"}))
+            return answer(text="dispatch checked")
+
+        self.api.respond = respond
+        win = self.window("setup")
+        win.send("try")
+        output = win.expect("dispatch checked")
+        self.assertEqual(len(self.api.requests), 2)
+        self.assertIn("已分配  reader", output)
+        self.assertNotIn("运行中  reader", output)
+        self.assertIn("未启动  reader", output)
+        self.assertIn("本轮 · 计划 1 · 启动 0 · 成功 0 · 失败 0 · 中断 0 · 未启动 1", output)
+        unit, = self.rpc("setup")["last_units"]
+        self.assertEqual((unit["status"], unit["started"]), ("not_started", False))
+        events = self.events("setup")
+        self.assertFalse(any(e["type"] == "subagent_started" for e in events))
+        result, = [e["payload"] for e in events if e["type"] == "subagent_result"]
+        self.assertEqual((result["status"], result["started"], result["ok"]), ("not_started", False, False))
 
     def resume_at(self, boundary):
         members = [{"name": name, "task": name, "files": []} for name in ("one", "two")]
