@@ -46,6 +46,38 @@ class ModelContext(CLI):
             with self.subTest(model=model):
                 self.assertEqual(self.lookup(model), (128000, 0.8))
 
+    def test_boundary_special_and_metadata_keys_match_snapshot_exactly(self):
+        models = json.loads(SNAPSHOT.read_text(encoding="utf-8"))["models"]
+        keys = list(models)
+        samples = [
+            keys[0],
+            keys[len(keys) // 2],
+            keys[-1],
+            MODEL,
+            next(k for k in keys if ":" in k),
+            next(k for k in keys if "@" in k),
+            next(k for k in keys if "~" in k),
+            next(k for k, v in models.items() if v[1] and k != MODEL),
+        ]
+        for k in samples:
+            with self.subTest(model=k):
+                self.assertEqual(self.lookup(k), (models[k][0], 0.8))
+
+        # Top-level JSON keys and special/escaped miss keys must never match as model IDs.
+        misses = [
+            "source",
+            "sha256",
+            "models",
+            "https://models.dev/api.json",
+            f'{MODEL}"',
+            f"{MODEL})",
+            f"{MODEL}\\u0029",
+            "nonexistent-model",
+        ]
+        for k in misses:
+            with self.subTest(miss=k):
+                self.assertEqual(self.lookup(k), (128000, 0.8))
+
 
 class Snapshot(unittest.TestCase):
     def test_snapshot_is_compact_and_retains_disagreement(self):
