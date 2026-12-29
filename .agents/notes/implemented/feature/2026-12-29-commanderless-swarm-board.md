@@ -1,13 +1,15 @@
 # Agent Note: 无指挥官蜂群看板模式，而非为多仓库各自启动独立指挥官
 
 Status: implemented
-Touches: CMakeLists.txt, config/defaults.json, src/core/**, src/corps/**, src/swarm/**, src/security/**, src/harness/**, src/event/**, src/plugin/**, src/tools/**, src/tui/**, src/web/**, src/main.cpp, ui/overview.*, tests/swarm_board.py, tests/board_*.py, tests/overview.*, tests/dashboard.py, tests/contracts.py, docs/**, README.md, README.zh-CN.md
+Touches: CMakeLists.txt, config/defaults.json, src/core/**, src/corps/**, src/swarm/**, src/security/**, src/harness/**, src/event/**, src/plugin/**, src/tools/**, src/tui/**, src/web/**, src/main.cpp, ui/overview.*, tests/swarm_board.py, tests/board_*.py, tests/overview.*, tests/overview_*.py, tests/batch_context.py, tests/dashboard.py, tests/contracts.py, docs/**, README.md, README.zh-CN.md
 
 ## Problem
 
 原有 kilncode 采用[兵团与蜂群的层级边界](../architecture/2026-12-27-corps-and-waves.md)：每个仓库须先启动独立的 kilncode 指挥官，跨项目协作依赖多个指挥官之间互发消息。当开发者想同时修改多个关联仓库，或让订阅制第三方 Agent（如 Claude Code、Codex）担任顶层规划大脑、同时调用 kilncode 里配置的执行模型并发干活时，每个仓库额外拉起一层指挥官启动与协调过重，外部 Agent 缺少安全的并发派工与精要看板入口，人类也缺少一屏只读看清本机军团/兵团与纯蜂群态势的视图。
 
 ## Decision
+
+终端和只读网页都使用同一份脱敏的成员状态，按波次区分同名执行者。只限制历史预览条数，执行中和排队成员始终可见。总览逐条校验，跳过无法解析的记录并报告数量。轮询复用正在进行的请求，按快照版本判断新旧。内置上下文表只建一次索引，精确匹配和用户手动覆盖顺序不变。
 
 调度退出码与成员汇总结果一致。发给 leader 的消息只交给当次派工调用方，公开看板和实时旁观事件不展示消息正文。是否保留接管权由每次派工决定，返回值和帮助明确下一步。模型读取列表按活跃度分页，输出接近预算时先省略重复路径并记录省略数量，保留可解析的身份、状态和最近报告。
 

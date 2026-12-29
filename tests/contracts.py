@@ -67,8 +67,8 @@ class Contracts(unittest.TestCase):
         self.assertIn('"Allow", "GET, HEAD"', overview_fn)
         self.assertIn("405", overview_fn)
         snapshot_fn = server.split("Json build_overview_snapshot(", 1)[1].split("bool stream_overview_events(", 1)[0]
-        self.assertIn("discover(cfg.paths, true, /*reap=*/false)", snapshot_fn)
-        self.assertIn("discover_swarms(cfg.paths, true, /*reap=*/false)", snapshot_fn)
+        self.assertIn("discover(cfg.paths, true, /*reap=*/false, &omitted)", snapshot_fn)
+        self.assertIn("discover_swarms(cfg.paths, true, /*reap=*/false, &omitted)", snapshot_fn)
         html = read("ui/overview.html").lower()
         js = read("ui/overview.js")
         for forbidden in ("<form", "<textarea", "<select"):

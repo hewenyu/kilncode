@@ -1,8 +1,10 @@
 #include "core/model_context.hpp"
 #include "assets.hpp"
 #include "core/common.hpp"
+#include <algorithm>
 #include <charconv>
 #include <string_view>
+#include <vector>
 
 namespace kilncode {
 namespace {
@@ -100,6 +102,25 @@ std::string_view canonical_models_slice(std::string_view snapshot) {
     return body;
 }
 
+// The updater writes one sorted ID per line. Keep views from each opening quote
+// to the end of the static snapshot so parse_pair can also see the final brace.
+// Escaped quotes, multiple keys per line or a different sort order use Json::parse.
+std::vector<std::string_view> model_index(std::string_view body) {
+    std::vector<std::string_view> rows;
+    for (size_t pos = skip_ws(body, 1); pos < body.size() && body[pos] != '}';) {
+        const auto row = body.substr(pos);
+        const auto newline = row.find('\n');
+        const auto line = row.substr(0, newline);
+        if (row.front() != '"' || std::count(line.begin(), line.end(), '"') != 2 ||
+            (!rows.empty() && rows.back() >= row))
+            return {};
+        rows.push_back(row);
+        if (newline == row.npos) break;
+        pos = skip_ws(body, pos + newline + 1);
+    }
+    return rows;
+}
+
 bool parse_pair(std::string_view body, size_t pos, ContextHint& out) {
     pos = skip_ws(body, pos);
     if (pos >= body.size() || body[pos] != ':') return false;
@@ -144,18 +165,13 @@ ContextHint fallback_lookup(const std::string& model) {
 } // namespace
 
 ContextHint public_context(const std::string& model) {
-    static const std::string_view models = canonical_models_slice(assets::model_context);
-    if (models.empty()) return fallback_lookup(model);
+    static const auto rows = model_index(canonical_models_slice(assets::model_context));
+    if (rows.empty()) return fallback_lookup(model);
 
-    const std::string needle = encode_snapshot_key(model);
-    for (size_t pos = models.find(needle); pos != std::string_view::npos;
-         pos = models.find(needle, pos + 1)) {
-        size_t before = pos;
-        while (before > 0 && is_ws(models[before - 1])) --before;
-        if (before == 0 || (models[before - 1] != '{' && models[before - 1] != ',')) continue;
-        ContextHint hint;
-        if (parse_pair(models, pos + needle.size(), hint)) return hint;
-    }
-    return {};
+    const auto needle = encode_snapshot_key(model);
+    const auto row = std::lower_bound(rows.begin(), rows.end(), needle);
+    if (row == rows.end() || !row->starts_with(needle)) return {};
+    ContextHint hint;
+    return parse_pair(*row, needle.size(), hint) ? hint : fallback_lookup(model);
 }
 } // namespace kilncode

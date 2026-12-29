@@ -125,7 +125,7 @@ void nonblocking(int fd) {
         system_error("set nonblocking IO");
     cloexec(fd);
 }
-Json discover(const Paths& paths, bool all, bool reap) {
+Json discover(const Paths& paths, bool all, bool reap, size_t* omitted) {
     Json rows = Json::array();
     auto root = paths.home / "workspaces";
     std::error_code ec;
@@ -162,8 +162,10 @@ Json discover(const Paths& paths, bool all, bool reap) {
                     if (row.empty() || !row.is_object() || !row.contains("corps_id") ||
                         !row.at("corps_id").is_string() ||
                         row.at("corps_id").get<std::string>() !=
-                            file.path().stem().stem().string())
+                            file.path().stem().stem().string()) {
+                        if (omitted) ++*omitted;
                         continue;
+                    }
                     row["online"] = alive(row, run, reap);
                     if (!reap && !row.at("online").get<bool>()) {
                         row["pid"] = 0;
@@ -175,6 +177,7 @@ Json discover(const Paths& paths, bool all, bool reap) {
                         (run / (row.at("corps_id").get<std::string>() + ".sock")).string();
                     rows.push_back(std::move(row));
                 } catch (const std::exception&) {
+                    if (omitted) ++*omitted;
                     continue;
                 }
             }
