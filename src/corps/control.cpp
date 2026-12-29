@@ -270,7 +270,7 @@ Json Corps::control(const Json& req) {
     throw Error("unknown control operation");
 }
 
-void Corps::pulse() {
+void Corps::pulse(const std::function<void()>& before_snapshot) {
     if (watching_) return;
     watching_ = true;
     struct Exit {
@@ -278,7 +278,10 @@ void Corps::pulse() {
         ~Exit() { value = false; }
     } exit{watching_};
     if (server_) {
-        server_->tick([this](const Json& req) { return control(req); });
+        server_->tick([this, &before_snapshot](const Json& req) {
+            if (before_snapshot && req.at("op") == "snapshot") before_snapshot();
+            return control(req);
+        });
         if (!approvals_.empty())
             approvals_.poll_console([this](const Json& ev) { emit(ev); }, [this] { refresh(); });
     }

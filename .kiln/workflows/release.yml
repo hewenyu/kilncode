@@ -37,7 +37,7 @@ jobs:
             -DKILNCODE_VERSION="${ver}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build build --parallel 2
-          ctest --test-dir build --output-on-failure --no-tests=error -j 2
+          sh tools/ctest.sh build --output-on-failure --no-tests=error -j 2
           cmake --install build --prefix dist/stage --strip
           mkdir -p dist
           mv dist/stage/bin/kilncode dist/kilncode
@@ -67,7 +67,7 @@ jobs:
             -DKILNCODE_VERSION="${ver}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build build-arm64 --parallel 4
-          ctest --test-dir build-arm64 --output-on-failure --no-tests=error -j 4
+          sh tools/ctest.sh build-arm64 --output-on-failure --no-tests=error -j 4
           cmake --install build-arm64 --prefix dist/stage-arm64 --strip
           mkdir -p dist/arm64 dist/amd64
           mv dist/stage-arm64/bin/kilncode dist/arm64/kilncode

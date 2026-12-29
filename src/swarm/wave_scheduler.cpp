@@ -851,15 +851,24 @@ void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
     auto& cfg = host_.settings();
     auto& approvals = approvals_;
     size_t remaining = ctx.jobs.size();
+    auto drain_progress = [&] {
+        for (size_t i = 0; i < ctx.jobs.size(); ++i) {
+            auto& job = ctx.jobs[i];
+            if (job.pid >= 0)
+                consume_job_frames(job, host_.active_units()[i], ctx.seen_approvals);
+        }
+    };
     while (remaining) {
-        host_.pulse();
+        // A commander's time slice can end between a drain and accepting an RPC.
+        // Recheck bounded batches after parsing a snapshot, before copying its rows.
+        drain_progress();
+        host_.pulse(drain_progress);
         std::vector<pollfd> fds;
         fds.reserve(remaining);
         for (size_t i = 0; i < ctx.jobs.size(); ++i) {
             auto& job = ctx.jobs[i];
             if (job.pid < 0) continue;
             auto& row = host_.active_units()[i];
-            consume_job_frames(job, row, ctx.seen_approvals);
             job.flush_outbound();
             if (host_.cancelled())
                 job.cancel(host_.paused() ? "paused" : "interrupted");

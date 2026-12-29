@@ -1,7 +1,7 @@
 # Agent Note: macOS 原生依赖收敛、APFS 大小写保护与 Kiln 多平台发布
 
 Status: implemented
-Touches: AGENTS.md, CMakeLists.txt, src/core/workspace.cpp, src/harness/**, tests/**, tools/verify-v1.mjs, npm/**, .kiln/**, .github/workflows/verify.yml, README.md, README.zh-CN.md, THIRD_PARTY.md, docs/architecture.md
+Touches: AGENTS.md, CMakeLists.txt, src/core/workspace.cpp, src/harness/**, tests/**, tools/verify-v1.mjs, tools/ctest.sh, npm/**, .kiln/**, .github/workflows/verify.yml, README.md, README.zh-CN.md, THIRD_PARTY.md, docs/architecture.md
 
 ## Problem
 
@@ -29,3 +29,7 @@ Touches: AGENTS.md, CMakeLists.txt, src/core/workspace.cpp, src/harness/**, test
 ## Consequences
 
 macOS 上仅需 Xcode 命令行工具和 CMake 即可编译运行，发布的 macOS 二进制不依赖 Homebrew 动态库。CI 与发版完全由 Kiln 自托管 Runner 承接，不再运行 GitHub Actions。带 `v*` 标签推送（或通过合并队列自动打标）会同时产出 GitHub Releases 资产与 npm 跨平台 CLI 包。Linux 预编译包面向 Debian 12 / Ubuntu 24.04+（glibc >= 2.36）并依赖系统 `libcurl.so.4` 与 `libcrypto.so.3`。
+
+Kiln 仅保留失败步骤的末尾 50 行。构建和发布执行相同的 CTest 参数，失败时在末尾重列失败用例名并透传退出码，不复制断言值或终端记录。
+
+Linux OCI 运行器的 2 个 CPU 同时执行两组 CTest，避免三组启动密集型测试在 ASan 构建中互相争抢。每组 120 秒不变。参数校验与其他 CLI 功能测试共用进程启动时限，断言仍要求错误退出、明确诊断、不产生模型请求。

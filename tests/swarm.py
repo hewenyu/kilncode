@@ -148,6 +148,56 @@ class Swarm(CLI):
         self.assertFalse((self.root / "build.txt").exists())
         self.assertTrue((self.root / "lint.txt").exists())
 
+    def test_snapshot_drains_worker_progress_before_answering(self):
+        # Queue a snapshot and worker updates while the commander is descheduled.
+        import os
+        import signal
+        import socket
+        import subprocess
+        from support import BIN
+
+        ready = threading.Event()
+        proceed = threading.Event()
+
+        def respond(body):
+            if outputs(body):
+                return answer(text="finished")
+            if body["input"][0]["content"] == "start":
+                return answer(call("spawn_unit", {"name": "watch", "task": "hold"}))
+            ready.set()
+            self.assertTrue(proceed.wait(8))
+            return answer(call("shell", {"command":
+                "touch ready; until test -e release; do sleep .05; done"}))
+
+        self.api.respond = respond
+        with subprocess.Popen([BIN, "swarm", "--name", "monitor", "start"], cwd=self.root,
+                              env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                self.assertTrue(ready.wait(8))
+                leader = self.rows("monitor")[0]
+                self.assertEqual(leader["pid"], proc.pid)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(6)
+                    os.kill(proc.pid, signal.SIGSTOP)
+                    try:
+                        _, status = os.waitpid(proc.pid, os.WUNTRACED)
+                        self.assertTrue(os.WIFSTOPPED(status))
+                        proceed.set()
+                        self.wait(lambda: (self.root / "ready").exists())
+                        client.connect(leader["socket"])
+                        client.sendall(b'{"op":"snapshot"}\n')
+                    finally:
+                        os.kill(proc.pid, signal.SIGCONT)
+                    with client.makefile("rb") as stream:
+                        row, = json.loads(stream.readline())["active_units"]
+                    self.assertEqual((row["status"], row.get("tool")), ("tool_running", "shell"))
+            finally:
+                proceed.set()
+                (self.root / "release").touch()
+                _, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, err)
+
     def test_worker_progress_tracks_dispatch_not_queued_calls(self):
         (self.root / "later.txt").write_text("private-output")
         task = {"name": "check", "task": "verify totals", "context": "private-context"}
@@ -161,7 +211,13 @@ class Swarm(CLI):
         try:
             # The entire batch is logged up front. The future read must not replace the running tool.
             self.wait(lambda: (self.root / "ready").exists())
-            active, = self.rpc("progress")["active_units"]
+            # The shell can signal readiness before the leader consumes its state frame.
+            def shell_snapshot():
+                active, = self.rpc("progress")["active_units"]
+                self.assertNotEqual(active.get("tool"), "read_file")
+                return active if active.get("tool") == "shell" else None
+
+            active = self.wait(shell_snapshot)
             self.assertEqual((active["status"], active.get("tool"), active.get("path")),
                              ("tool_running", "shell", "first.txt"))
             self.assertEqual(active["task"], "verify totals")
