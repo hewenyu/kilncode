@@ -135,9 +135,9 @@ class Dashboard(CLI):
             "--json",
         )
 
-        # Closed swarm board + open swarm board (waiting for takeover).
+        # Closed swarm board in repo_coexist (regression: inactive board must NOT show 同仓共存) + open board in repo_swarms.
         closed_board = json.loads(
-            self.cli("board", "open", "--repo", str(repo_swarms), "--name", "archived-hive",
+            self.cli("board", "open", "--repo", str(repo_coexist), "--name", "archived-hive",
                      "--task", "历史已归档任务", "--json").stdout
         )
         self.cli("board", "close", closed_board["session_id"], "--json")

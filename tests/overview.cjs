@@ -252,6 +252,16 @@ async function run() {
 
     // 3. Public pure swarm boards & expandable concise structured reports (including preserved failure reasons/risks).
     assert.equal(await page.locator("[data-swarm-id]").count(), snapshot.swarms.length);
+    for (const sw of snapshot.swarms) {
+      const card = page.locator(`[data-swarm-id="${sw.session_id}"]`);
+      const hasBadge = (await card.locator('[data-coexisting="true"]').count()) > 0;
+      const expectedCoexist = Boolean(sw.coexisting);
+      assert.equal(hasBadge, expectedCoexist,
+        `swarm ${sw.name} (${sw.state}) coexistence badge mismatch: expected ${expectedCoexist}, got ${hasBadge}`);
+      if (!sw.active) {
+        assert.equal(hasBadge, false, `inactive swarm ${sw.name} (${sw.state}) must not show 同仓共存`);
+      }
+    }
     const swarmWithReports = snapshot.swarms.find((item) => Array.isArray(item.reports) && item.reports.length > 0);
     if (swarmWithReports) {
       const card = page.locator(`[data-swarm-id="${swarmWithReports.session_id}"]`);
@@ -270,6 +280,16 @@ async function run() {
 
     // 4. Corps / Commander live activity & read-only approval notice.
     assert.equal(await page.locator("[data-corps-id]").count(), snapshot.corps.length);
+    for (const c of snapshot.corps) {
+      const card = page.locator(`[data-corps-id="${c.corps_id}"]`);
+      const hasBadge = (await card.locator('[data-coexisting="true"]').count()) > 0;
+      const expectedCoexist = Boolean(c.coexisting);
+      assert.equal(hasBadge, expectedCoexist,
+        `corps ${c.corps_id} coexistence badge mismatch: expected ${expectedCoexist}, got ${hasBadge}`);
+      if (!c.online) {
+        assert.equal(hasBadge, false, `offline corps ${c.corps_id} must not show 同仓共存`);
+      }
+    }
     const approvalCorps = snapshot.corps.find((c) => Number(c.pending_approvals_count || 0) > 0);
     if (approvalCorps) {
       const card = page.locator(`[data-corps-id="${approvalCorps.corps_id}"]`);

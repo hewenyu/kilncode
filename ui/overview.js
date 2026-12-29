@@ -429,7 +429,9 @@ function buildSwarmCard(s, coexistingRoots) {
   if (s.root) {
     meta.appendChild(makeTag("repo", "folder", basename(s.root), s.root));
   }
-  const isCoexisting = Boolean(s.coexisting) || (s.root && coexistingRoots.has(s.root));
+  const isCoexisting = typeof s.coexisting === "boolean"
+    ? s.coexisting
+    : Boolean(isSwarmActive(s) && s.root && coexistingRoots.has(s.root));
   if (isCoexisting) {
     const cTag = el("span", "tag coexist", "同仓共存");
     cTag.dataset.coexisting = "true";
@@ -592,7 +594,9 @@ function buildCorpsCard(c, summary, coexistingRoots) {
   if (c.root) {
     meta.appendChild(makeTag("repo", "folder", basename(c.root), c.root));
   }
-  const isCoexisting = Boolean(c.coexisting) || (c.online && c.root && coexistingRoots.has(c.root));
+  const isCoexisting = typeof c.coexisting === "boolean"
+    ? c.coexisting
+    : Boolean(c.online && c.root && coexistingRoots.has(c.root));
   if (isCoexisting) {
     const cTag = el("span", "tag coexist", "同仓共存");
     cTag.dataset.coexisting = "true";
