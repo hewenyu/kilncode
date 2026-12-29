@@ -1,0 +1,1508 @@
+#include "swarm/swarm_board.hpp"
+#include "corps/uds.hpp"
+#include "event/log.hpp"
+#include "harness/harness.hpp"
+#include "plugin/registry.hpp"
+#include "security/security.hpp"
+#include "swarm/wave_scheduler.hpp"
+#include "tools/dispatcher.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <iostream>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+
+namespace kilncode {
+namespace {
+
+constexpr int kDefaultApprovalTimeoutSec = 60;
+constexpr size_t kMaxStoredReports = 200;
+
+bool constant_time_eq(std::string_view a, std::string_view b) {
+    if (a.size() != b.size() || a.empty()) return false;
+    volatile unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    return diff == 0;
+}
+
+void check_controller(std::string_view id) {
+    if (id.empty() || id.size() > 64 || !std::isalnum(static_cast<unsigned char>(id.front())) ||
+        id.find_first_not_of(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:@-") != id.npos)
+        throw Error("invalid controller ID");
+}
+
+std::string generate_lease_token() {
+    return sha256(new_id() + ":" + new_id() + ":" + std::to_string(getpid()) + ":" +
+                  std::to_string(now_ms()));
+}
+
+bool board_alive(Json& row, const fs::path& swarms_dir, bool reap) {
+    const auto sid = row.at("session_id").get<std::string>();
+    if (!identifier(sid)) return false;
+    const auto pid = row.value("pid", 0);
+    if (!row.value("online", false) && pid <= 0) return false;
+    const auto lock_path = swarms_dir / (sid + ".lock");
+    if (!reap) {
+        Fd fd(open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        if (!fd) return false;
+        if (flock(fd.get(), LOCK_SH | LOCK_NB) == 0) return false;
+        return (errno == EWOULDBLOCK || errno == EAGAIN) && pid > 0 &&
+               (kill(pid, 0) == 0 || errno == EPERM);
+    }
+    auto shared = lock_file(lock_path, LOCK_SH | LOCK_NB);
+    if (!shared && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
+    if (shared && row.value("online", false)) {
+        shared = Fd();
+        auto owned = lock_file(lock_path, LOCK_EX | LOCK_NB);
+        if (!owned && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
+        if (!owned) return false;
+        const auto file = swarms_dir / (sid + ".meta.json");
+        auto latest = load_json(file);
+        if (latest.value("pid", 0) == pid && latest.value("online", false)) {
+            unlink((swarms_dir / (sid + ".sock")).c_str());
+            latest["revision"] = latest.value("revision", uint64_t{}) + 1;
+            latest["updated_ms"] = now_ms();
+            latest["online"] = false;
+            latest["pid"] = 0;
+            latest["pending_approvals"] = Json::array();
+            latest["active_units"] = Json::array();
+            if (latest.value("board_state", "") == "running") {
+                latest["board_state"] = "stopped";
+                latest["status"] = "stopped";
+                if (!latest.value("controller", "").empty())
+                    latest["last_controller"] = latest.at("controller");
+                latest["controller"] = "";
+                latest["lease_token_hash"] = "";
+            }
+            atomic_json(file, latest, true);
+            row = std::move(latest);
+        }
+    }
+    return false;
+}
+
+const ModelProfile& log_profile_or_empty(const Settings& cfg, const ModelProfile& empty,
+                                         ModelProfile& scratch) {
+    if (!cfg.configured()) return empty;
+    scratch = cfg.active(RoleKind::Executor);
+    return scratch;
+}
+
+Json board_routing(const Settings& cfg, const std::string& mode) {
+    if (!cfg.configured()) return Json::object();
+    auto all = cfg.routing();
+    Json out = Json::object();
+    if (all.contains("executor")) out["executor"] = all.at("executor");
+    if (mode == "auto" && all.contains("auditor")) out["auditor"] = all.at("auditor");
+    return out;
+}
+
+void restore_saved_executor(Settings& cfg, const Json& saved, const std::string& cli_executor,
+                            const std::string& cli_executor_effort, bool require_confirm) {
+    if (!cfg.configured()) return;
+    const auto routes = saved.value("routing", Json::object());
+    if (!routes.is_object() && !routes.is_null()) throw Error("invalid saved routing");
+    if (routes.is_object() && routes.contains("executor") && routes.at("executor").is_object()) {
+        const auto& r = routes.at("executor");
+        if (!r.contains("profile") || !r.at("profile").is_string())
+            throw Error("invalid saved routing for executor");
+        const auto profile = r.at("profile").get<std::string>();
+        if (cli_executor.empty() || cli_executor == profile) {
+            auto found = cfg.profiles.find(profile);
+            if (found == cfg.profiles.end() || r.value("target", "") != found->second.target_id()) {
+                if (require_confirm && cli_executor.empty())
+                    throw Error("模型或服务已变更，或原地址无法确认。请用 kilncode models 核对后，"
+                                "在 resume 时明确指定 --executor <执行配置>");
+            } else {
+                auto level = r.value("reasoning_level", Json(nullptr));
+                if (!level.is_null() && !level.is_string())
+                    throw Error("invalid saved reasoning_level for executor");
+                cfg.assign("executor", profile,
+                           !cli_executor_effort.empty() ? cli_executor_effort
+                           : level.is_string()          ? level.get<std::string>()
+                                                        : "");
+            }
+        }
+    }
+    if (saved.contains("session_windows") && saved.at("session_windows").is_object()) {
+        for (const auto& [name, w] : saved.at("session_windows").items()) {
+            auto found = cfg.profiles.find(name);
+            if (found == cfg.profiles.end() || !w.is_object() ||
+                w.value("target", "") != found->second.target_id())
+                continue;
+            const auto& limit = w.at("context_limit");
+            if (!limit.is_number_integer() || limit < 64 || limit > 16000000)
+                throw Error("invalid saved context_limit");
+            cfg.set_context(name, limit.get<uint32_t>(), w.at("compact_ratio").get<double>(),
+                            false);
+        }
+    }
+    if (!cli_executor.empty() || !cli_executor_effort.empty()) {
+        cfg.assign("executor", cli_executor.empty() ? cfg.executor : cli_executor,
+                   cli_executor_effort);
+    }
+}
+
+Json unit_task_schema(const Settings& cfg) {
+    auto str = [](std::string desc) { return Json{{"type", "string"}, {"description", desc}}; };
+    auto integer = [](int max) { return Json{{"type", "integer"}, {"minimum", 1}, {"maximum", max}}; };
+    auto path = str("Relative path in this workspace");
+    return {{"type", "object"},
+            {"properties",
+             {{"name", str("Short unique name")},
+              {"task", str("Self-contained task, constraints and expected report")},
+              {"context", str("Relevant local context only")},
+              {"files", {{"type", "array"}, {"items", path}}},
+              {"required_tools",
+               {{"type", "array"},
+                {"items", {{"type", "string"}, {"enum", {"read_file", "edit_file", "shell"}}}}}},
+              {"preset", str("Installed role preset")},
+              {"max_turns", integer(cfg.unit_turns)},
+              {"timeout_sec", integer(cfg.timeout)}}},
+            {"required", Json::array({"task"})},
+            {"additionalProperties", false}};
+}
+
+Json parse_units_input(const BoardOptions& opt, const Settings& cfg) {
+    const int sources = (!opt.units.empty() ? 1 : 0) + (!opt.units_json.empty() ? 1 : 0) +
+                        (!opt.units_file.empty() ? 1 : 0);
+    if (sources == 0)
+        throw Error("dispatch requires --unit JSON, --units-json JSON, or --units-file PATH");
+    if (sources > 1)
+        throw Error("choose only one of --unit, --units-json, or --units-file");
+
+    Json raw_units = Json::array();
+    if (!opt.units.empty()) {
+        for (const auto& item : opt.units) {
+            auto parsed = Json::parse(item);
+            if (!parsed.is_object()) throw Error("each --unit must be a JSON object");
+            raw_units.push_back(std::move(parsed));
+        }
+    } else {
+        std::string text;
+        if (!opt.units_json.empty()) {
+            text = opt.units_json;
+        } else if (opt.units_file == "-") {
+            constexpr size_t kMaxStdin = 1024 * 1024;
+            char buf[8192];
+            while (std::cin.read(buf, sizeof(buf)) || std::cin.gcount() > 0) {
+                auto n = static_cast<size_t>(std::cin.gcount());
+                if (text.size() + n > kMaxStdin) throw Error("units input exceeds 1 MiB");
+                text.append(buf, n);
+            }
+        } else {
+            text = slurp(opt.units_file, 1024 * 1024, true);
+        }
+        auto parsed = Json::parse(text);
+        if (parsed.is_array()) {
+            raw_units = std::move(parsed);
+        } else if (parsed.is_object() && parsed.contains("units") && parsed.at("units").is_array()) {
+            raw_units = std::move(parsed.at("units"));
+        } else if (parsed.is_object()) {
+            raw_units.push_back(std::move(parsed));
+        } else {
+            throw Error("units input must be a JSON object or array of unit objects");
+        }
+    }
+    if (raw_units.empty()) throw Error("dispatch requires at least one unit task");
+    if (raw_units.size() > static_cast<size_t>(cfg.slots))
+        throw Error("max_concurrent_units exceeded, limit " + std::to_string(cfg.slots));
+
+    const auto schema = unit_task_schema(cfg);
+    for (auto& task : raw_units) {
+        if (!task.is_object()) throw Error("each unit must be a JSON object");
+        // Never allow per-task dispatch hints to override the user's configured executor route.
+        task.erase("profile");
+        task.erase("reasoning_level");
+        ToolDispatcher::validate(schema, task, "unit", true);
+    }
+    return raw_units;
+}
+
+Json compact_report(const Json& report, const Settings& cfg) {
+    Json out = {{"unit_id", report.value("actor", "")},
+                {"name", cfg.clean(report.value("name", ""))},
+                {"wave_index", report.value("wave_index", uint64_t{})},
+                {"turn_id", report.value("turn_id", uint64_t{})},
+                {"status", report.value("status", report.value("ok", false) ? "done" : "error")},
+                {"ok", report.value("ok", false)},
+                {"process_ok", report.value("process_ok", false)},
+                {"started", report.value("started", true)},
+                {"task", one_line(cfg.clean(report.value("task", "")), 240)},
+                {"summary", clip(cfg.clean(report.value("summary", "")), 400)},
+                {"changes", Json::array()},
+                {"risks", Json::array()},
+                {"finished_ms", report.value("finished_ms", now_ms())}};
+    if (report.contains("changes") && report.at("changes").is_array()) {
+        for (const auto& c : report.at("changes")) {
+            if (!c.is_string()) continue;
+            if (out["changes"].size() >= 50) break;
+            out["changes"].push_back(cfg.clean(c.get<std::string>()));
+        }
+    }
+    if (report.contains("risks") && report.at("risks").is_array()) {
+        for (const auto& r : report.at("risks")) {
+            if (!r.is_string()) continue;
+            if (out["risks"].size() >= 8) break;
+            out["risks"].push_back(clip(cfg.clean(r.get<std::string>()), 200));
+        }
+    }
+    cfg.scrub(out);
+    return out;
+}
+
+std::string build_progress_summary(const Json& raw) {
+    const auto state = raw.value("board_state", "open");
+    const auto status = raw.value("status", state);
+    const auto active = raw.contains("active_units") && raw.at("active_units").is_array()
+                            ? raw.at("active_units").size()
+                            : size_t{};
+    size_t ok_count = 0, fail_count = 0;
+    if (raw.contains("reports") && raw.at("reports").is_array()) {
+        for (const auto& r : raw.at("reports")) {
+            if (r.is_object() && r.value("ok", false))
+                ++ok_count;
+            else
+                ++fail_count;
+        }
+    }
+    const auto controller = raw.value("controller", "");
+    std::string out = status;
+    if (!controller.empty()) out += " · controller=" + controller;
+    if (active) out += " · active=" + std::to_string(active);
+    if (ok_count || fail_count)
+        out += " · done=" + std::to_string(ok_count) + " failed=" + std::to_string(fail_count);
+    return one_line(out, 300);
+}
+
+std::unique_ptr<Settings> make_scrubber(const Paths& base_paths, const std::string& root) {
+    try {
+        if (!root.empty() && fs::is_directory(root)) return std::make_unique<Settings>(Paths(root));
+    } catch (...) {
+    }
+    try {
+        return std::make_unique<Settings>(base_paths, std::string{}, true);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void print_board_line(const Json& b) {
+    const auto state = b.value("state", "open");
+    const auto status = b.value("status", state);
+    const bool active = b.value("active", false);
+    const auto& ctrl = b.at("controller");
+    std::cout << (active ? "● " : "○ ") << printable(b.value("name", "")) << "  ("
+              << printable(b.value("session_id", "")) << ")  " << printable(state);
+    if (status != state) std::cout << "/" << printable(status);
+    std::cout << "  " << printable(b.value("permission_mode", "full"));
+    if (ctrl.value("taken_over", false))
+        std::cout << "  controller=" << printable(ctrl.value("owner", ""));
+    if (!b.value("executor_model", "").empty())
+        std::cout << "  exec=" << printable(b.value("executor_model", ""));
+    std::cout << "  " << printable(one_line(b.value("root", ""), 160)) << "\n";
+    if (!b.value("goal", "").empty())
+        std::cout << "  goal: " << printable(one_line(b.value("goal", ""), 200)) << "\n";
+    if (b.contains("reports") && b.at("reports").is_array() && !b.at("reports").empty()) {
+        for (const auto& r : b.at("reports")) {
+            std::cout << "  ↳ [" << (r.value("ok", false) ? "ok" : "fail") << "] "
+                      << printable(r.value("name", "")) << " (" << printable(r.value("unit_id", ""))
+                      << "): " << printable(one_line(r.value("summary", ""), 160)) << "\n";
+        }
+    }
+}
+
+class SwarmBoardRunner final : public WaveHost {
+    Settings cfg_;
+    std::string session_id_, name_;
+    Fd lock_;
+    int approval_timeout_sec_;
+    Json meta_;
+    std::set<std::string> changes_;
+    std::unique_ptr<Log> log_;
+    std::unique_ptr<Server> server_;
+    Harness files_;
+    Registry plugins_;
+    ApprovalBroker approvals_;
+    WaveScheduler scheduler_;
+    uint64_t turn_id_ = 0;
+    uint64_t wave_ = 0;
+    Clock::time_point next_reap_{};
+    bool watching_ = false;
+    bool stop_ = false;
+    bool close_on_exit_ = false;
+    bool wave_started_ = false;
+    std::string pending_controller_, pending_lease_hash_, pending_task_, pending_label_;
+
+    void emit(const Json& event) {
+        if (!server_) return;
+        if (event.contains("provider_opaque")) {
+            auto cleaned = event;
+            cleaned.erase("provider_opaque");
+            server_->publish(cleaned);
+        } else {
+            server_->publish(event);
+        }
+    }
+
+    Json control(const Json& req) {
+        const auto op = req.at("op").get<std::string>();
+        if (req.contains("target_session_id") && req.at("target_session_id") != session_id_)
+            throw Error("session changed: " + session_id_);
+        if (op == "snapshot") return sanitize_swarm_public(meta_, &cfg_, 20, true);
+        if (op == "resolve_approval") {
+            const auto id = req.at("approval_id").get<std::string>();
+            if (!approvals_.decide(
+                    id, req.at("decision"), cfg_.clean(req.value("note", "")),
+                    [this](const Json& ev) { emit(ev); }, [this] { refresh(); }))
+                throw Error("approval is already resolved or unknown");
+            return {{"approval_id", id}, {"resolved", true}};
+        }
+        if (op == "control") {
+            const auto action = req.at("action").get<std::string>();
+            if (action == "shutdown") {
+                stop_ = true;
+                close_on_exit_ = true;
+                interrupted = 1;
+                refresh();
+                return {{"action", "shutdown"}, {"status", "closing"}, {"session_id", session_id_}};
+            }
+            throw Error("operation not supported on commanderless swarm board");
+        }
+        throw Error("operation not supported on commanderless swarm board");
+    }
+
+  public:
+    SwarmBoardRunner(Settings cfg, Json meta, Fd lock, int approval_timeout_sec)
+        : cfg_(std::move(cfg)), session_id_(meta.at("session_id").get<std::string>()),
+          name_(meta.value("name", session_id_)), lock_(std::move(lock)),
+          approval_timeout_sec_(approval_timeout_sec), meta_(std::move(meta)),
+          files_(cfg_, session_id_, session_id_), plugins_(cfg_),
+          approvals_(cfg_, session_id_, session_id_, -1, {}, cfg_.paths.swarms),
+          scheduler_(*this, files_, plugins_, approvals_) {
+        plugins_.reload();
+        for (const auto& c : meta_.value("changes", Json::array()))
+            if (c.is_string()) changes_.insert(c.get<std::string>());
+        wave_ = meta_.value("wave", uint64_t{});
+        log_ = std::make_unique<Log>(cfg_, session_id_, session_id_,
+                                     cfg_.paths.sessions / (session_id_ + ".jsonl"), true,
+                                     RoleKind::Executor);
+        log_->repair();
+        turn_id_ = log_->seq() + 1;
+        files_.turn_id = turn_id_;
+    }
+
+    const Settings& settings() const override { return cfg_; }
+    const std::string& host_id() const override { return session_id_; }
+    const std::string& session_id() const override { return session_id_; }
+    const std::string& actor() const override { return session_id_; }
+    bool is_unit() const override { return false; }
+    bool is_headless() const override { return true; }
+    uint64_t turn_id() const override { return turn_id_; }
+    uint64_t wave() const override { return wave_; }
+    bool cancelled() const override { return interrupted || terminating || stop_; }
+    bool paused() const override { return false; }
+    fs::path wave_parent_dir() const override { return cfg_.paths.swarms; }
+    fs::path policy_dir() const override { return cfg_.paths.swarms; }
+    Json& active_units() override { return meta_.at("active_units"); }
+    bool wave_started() const { return wave_started_; }
+    bool closed_by_stop() const { return close_on_exit_; }
+    const Json& meta() const { return meta_; }
+
+    void begin_wave() override {
+        wave_started_ = true;
+        ++wave_;
+        server_ = std::make_unique<Server>(cfg_.paths.swarm_socket(session_id_));
+        meta_["online"] = true;
+        meta_["pid"] = getpid();
+        meta_["board_state"] = "running";
+        meta_["status"] = "running";
+        meta_["controller"] = pending_controller_;
+        meta_["lease_token_hash"] = pending_lease_hash_;
+        meta_["task"] = pending_task_;
+        meta_["label"] = pending_label_;
+        meta_["socket"] = cfg_.paths.swarm_socket(session_id_).string();
+        meta_["permission_mode"] = cfg_.mode();
+        meta_["max_concurrent_units"] = cfg_.slots;
+        meta_["approval_timeout_sec"] = approval_timeout_sec_;
+        meta_["routing"] = board_routing(cfg_, cfg_.mode());
+        meta_["session_windows"] = cfg_.session_windows;
+        meta_["wave"] = wave_;
+        meta_["active_units"] = Json::array();
+        meta_["pending_approvals"] = Json::array();
+        log_->append("board_state", {{"state", "running"},
+                                     {"controller", meta_.value("controller", "")},
+                                     {"permission_mode", cfg_.mode()},
+                                     {"task", meta_.value("task", "")}});
+    }
+
+    void assign_unit(const Json& row, const ModelProfile& route) override {
+        log_->append("subagent_spawn", row, nullptr, &route);
+        active_units().push_back(row);
+    }
+
+    void start_unit(Json& row, const ModelProfile& route) override {
+        row["started"] = true;
+        row["status"] = "running";
+        Json start = {{"status", "running"}};
+        for (auto field : {"turn_id", "wave_index", "wave_size", "call_id", "actor", "name",
+                           "started", "route_source", "profile", "provider", "model",
+                           "reasoning_level"})
+            start[field] = row.at(field);
+        log_->append("subagent_started", start, nullptr, &route);
+        refresh();
+    }
+
+    void complete_unit(Json& row, Json& report, const ModelProfile& route) override {
+        const char* status = !row.at("started").get<bool>()          ? "not_started"
+                             : report.value("interrupted", false)    ? "interrupted"
+                             : report.value("ok", false)             ? "done"
+                                                                     : "error";
+        row["finished_ms"] = now_ms();
+        for (auto field : {"turn_id", "wave_index", "wave_size", "call_id", "actor", "name",
+                           "started", "route_source", "profile", "provider", "model",
+                           "reasoning_level"})
+            report[field] = row.at(field);
+        report["status"] = status;
+        report["task"] = row.value("task", "");
+        report["finished_ms"] = row.at("finished_ms");
+        log_->append("subagent_result", report, nullptr, &route);
+        row["started"] = report.value("started", true);
+        row["status"] = status;
+        row["changes"] = report.value("changes", Json::array());
+        row["summary"] = clip(cfg_.clean(report.value("summary", "")), 400);
+        if (report.contains("changes") && report.at("changes").is_array()) {
+            for (const auto& c : report.at("changes"))
+                if (c.is_string()) changes_.insert(c.get<std::string>());
+        }
+        if (!meta_.contains("reports") || !meta_.at("reports").is_array())
+            meta_["reports"] = Json::array();
+        meta_["reports"].push_back(compact_report(report, cfg_));
+        if (meta_["reports"].size() > kMaxStoredReports)
+            meta_["reports"].erase(meta_["reports"].begin(),
+                                   meta_["reports"].end() - kMaxStoredReports);
+        refresh();
+    }
+
+    void finish_wave() override {
+        if (!meta_.contains("last_units") || !meta_.at("last_units").is_array())
+            meta_["last_units"] = Json::array();
+        for (auto& row : active_units()) meta_["last_units"].push_back(std::move(row));
+        if (meta_["last_units"].size() > kMaxStoredReports)
+            meta_["last_units"].erase(meta_["last_units"].begin(),
+                                      meta_["last_units"].end() - kMaxStoredReports);
+        meta_["active_units"] = Json::array();
+        refresh();
+    }
+
+    void refresh(bool notify = true) override {
+        const auto status = meta_.value("online", false)
+                                ? (!approvals_.empty() ? std::string("awaiting_approval")
+                                                       : (close_on_exit_ ? std::string("closing")
+                                                                         : std::string("running")))
+                                : meta_.value("status", "stopped");
+        meta_["revision"] = meta_.value("revision", uint64_t{}) + 1;
+        meta_["updated_ms"] = now_ms();
+        meta_["status"] = status;
+        meta_["wave"] = wave_;
+        meta_["changes"] = changes_;
+        meta_["seq"] = log_->seq();
+        auto pending = approvals_.pending_array();
+        cfg_.scrub(pending);
+        meta_["pending_approvals"] = std::move(pending);
+        atomic_json(cfg_.paths.swarm_meta(session_id_), meta_, true);
+        if (notify) {
+            emit({{"type", "state"},
+                  {"session_id", session_id_},
+                  {"name", name_},
+                  {"status", status},
+                  {"ts_ms", now_ms()},
+                  {"snapshot", sanitize_swarm_public(meta_, &cfg_, 20, true)}});
+        }
+    }
+
+    void pulse() override {
+        if (watching_) return;
+        watching_ = true;
+        struct Guard {
+            bool& v;
+            ~Guard() { v = false; }
+        } guard{watching_};
+        if (server_) server_->tick([this](const Json& req) { return control(req); });
+        if (!approvals_.empty()) {
+            approvals_.expire_pending(
+                approval_timeout_sec_, [this](const Json& ev) { emit(ev); }, [this] { refresh(); });
+        }
+        if (Clock::now() >= next_reap_) {
+            next_reap_ = Clock::now() + std::chrono::milliseconds(100);
+            plugins_.reap();
+        }
+    }
+
+    void check() override {
+        pulse();
+        if (interrupted || terminating || stop_) throw Cancelled("interrupted");
+    }
+
+    void worker_event(const Json& event) override {
+        if (event.value("type", "") == "file_mutation" && event.contains("payload") &&
+            event.at("payload").is_object() && event.at("payload").contains("path") &&
+            event.at("payload").at("path").is_string()) {
+            changes_.insert(event.at("payload").at("path").get<std::string>());
+        }
+        emit(event);
+    }
+
+    void close_pending(const std::string& actor) override {
+        approvals_.close_actor(
+            actor, *log_, [this](const Json& ev) { emit(ev); }, [this] { refresh(); });
+    }
+
+    Result execute_wave(const Json& units, bool keep_open, std::string controller,
+                        std::string lease_hash, std::string task, std::string label) {
+        pending_controller_ = std::move(controller);
+        pending_lease_hash_ = std::move(lease_hash);
+        pending_task_ = std::move(task);
+        pending_label_ = std::move(label);
+
+        Result res;
+        std::exception_ptr err;
+        try {
+            res = scheduler_.spawn({{"units", units}}, {"board_" + new_id()});
+        } catch (...) {
+            err = std::current_exception();
+        }
+
+        approvals_.clear_all();
+        if (err && !wave_started_) {
+            // Validation failed before begin_wave(): zero metadata or log mutations occurred.
+            server_.reset();
+            std::rethrow_exception(err);
+        }
+
+        meta_["online"] = false;
+        meta_["pid"] = 0;
+        meta_["active_units"] = Json::array();
+        meta_["pending_approvals"] = Json::array();
+        meta_.erase("socket");
+
+        if (close_on_exit_) {
+            meta_["board_state"] = "closed";
+            meta_["status"] = "closed";
+            if (!meta_.value("controller", "").empty())
+                meta_["last_controller"] = meta_.at("controller");
+            meta_["controller"] = "";
+            meta_["lease_token_hash"] = "";
+        } else if (keep_open && !err && !interrupted && !terminating) {
+            meta_["board_state"] = "running";
+            meta_["status"] = "claimed";
+        } else {
+            meta_["board_state"] = "stopped";
+            meta_["status"] = "stopped";
+            if (!meta_.value("controller", "").empty())
+                meta_["last_controller"] = meta_.at("controller");
+            meta_["controller"] = "";
+            meta_["lease_token_hash"] = "";
+        }
+        try {
+            log_->append("board_state", {{"state", meta_.at("board_state")},
+                                         {"status", meta_.at("status")},
+                                         {"last_controller", meta_.value("last_controller", "")}});
+        } catch (...) {
+        }
+        refresh(false);
+        emit({{"type", "offline"}, {"session_id", session_id_}, {"status", meta_.at("status")}});
+        server_.reset();
+        if (err) std::rethrow_exception(err);
+        return res;
+    }
+};
+
+void signal_shutdown_if_online(const Json& row) {
+    if (!row.value("online", false)) return;
+    const auto sid = row.at("session_id").get<std::string>();
+    const auto sock_str = row.value("socket", std::string{});
+    if (!sock_str.empty()) {
+        try {
+            (void)rpc(fs::path(sock_str),
+                      {{"op", "control"}, {"action", "shutdown"}, {"target_session_id", sid}},
+                      1500);
+            return;
+        } catch (...) {
+        }
+    }
+    const auto pid = row.value("pid", 0);
+    if (pid <= 0 || pid == getpid()) return;
+    const auto root = row.value("root", std::string{});
+    if (root.empty()) return;
+    try {
+        Paths p(root);
+        auto lock_path = p.swarm_lock(sid);
+        Fd fd(open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        if (!fd) return;
+        if (flock(fd.get(), LOCK_SH | LOCK_NB) == 0) return; // Runner already exited cleanly.
+        if (errno == EWOULDBLOCK || errno == EAGAIN) kill(pid, SIGTERM);
+    } catch (...) {
+    }
+}
+
+Json stop_and_close_one(const Paths& base_paths, const Json& initial_row) {
+    const auto sid = initial_row.at("session_id").get<std::string>();
+    const auto root = initial_row.at("root").get<std::string>();
+    Paths p(root);
+    p.init();
+    const auto lock_path = p.swarm_lock(sid);
+    const auto meta_path = p.swarm_meta(sid);
+
+    Fd lock = lock_file(lock_path, LOCK_EX | LOCK_NB);
+    if (!lock) {
+        signal_shutdown_if_online(initial_row);
+        auto deadline = Clock::now() + std::chrono::milliseconds(4000);
+        while (!lock && Clock::now() < deadline) {
+            lock = lock_file(lock_path, LOCK_EX | LOCK_NB);
+            if (lock) break;
+            poll(nullptr, 0, 25);
+        }
+        if (!lock) {
+            auto cur = load_json(meta_path);
+            const auto pid = cur.value("pid", initial_row.value("pid", 0));
+            if (pid > 0 && pid != getpid()) {
+                kill(pid, SIGTERM);
+                auto term_end = Clock::now() + std::chrono::milliseconds(1500);
+                while (!lock && Clock::now() < term_end) {
+                    lock = lock_file(lock_path, LOCK_EX | LOCK_NB);
+                    if (lock) break;
+                    poll(nullptr, 0, 25);
+                }
+                if (!lock) {
+                    kill(pid, SIGKILL);
+                    auto kill_end = Clock::now() + std::chrono::milliseconds(1500);
+                    while (!lock && Clock::now() < kill_end) {
+                        lock = lock_file(lock_path, LOCK_EX | LOCK_NB);
+                        if (lock) break;
+                        poll(nullptr, 0, 25);
+                    }
+                }
+            }
+        }
+        if (!lock) throw Error("timed out stopping active swarm board: " + sid);
+    }
+
+    auto meta = load_json(meta_path);
+    if (meta.empty()) throw Error("swarm board disappeared: " + sid);
+    const bool already_closed = meta.value("board_state", "") == "closed";
+    unlink(p.swarm_socket(sid).c_str());
+    if (!already_closed) {
+        if (!meta.value("controller", "").empty())
+            meta["last_controller"] = meta.at("controller");
+        meta["board_state"] = "closed";
+        meta["status"] = "closed";
+        meta["online"] = false;
+        meta["pid"] = 0;
+        meta["controller"] = "";
+        meta["lease_token_hash"] = "";
+        meta["active_units"] = Json::array();
+        meta["pending_approvals"] = Json::array();
+        meta.erase("socket");
+        meta["revision"] = meta.value("revision", uint64_t{}) + 1;
+        meta["updated_ms"] = now_ms();
+        try {
+            Settings cfg(p, meta.value("permission_mode", "full"));
+            Log log(cfg, sid, sid, p.sessions / (sid + ".jsonl"), true, RoleKind::Executor);
+            ModelProfile empty, scratch;
+            log.append("board_state",
+                       {{"state", "closed"}, {"last_controller", meta.value("last_controller", "")}},
+                       nullptr, &log_profile_or_empty(cfg, empty, scratch));
+            meta["seq"] = log.seq();
+        } catch (...) {
+        }
+        atomic_json(meta_path, meta, true);
+    }
+    auto scrubber = make_scrubber(base_paths, root);
+    return sanitize_swarm_public(meta, scrubber.get(), 20, false);
+}
+
+Json resume_one_board(const Paths& base_paths, const std::string& id_or_name,
+                      const std::string& task, const std::string& cli_permission,
+                      const std::string& cli_executor, const std::string& cli_executor_effort,
+                      int slots) {
+    auto found = find_swarm_board(base_paths, id_or_name, true);
+    if (!found) throw Error("unknown swarm board: " + id_or_name);
+    const auto sid = found->at("session_id").get<std::string>();
+    const auto root = found->at("root").get<std::string>();
+    Paths p(root);
+    p.init();
+    auto lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
+    if (!lock) throw Error("swarm board is currently running: " + sid);
+
+    auto meta = load_json(p.swarm_meta(sid));
+    if (meta.empty()) throw Error("swarm board disappeared: " + sid);
+    const auto prev_state = meta.value("board_state", "");
+    if (prev_state != "stopped" && prev_state != "closed")
+        throw Error("swarm board is already active (" + prev_state + "): " + sid);
+
+    std::string saved_mode = meta.value("permission_mode", "full");
+    if (saved_mode != "full" && saved_mode != "auto")
+        throw Error("invalid saved permission_mode");
+    const std::string effective_mode = !cli_permission.empty() ? cli_permission : saved_mode;
+    Settings cfg(p, effective_mode);
+    cfg.set_permission(effective_mode);
+    if (!cfg.configured() && (!cli_executor.empty() || !cli_executor_effort.empty()))
+        throw Error("仅支持为已配置的模型设置执行路由，请先运行 kilncode 并用 /provider 配置。");
+    restore_saved_executor(cfg, meta, cli_executor, cli_executor_effort, true);
+
+    int effective_slots = slots;
+    if (!effective_slots && meta.contains("max_concurrent_units") &&
+        meta.at("max_concurrent_units").is_number_integer()) {
+        int saved_slots = meta.at("max_concurrent_units").get<int>();
+        if (saved_slots < 1 || saved_slots > 32) throw Error("invalid saved max_concurrent_units");
+        effective_slots = saved_slots;
+    }
+    if (effective_slots) cfg.slots = effective_slots;
+
+    Log log(cfg, sid, sid, p.sessions / (sid + ".jsonl"), true, RoleKind::Executor);
+    log.repair();
+    ModelProfile empty, scratch;
+    const auto& used = log_profile_or_empty(cfg, empty, scratch);
+    const auto routing = board_routing(cfg, cfg.mode());
+
+    if (!trim(task).empty()) {
+        auto clean_task = clip(cfg.clean(trim(task)), 800);
+        meta["task"] = clean_task;
+        meta["label"] = short_label(clean_task);
+    }
+    meta["board_state"] = "open";
+    meta["status"] = "open";
+    meta["online"] = false;
+    meta["pid"] = 0;
+    meta["controller"] = "";
+    meta["lease_token_hash"] = "";
+    meta["permission_mode"] = cfg.mode();
+    meta["max_concurrent_units"] = cfg.slots;
+    meta["routing"] = routing;
+    meta["session_windows"] = cfg.session_windows;
+    meta["active_units"] = Json::array();
+    meta["pending_approvals"] = Json::array();
+    meta.erase("socket");
+    log.append("session_meta",
+               {{"kind", "resume"},
+                {"mode", "swarm_board"},
+                {"schema", 1},
+                {"session_id", sid},
+                {"name", meta.value("name", sid)},
+                {"root", p.root.string()},
+                {"permission_mode", cfg.mode()},
+                {"routing", routing}},
+               nullptr, &used);
+    log.append("board_state",
+               {{"state", "open"}, {"resumed_from", prev_state}, {"task", meta.value("task", "")}},
+               nullptr, &used);
+    meta["seq"] = log.seq();
+    meta["revision"] = meta.value("revision", uint64_t{}) + 1;
+    meta["updated_ms"] = now_ms();
+    atomic_json(p.swarm_meta(sid), meta, true);
+    return sanitize_swarm_public(meta, &cfg, 20, false);
+}
+
+} // namespace
+
+Json discover_swarms(const Paths& paths, bool all, bool reap) {
+    Json rows = Json::array();
+    auto root = paths.home / "workspaces";
+    std::error_code ec;
+    if (!fs::exists(root, ec) || ec) return rows;
+    fs::directory_iterator work_it(root, fs::directory_options::skip_permission_denied, ec);
+    if (ec) return rows;
+    for (; work_it != fs::directory_iterator(); work_it.increment(ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        try {
+            const auto& work = *work_it;
+            std::error_code item_ec;
+            if ((!all && work.path() != paths.space) || work.is_symlink(item_ec) || item_ec)
+                continue;
+            auto swarms = work.path() / "swarms";
+            if (!fs::is_directory(swarms, item_ec) || item_ec) continue;
+            fs::directory_iterator file_it(swarms, fs::directory_options::skip_permission_denied,
+                                           item_ec);
+            if (item_ec) continue;
+            for (; file_it != fs::directory_iterator(); file_it.increment(item_ec)) {
+                if (item_ec) {
+                    item_ec.clear();
+                    continue;
+                }
+                try {
+                    const auto& file = *file_it;
+                    std::error_code file_ec;
+                    if (!file.path().string().ends_with(".meta.json") ||
+                        file.is_symlink(file_ec) || file_ec)
+                        continue;
+                    auto row = load_json(file.path());
+                    if (row.empty() || !row.is_object() ||
+                        row.value("kind", "") != "swarm_board" ||
+                        !row.contains("session_id") || !row.at("session_id").is_string() ||
+                        row.at("session_id").get<std::string>() !=
+                            file.path().stem().stem().string())
+                        continue;
+                    const bool was_online = row.value("online", false);
+                    const bool live = board_alive(row, swarms, reap);
+                    row["online"] = live;
+                    if (!live) {
+                        row["pid"] = 0;
+                        row["active_units"] = Json::array();
+                        row["pending_approvals"] = Json::array();
+                        if (!reap && was_online && row.value("board_state", "") == "running") {
+                            row["board_state"] = "stopped";
+                            row["status"] = "stopped";
+                            if (!row.value("controller", "").empty())
+                                row["last_controller"] = row.at("controller");
+                            row["controller"] = "";
+                            row["lease_token_hash"] = "";
+                        }
+                    } else {
+                        row["socket"] =
+                            (swarms / (row.at("session_id").get<std::string>() + ".sock")).string();
+                    }
+                    rows.push_back(std::move(row));
+                } catch (const std::exception&) {
+                    continue;
+                }
+            }
+        } catch (const std::exception&) {
+            continue;
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const Json& a, const Json& b) {
+        auto ta = a.value("created_ms", int64_t{});
+        auto tb = b.value("created_ms", int64_t{});
+        if (ta != tb) return ta < tb;
+        return a.at("session_id") < b.at("session_id");
+    });
+    return rows;
+}
+
+std::optional<Json> find_swarm_board(const Paths& paths, const std::string& id_or_name, bool reap) {
+    if (!identifier(id_or_name)) throw Error("invalid swarm board ID: " + id_or_name);
+    auto rows = discover_swarms(paths, true, reap);
+    for (auto& row : rows) {
+        if (row.at("session_id") == id_or_name) return row;
+    }
+    std::vector<Json> by_name;
+    for (auto& row : rows) {
+        if (row.value("name", "") == id_or_name) by_name.push_back(row);
+    }
+    if (by_name.size() == 1) return by_name.front();
+    if (by_name.size() > 1) {
+        std::vector<Json> local;
+        for (auto& row : by_name) {
+            if (row.value("root", "") == paths.root.string()) local.push_back(row);
+        }
+        if (local.size() == 1) return local.front();
+        throw Error("ambiguous swarm board name; specify session_id: " + id_or_name);
+    }
+    return std::nullopt;
+}
+
+Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t report_limit,
+                           bool include_pending_ids) {
+    auto clean_str = [&](std::string s) { return scrubber ? scrubber->clean(std::move(s)) : s; };
+    const auto state = raw.value("board_state", "open");
+    const auto status = raw.value("status", state);
+    const auto owner = clean_str(raw.value("controller", ""));
+    const bool taken_over = !owner.empty() && state == "running";
+    const bool lease_active = taken_over && !raw.value("lease_token_hash", "").empty();
+
+    std::string exec_model;
+    Json exec_route = Json::object();
+    if (raw.contains("routing") && raw.at("routing").is_object() &&
+        raw.at("routing").contains("executor") && raw.at("routing").at("executor").is_object()) {
+        const auto& e = raw.at("routing").at("executor");
+        exec_model = clean_str(e.value("model", e.value("profile", "")));
+        exec_route = {{"profile", clean_str(e.value("profile", ""))},
+                      {"provider", clean_str(e.value("provider", ""))},
+                      {"model", exec_model},
+                      {"reasoning_level", e.value("reasoning_level", Json(nullptr))},
+                      {"protocol", e.value("protocol", "")}};
+    }
+
+    Json active_units = Json::array();
+    size_t active_workers = 0;
+    if (raw.contains("active_units") && raw.at("active_units").is_array()) {
+        for (const auto& u : raw.at("active_units")) {
+            if (!u.is_object()) continue;
+            const auto ust = u.value("status", "assigned");
+            if (ust != "done" && ust != "error" && ust != "interrupted" && ust != "not_started")
+                ++active_workers;
+            active_units.push_back(
+                {{"unit_id", u.value("actor", "")},
+                 {"name", clean_str(u.value("name", ""))},
+                 {"wave_index", u.value("wave_index", uint64_t{})},
+                 {"status", ust},
+                 {"started", u.value("started", false)},
+                 {"model", clean_str(u.value("model", u.value("profile", "")))},
+                 {"reasoning_level", u.value("reasoning_level", Json(nullptr))},
+                 {"tool", clean_str(u.value("tool", ""))},
+                 {"path", one_line(clean_str(u.value("path", "")), 256)},
+                 {"task", one_line(clean_str(u.value("task", "")), 240)}});
+        }
+    }
+
+    size_t completed_workers = 0;
+    size_t failed_workers = 0;
+    Json reports = Json::array();
+    if (raw.contains("reports") && raw.at("reports").is_array()) {
+        const auto& all_reports = raw.at("reports");
+        for (const auto& r : all_reports) {
+            if (!r.is_object()) continue;
+            if (r.value("ok", false))
+                ++completed_workers;
+            else
+                ++failed_workers;
+        }
+        const size_t start =
+            all_reports.size() > report_limit ? all_reports.size() - report_limit : 0;
+        for (size_t i = start; i < all_reports.size(); ++i) {
+            const auto& r = all_reports[i];
+            if (!r.is_object()) continue;
+            Json changes = Json::array();
+            if (r.contains("changes") && r.at("changes").is_array()) {
+                for (const auto& c : r.at("changes")) {
+                    if (!c.is_string() || changes.size() >= 20) continue;
+                    changes.push_back(clean_str(c.get<std::string>()));
+                }
+            }
+            Json risks = Json::array();
+            if (r.contains("risks") && r.at("risks").is_array()) {
+                for (const auto& rk : r.at("risks")) {
+                    if (!rk.is_string() || risks.size() >= 8) continue;
+                    risks.push_back(clip(clean_str(rk.get<std::string>()), 200));
+                }
+            }
+            reports.push_back(
+                {{"unit_id", r.value("unit_id", r.value("actor", ""))},
+                 {"name", clean_str(r.value("name", ""))},
+                 {"wave_index", r.value("wave_index", uint64_t{})},
+                 {"turn_id", r.value("turn_id", uint64_t{})},
+                 {"status", r.value("status", r.value("ok", false) ? "done" : "error")},
+                 {"ok", r.value("ok", false)},
+                 {"process_ok", r.value("process_ok", false)},
+                 {"started", r.value("started", true)},
+                 {"task", one_line(clean_str(r.value("task", "")), 240)},
+                 {"summary", clip(clean_str(r.value("summary", "")), 400)},
+                 {"changes", std::move(changes)},
+                 {"risks", std::move(risks)},
+                 {"finished_ms", r.value("finished_ms", int64_t{})}});
+        }
+    }
+
+    Json changes = Json::array();
+    size_t changes_count = 0;
+    if (raw.contains("changes") && raw.at("changes").is_array()) {
+        changes_count = raw.at("changes").size();
+        for (const auto& c : raw.at("changes")) {
+            if (!c.is_string() || changes.size() >= 50) continue;
+            changes.push_back(clean_str(c.get<std::string>()));
+        }
+    }
+
+    size_t pending_count = 0;
+    Json pending = Json::array();
+    if (raw.contains("pending_approvals") && raw.at("pending_approvals").is_array()) {
+        pending_count = raw.at("pending_approvals").size();
+        if (include_pending_ids) {
+            for (const auto& p : raw.at("pending_approvals")) {
+                if (!p.is_object()) continue;
+                pending.push_back(
+                    {{"approval_id", p.value("approval_id", "")},
+                     {"actor", p.value("actor", "")},
+                     {"tool_name", clean_str(p.value("tool_name", ""))},
+                     {"target_path", one_line(clean_str(p.value("target_path", "")), 256)},
+                     {"audit_reason", clip(clean_str(p.value("audit_reason", "")), 300)}});
+            }
+        }
+    }
+
+    Json out = {{"session_id", raw.value("session_id", "")},
+                {"name", clean_str(raw.value("name", ""))},
+                {"root", clean_str(raw.value("root", ""))},
+                {"state", state},
+                {"status", status},
+                {"active", state == "open" || state == "running"},
+                {"online", raw.value("online", false)},
+                {"permission_mode", raw.value("permission_mode", "full")},
+                {"controller",
+                 {{"taken_over", taken_over}, {"owner", owner}, {"lease_active", lease_active}}},
+                {"last_controller", clean_str(raw.value("last_controller", ""))},
+                {"executor_model", exec_model},
+                {"executor", std::move(exec_route)},
+                {"max_concurrent_units", raw.value("max_concurrent_units", 4)},
+                {"approval_timeout_sec",
+                 raw.value("approval_timeout_sec", kDefaultApprovalTimeoutSec)},
+                {"wave", raw.value("wave", uint64_t{})},
+                {"active_workers", active_workers},
+                {"completed_workers", completed_workers},
+                {"failed_workers", failed_workers},
+                {"changes_count", changes_count},
+                {"changes", std::move(changes)},
+                {"goal", clip(clean_str(raw.value("task", "")), 300)},
+                {"label", clean_str(raw.value("label", ""))},
+                {"progress_summary", clean_str(build_progress_summary(raw))},
+                {"active_units", std::move(active_units)},
+                {"pending_approvals_count", pending_count},
+                {"reports", std::move(reports)},
+                {"revision", raw.value("revision", uint64_t{})},
+                {"created_ms", raw.value("created_ms", int64_t{})},
+                {"updated_ms", raw.value("updated_ms", int64_t{})}};
+    if (include_pending_ids) out["pending_approvals"] = std::move(pending);
+    if (scrubber) scrubber->scrub(out);
+    return out;
+}
+
+int resume_swarm_board(const Paths& base_paths, const std::string& id_or_name,
+                       const std::string& task, const std::string& cli_permission,
+                       const std::string& cli_executor, const std::string& cli_executor_effort,
+                       int slots, bool json_out) {
+    auto resumed = resume_one_board(base_paths, id_or_name, task, cli_permission, cli_executor,
+                                    cli_executor_effort, slots);
+    if (json_out)
+        std::cout << dump(resumed, 2) << "\n";
+    else
+        print_board_line(resumed);
+    return 0;
+}
+
+int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
+    const auto& sub = opt.subcommand;
+    if (sub == "open") {
+        if (!opt.args.empty()) throw Error("unexpected positional argument for board open");
+        std::vector<fs::path> targets =
+            opt.repos.empty() ? std::vector<fs::path>{base_paths.root} : opt.repos;
+        if (targets.size() > 1 && !opt.name.empty())
+            throw Error("--name can only be used when opening a single repository");
+        if (!opt.name.empty()) check_id(opt.name);
+        const std::string mode = opt.permission.empty() ? "full" : opt.permission;
+        if (mode != "full" && mode != "auto") throw Error("permission mode must be full or auto");
+        const int approval_timeout =
+            opt.approval_timeout > 0 ? opt.approval_timeout : kDefaultApprovalTimeoutSec;
+
+        // Pre-validate every target repository and config before creating any workspace or board.
+        std::vector<Paths> target_paths;
+        target_paths.reserve(targets.size());
+        std::vector<Settings> target_cfgs;
+        target_cfgs.reserve(targets.size());
+        for (const auto& repo : targets) {
+            Paths p(repo);
+            Settings cfg(p, mode);
+            cfg.set_permission(mode);
+            if (opt.slots) cfg.slots = opt.slots;
+            if (!opt.executor.empty() || !opt.executor_effort.empty()) {
+                if (!cfg.configured())
+                    throw Error("尚未配置提供商，无法指定执行模型；请先配置提供商。");
+                cfg.assign("executor", opt.executor.empty() ? cfg.executor : opt.executor,
+                           opt.executor_effort);
+            }
+            target_paths.push_back(std::move(p));
+            target_cfgs.push_back(std::move(cfg));
+        }
+
+        Json opened = Json::array();
+        std::error_code home_ec;
+        if (!fs::exists(base_paths.home, home_ec)) private_dir(base_paths.home);
+        private_dir(base_paths.home / "workspaces");
+        auto names_lock = lock_file(base_paths.home / "workspaces" / ".names.lock", LOCK_EX);
+        if (!opt.name.empty()) {
+            for (const auto& row : discover(base_paths, true, false))
+                if (row.value("corps_id", "") == opt.name ||
+                    row.value("session_id", "") == opt.name)
+                    throw Error("name already assigned to a corps: " + opt.name);
+            for (const auto& row : discover_swarms(base_paths, true, false))
+                if (row.value("name", "") == opt.name || row.value("session_id", "") == opt.name)
+                    throw Error("name already assigned to a swarm board: " + opt.name);
+        }
+        for (size_t i = 0; i < target_paths.size(); ++i) {
+            auto& p = target_paths[i];
+            auto& cfg = target_cfgs[i];
+            p.init();
+            const auto sid = new_id();
+            const auto board_name = opt.name.empty() ? next_id(p) : opt.name;
+            const auto clean_task = clip(cfg.clean(trim(opt.task)), 800);
+            const auto label = clean_task.empty() ? std::string{} : short_label(clean_task);
+            const auto routing = board_routing(cfg, cfg.mode());
+            const auto ts = now_ms();
+
+            Log log(cfg, sid, sid, p.sessions / (sid + ".jsonl"), false, RoleKind::Executor);
+            ModelProfile empty, scratch;
+            const auto& used = log_profile_or_empty(cfg, empty, scratch);
+            log.append("session_meta",
+                       {{"kind", "open"},
+                        {"mode", "swarm_board"},
+                        {"schema", 1},
+                        {"session_id", sid},
+                        {"name", board_name},
+                        {"root", p.root.string()},
+                        {"permission_mode", cfg.mode()},
+                        {"routing", routing}},
+                       nullptr, &used);
+            log.append("board_state", {{"state", "open"}, {"task", clean_task}}, nullptr, &used);
+
+            Json meta = {{"kind", "swarm_board"},
+                         {"session_id", sid},
+                         {"name", board_name},
+                         {"root", p.root.string()},
+                         {"board_state", "open"},
+                         {"status", "open"},
+                         {"online", false},
+                         {"pid", 0},
+                         {"task", clean_task},
+                         {"label", label},
+                         {"permission_mode", cfg.mode()},
+                         {"max_concurrent_units", cfg.slots},
+                         {"approval_timeout_sec", approval_timeout},
+                         {"controller", ""},
+                         {"last_controller", ""},
+                         {"lease_token_hash", ""},
+                         {"routing", routing},
+                         {"session_windows", cfg.session_windows},
+                         {"wave", uint64_t{0}},
+                         {"active_units", Json::array()},
+                         {"last_units", Json::array()},
+                         {"reports", Json::array()},
+                         {"changes", Json::array()},
+                         {"pending_approvals", Json::array()},
+                         {"seq", log.seq()},
+                         {"revision", uint64_t{1}},
+                         {"created_ms", ts},
+                         {"updated_ms", ts}};
+            atomic_json(p.swarm_meta(sid), meta, true);
+            opened.push_back(sanitize_swarm_public(meta, &cfg, 20, false));
+        }
+        if (opt.json) {
+            if (targets.size() > 1)
+                std::cout << dump({{"boards", opened}}, 2) << "\n";
+            else
+                std::cout << dump(opened.front(), 2) << "\n";
+        } else {
+            for (const auto& b : opened) print_board_line(b);
+        }
+        return 0;
+    }
+
+    if (sub == "list") {
+        if (!opt.args.empty()) throw Error("board list takes no positional arguments");
+        auto raw_rows = discover_swarms(base_paths, opt.all, false);
+        Json out = Json::array();
+        for (const auto& row : raw_rows) {
+            auto scrubber = make_scrubber(base_paths, row.value("root", ""));
+            out.push_back(sanitize_swarm_public(row, scrubber.get(),
+                                                static_cast<size_t>(opt.limit), true));
+        }
+        if (opt.json) {
+            std::cout << dump({{"boards", out}}, 2) << "\n";
+        } else {
+            if (out.empty())
+                std::cout << "没有无指挥官蜂群看板。\n";
+            else
+                for (const auto& b : out) print_board_line(b);
+        }
+        return 0;
+    }
+
+    if (sub == "read") {
+        if (opt.args.size() != 1) throw Error("use kilncode board read <session_id|name>");
+        auto found = find_swarm_board(base_paths, opt.args.front(), false);
+        if (!found) throw Error("unknown swarm board: " + opt.args.front());
+        auto scrubber = make_scrubber(base_paths, found->value("root", ""));
+        auto pub = sanitize_swarm_public(*found, scrubber.get(), static_cast<size_t>(opt.limit),
+                                         true);
+        if (opt.json)
+            std::cout << dump(pub, 2) << "\n";
+        else
+            print_board_line(pub);
+        return 0;
+    }
+
+    if (sub == "takeover") {
+        if (opt.args.size() != 1)
+            throw Error("use kilncode board takeover <session_id|name> --controller <owner>");
+        check_controller(opt.controller);
+        auto found = find_swarm_board(base_paths, opt.args.front(), true);
+        if (!found) throw Error("unknown swarm board: " + opt.args.front());
+        const auto sid = found->at("session_id").get<std::string>();
+        const auto root = found->at("root").get<std::string>();
+        Paths p(root);
+        p.init();
+        auto lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
+        if (!lock)
+            throw Error("swarm board already taken over and running: " +
+                        found->value("controller", sid));
+        auto meta = load_json(p.swarm_meta(sid));
+        const auto state = meta.value("board_state", "");
+        if (state == "running")
+            throw Error("swarm board already taken over by " +
+                        meta.value("controller", "another controller"));
+        if (state != "open")
+            throw Error("swarm board is " + state + "; resume with kilncode resume " + sid);
+
+        const auto lease_token = generate_lease_token();
+        meta["board_state"] = "running";
+        meta["status"] = "claimed";
+        meta["controller"] = opt.controller;
+        meta["lease_token_hash"] = sha256(lease_token);
+        meta["revision"] = meta.value("revision", uint64_t{}) + 1;
+        meta["updated_ms"] = now_ms();
+        Settings cfg(p, meta.value("permission_mode", "full"));
+        Log log(cfg, sid, sid, p.sessions / (sid + ".jsonl"), true, RoleKind::Executor);
+        ModelProfile empty, scratch;
+        log.append("board_state",
+                   {{"state", "running"}, {"status", "claimed"}, {"controller", opt.controller}},
+                   nullptr, &log_profile_or_empty(cfg, empty, scratch));
+        meta["seq"] = log.seq();
+        atomic_json(p.swarm_meta(sid), meta, true);
+
+        auto pub = sanitize_swarm_public(meta, &cfg, 20, false);
+        pub["lease_token"] = lease_token;
+        if (opt.json)
+            std::cout << dump(pub, 2) << "\n";
+        else {
+            print_board_line(pub);
+            std::cout << "  lease_token: " << lease_token << "\n";
+        }
+        return 0;
+    }
+
+    if (sub == "complete") {
+        if (opt.args.size() != 1)
+            throw Error("use kilncode board complete <session_id|name> --controller <owner> "
+                        "--token <token>");
+        check_controller(opt.controller);
+        if (opt.token.empty()) throw Error("complete requires --token");
+        auto found = find_swarm_board(base_paths, opt.args.front(), true);
+        if (!found) throw Error("unknown swarm board: " + opt.args.front());
+        const auto sid = found->at("session_id").get<std::string>();
+        const auto root = found->at("root").get<std::string>();
+        Paths p(root);
+        p.init();
+        auto lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
+        if (!lock) throw Error("swarm board is currently running a wave: " + sid);
+        auto meta = load_json(p.swarm_meta(sid));
+        if (meta.value("board_state", "") != "running")
+            throw Error("swarm board is not running: " + meta.value("board_state", ""));
+        if (meta.value("controller", "") != opt.controller ||
+            !constant_time_eq(sha256(opt.token), meta.value("lease_token_hash", "")))
+            throw Error("swarm board already taken over by " +
+                        meta.value("controller", "another controller"));
+
+        meta["last_controller"] = opt.controller;
+        meta["board_state"] = "stopped";
+        meta["status"] = "stopped";
+        meta["controller"] = "";
+        meta["lease_token_hash"] = "";
+        meta["revision"] = meta.value("revision", uint64_t{}) + 1;
+        meta["updated_ms"] = now_ms();
+        Settings cfg(p, meta.value("permission_mode", "full"));
+        Log log(cfg, sid, sid, p.sessions / (sid + ".jsonl"), true, RoleKind::Executor);
+        ModelProfile empty, scratch;
+        log.append("board_state",
+                   {{"state", "stopped"}, {"last_controller", opt.controller}}, nullptr,
+                   &log_profile_or_empty(cfg, empty, scratch));
+        meta["seq"] = log.seq();
+        atomic_json(p.swarm_meta(sid), meta, true);
+
+        auto pub = sanitize_swarm_public(meta, &cfg, 20, false);
+        if (opt.json)
+            std::cout << dump(pub, 2) << "\n";
+        else
+            print_board_line(pub);
+        return 0;
+    }
+
+    if (sub == "dispatch") {
+        if (opt.args.size() != 1)
+            throw Error("use kilncode board dispatch <session_id|name> --controller <owner> "
+                        "(--unit JSON | --units-json JSON | --units-file PATH)");
+        check_controller(opt.controller);
+        auto found = find_swarm_board(base_paths, opt.args.front(), true);
+        if (!found) throw Error("unknown swarm board: " + opt.args.front());
+        const auto sid = found->at("session_id").get<std::string>();
+        const auto root = found->at("root").get<std::string>();
+        Paths p(root);
+        p.init();
+
+        auto lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
+        if (!lock)
+            throw Error("swarm board already taken over and running: " +
+                        found->value("controller", sid));
+        auto meta = load_json(p.swarm_meta(sid));
+        const auto state = meta.value("board_state", "");
+        std::string issued_token;
+        std::string next_controller = opt.controller;
+        std::string next_lease_hash;
+        if (state == "open") {
+            issued_token = generate_lease_token();
+            next_lease_hash = sha256(issued_token);
+        } else if (state == "running") {
+            if (meta.value("controller", "") != opt.controller || opt.token.empty() ||
+                !constant_time_eq(sha256(opt.token), meta.value("lease_token_hash", "")))
+                throw Error("swarm board already taken over by " +
+                            meta.value("controller", "another controller"));
+            next_lease_hash = meta.value("lease_token_hash", "");
+        } else {
+            throw Error("swarm board is " + state + "; resume with kilncode resume " + sid);
+        }
+
+        const std::string effective_mode =
+            !opt.permission.empty() ? opt.permission : meta.value("permission_mode", "full");
+        if (effective_mode != "full" && effective_mode != "auto")
+            throw Error("permission mode must be full or auto");
+        Settings cfg(p, effective_mode);
+        cfg.set_permission(effective_mode);
+        if (!cfg.configured()) {
+            const auto* key = std::getenv("KILNCODE_API_KEY");
+            std::string detail = key && !*key ? "missing KILNCODE_API_KEY · " : "";
+            throw Error(detail + "尚未配置提供商，请先配置执行模型。");
+        }
+        restore_saved_executor(cfg, meta, opt.executor, opt.executor_effort, false);
+        int effective_slots =
+            opt.slots ? opt.slots : meta.value("max_concurrent_units", cfg.slots);
+        if (effective_slots < 1 || effective_slots > 32)
+            throw Error("expected integer 1..32 for max_concurrent_units");
+        cfg.slots = effective_slots;
+
+        const int approval_timeout =
+            opt.approval_timeout > 0
+                ? opt.approval_timeout
+                : meta.value("approval_timeout_sec", kDefaultApprovalTimeoutSec);
+
+        auto units = parse_units_input(opt, cfg);
+        std::string next_task = meta.value("task", "");
+        std::string next_label = meta.value("label", "");
+        if (!trim(opt.task).empty()) {
+            next_task = clip(cfg.clean(trim(opt.task)), 800);
+            if (next_label.empty()) next_label = short_label(next_task);
+        } else if (next_task.empty()) {
+            next_task = clip(cfg.clean(trim(units.front().at("task").get<std::string>())), 800);
+            if (next_label.empty()) next_label = short_label(next_task);
+        }
+
+        for (const auto& [var, val] : cfg.secrets) {
+            (void)val;
+            unsetenv(var.c_str());
+        }
+        fs::current_path(p.root);
+
+        SwarmBoardRunner runner(std::move(cfg), std::move(meta), std::move(lock), approval_timeout);
+        auto result = runner.execute_wave(units, opt.keep_open, std::move(next_controller),
+                                          std::move(next_lease_hash), std::move(next_task),
+                                          std::move(next_label));
+        auto wave_report = Json::parse(result.content, nullptr, false);
+        auto pub = sanitize_swarm_public(runner.meta(), &runner.settings(), 20, false);
+        if (opt.keep_open && !issued_token.empty() && runner.meta().value("board_state", "") == "running")
+            pub["lease_token"] = issued_token;
+        if (wave_report.is_object()) {
+            pub["wave_result"] = {{"wave", wave_report.value("wave", "")},
+                                  {"ok", result.status == "ok"},
+                                  {"reports", wave_report.value("reports", Json::array())}};
+        }
+        if (opt.json) {
+            std::cout << dump(pub, 2) << "\n";
+        } else {
+            print_board_line(pub);
+            if (pub.contains("lease_token"))
+                std::cout << "  lease_token: " << pub.at("lease_token").get<std::string>() << "\n";
+        }
+        return (runner.closed_by_stop() || interrupted || terminating) ? 130 : 0;
+    }
+
+    if (sub == "approve") {
+        if (opt.args.size() != 3)
+            throw Error("use kilncode board approve <session_id|name> <approval_id> "
+                        "allow_once|allow_and_whitelist|reject [--note TEXT]");
+        const auto& target = opt.args[0];
+        const auto& approval_id = opt.args[1];
+        const auto& decision = opt.args[2];
+        if (decision != "allow_once" && decision != "allow_and_whitelist" && decision != "reject")
+            throw Error("decision must be allow_once, allow_and_whitelist, or reject");
+        auto found = find_swarm_board(base_paths, target, true);
+        if (!found) throw Error("unknown swarm board: " + target);
+        if (!found->value("online", false))
+            throw Error("swarm board is not running: " + found->at("session_id").get<std::string>());
+        const auto sid = found->at("session_id").get<std::string>();
+        const auto sock = fs::path(found->at("socket").get<std::string>());
+        auto res = rpc(sock,
+                       {{"op", "resolve_approval"},
+                        {"target_session_id", sid},
+                        {"approval_id", approval_id},
+                        {"decision", decision},
+                        {"note", opt.note}},
+                       3000);
+        if (opt.json)
+            std::cout << dump(res, 2) << "\n";
+        else
+            std::cout << "resolved " << approval_id << " (" << decision << ")\n";
+        return 0;
+    }
+
+    if (sub == "close" || sub == "stop") {
+        if (opt.all) {
+            if (!opt.args.empty()) throw Error("board stop --all takes no board ID");
+            auto rows = discover_swarms(base_paths, true, true);
+            std::vector<Json> active;
+            for (const auto& row : rows) {
+                const auto state = row.value("board_state", "");
+                if (state == "open" || state == "running") active.push_back(row);
+            }
+            for (const auto& row : active) signal_shutdown_if_online(row);
+            Json closed = Json::array();
+            for (const auto& row : active) closed.push_back(stop_and_close_one(base_paths, row));
+            if (opt.json) {
+                std::cout << dump({{"stopped", closed}, {"count", closed.size()}}, 2) << "\n";
+            } else {
+                std::cout << "stopped and closed " << closed.size() << " active swarm board(s)\n";
+                for (const auto& b : closed) print_board_line(b);
+            }
+            return 0;
+        }
+        if (opt.args.size() != 1)
+            throw Error("use kilncode board " + sub + " <session_id|name> or --all");
+        auto found = find_swarm_board(base_paths, opt.args.front(), true);
+        if (!found) throw Error("unknown swarm board: " + opt.args.front());
+        auto closed = stop_and_close_one(base_paths, *found);
+        if (opt.json)
+            std::cout << dump(closed, 2) << "\n";
+        else
+            print_board_line(closed);
+        return 0;
+    }
+
+    if (sub == "resume") {
+        if (opt.args.empty())
+            throw Error("use kilncode board resume <session_id|name> [session_id|name...]");
+        Json resumed = Json::array();
+        for (const auto& id : opt.args) {
+            resumed.push_back(resume_one_board(base_paths, id, opt.task, opt.permission,
+                                               opt.executor, opt.executor_effort, opt.slots));
+        }
+        if (opt.json) {
+            if (resumed.size() == 1)
+                std::cout << dump(resumed.front(), 2) << "\n";
+            else
+                std::cout << dump({{"boards", resumed}}, 2) << "\n";
+        } else {
+            for (const auto& b : resumed) print_board_line(b);
+        }
+        return 0;
+    }
+
+    throw Error("unknown board subcommand: " + sub +
+                "; use open, takeover, dispatch, complete, list, read, approve, close, stop, or resume");
+}
+
+} // namespace kilncode

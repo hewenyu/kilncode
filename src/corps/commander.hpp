@@ -21,7 +21,7 @@ enum class WaveOutcome { Required, Failed, Incomplete, Verified, Succeeded };
 
 class Foreground;
 
-class Corps {
+class Corps : public WaveHost {
     Settings cfg_;
     Options opt_;
     Unit unit_;
@@ -81,33 +81,39 @@ class Corps {
     int run();
 
     // Shared observations are immutable. Only the commander commits session transitions.
-    const Settings& settings() const { return cfg_; }
+    const Settings& settings() const override { return cfg_; }
     const Options& options() const { return opt_; }
+    const std::string& host_id() const override { return opt_.id; }
+    const std::string& session_id() const override { return opt_.session_id; }
     const Unit& unit() const { return unit_; }
-    const std::string& actor() const { return actor_; }
+    bool is_unit() const override { return unit_.active(); }
+    bool is_headless() const override { return opt_.headless; }
+    const std::string& actor() const override { return actor_; }
     const Log& log() const { return *log_; }
-    uint64_t turn_id() const { return turn_id_; }
-    uint64_t wave() const { return wave_; }
+    uint64_t turn_id() const override { return turn_id_; }
+    uint64_t wave() const override { return wave_; }
     WaveOutcome outcome() const { return outcome_; }
-    bool cancelled() const { return interrupted || terminating || paused_ || stop_; }
+    bool cancelled() const override { return interrupted || terminating || paused_ || stop_; }
     bool interactive() const { return interactive_; }
-    bool paused() const { return paused_; }
+    bool paused() const override { return paused_; }
+    fs::path wave_parent_dir() const override { return cfg_.paths.run; }
+    fs::path policy_dir() const override { return cfg_.paths.run; }
 
     Result send_tool(const Json& args);
     void hook_note(const std::string& text);
-    void worker_event(const Json& event);
-    Json& active_units() { return meta_.at("active_units"); }
-    void begin_wave();
-    void assign_unit(const Json& row, const ModelProfile& route);
-    void start_unit(Json& row, const ModelProfile& route);
-    void complete_unit(Json& row, Json& report, const ModelProfile& route);
-    void finish_wave();
-    void refresh(bool notify = true);
-    void pulse();
-    void check();
+    void worker_event(const Json& event) override;
+    Json& active_units() override { return meta_.at("active_units"); }
+    void begin_wave() override;
+    void assign_unit(const Json& row, const ModelProfile& route) override;
+    void start_unit(Json& row, const ModelProfile& route) override;
+    void complete_unit(Json& row, Json& report, const ModelProfile& route) override;
+    void finish_wave() override;
+    void refresh(bool notify = true) override;
+    void pulse() override;
+    void check() override;
     void post_board(const std::string& text, const std::string& type = "notice");
     Json authorize(const std::string& name, const Json& args);
-    void close_pending(const std::string& actor);
+    void close_pending(const std::string& actor) override;
 };
 
 int start(Settings cfg, Options options);

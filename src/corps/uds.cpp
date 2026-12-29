@@ -81,11 +81,19 @@ void address(int fd, const fs::path& file, bool bind_socket, bool* in_progress =
         system_error(bind_socket ? "bind corps socket" : "connect corps socket");
     }
 }
-bool alive(Json& row, const fs::path& run) {
+bool alive(Json& row, const fs::path& run, bool reap) {
     auto id = row.at("corps_id").get<std::string>();
     check_id(id);
     auto pid = row.value("pid", 0);
     if (!row.value("online", false) && pid <= 0) return false;
+    if (!reap) {
+        auto lock_path = run / (id + ".lock");
+        Fd fd(open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        if (!fd) return false;
+        if (flock(fd.get(), LOCK_SH | LOCK_NB) == 0) return false;
+        return (errno == EWOULDBLOCK || errno == EAGAIN) && pid > 0 &&
+               (kill(pid, 0) == 0 || errno == EPERM);
+    }
     auto shared = lock_file(run / (id + ".lock"), LOCK_SH | LOCK_NB);
     if (!shared && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
     if (shared && row.value("online", false)) {
@@ -117,7 +125,7 @@ void nonblocking(int fd) {
         system_error("set nonblocking IO");
     cloexec(fd);
 }
-Json discover(const Paths& paths, bool all) {
+Json discover(const Paths& paths, bool all, bool reap) {
     Json rows = Json::array();
     auto root = paths.home / "workspaces";
     std::error_code ec;
@@ -156,7 +164,13 @@ Json discover(const Paths& paths, bool all) {
                         row.at("corps_id").get<std::string>() !=
                             file.path().stem().stem().string())
                         continue;
-                    row["online"] = alive(row, run);
+                    row["online"] = alive(row, run, reap);
+                    if (!reap && !row.at("online").get<bool>()) {
+                        row["pid"] = 0;
+                        row["pending_approvals"] = Json::array();
+                        row["active_units"] = Json::array();
+                        if (row.value("status", "") != "halted") row["status"] = "offline";
+                    }
                     row["socket"] =
                         (run / (row.at("corps_id").get<std::string>() + ".sock")).string();
                     rows.push_back(std::move(row));

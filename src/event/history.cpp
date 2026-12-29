@@ -186,6 +186,26 @@ void gc_objects(const Paths& paths) {
             }
         }
     }
+    if (fs::is_directory(paths.swarms) && !fs::is_symlink(paths.swarms)) {
+        for (const auto& entry : fs::directory_iterator(paths.swarms)) {
+            if (entry.is_symlink()) continue;
+            auto name = entry.path().filename().string();
+            if (name.ends_with(".lock") && !name.ends_with(".policy.lock")) {
+                auto lk = lock_file(entry.path(), LOCK_EX | LOCK_NB);
+                if (!lk) return;
+                held_locks.push_back(std::move(lk));
+            }
+            if (name.ends_with(".meta.json")) {
+                try {
+                    auto meta = load_json(entry.path());
+                    auto sid = meta.value("session_id", std::string{});
+                    if (!sid.empty()) live_sessions.insert(sid);
+                } catch (...) {
+                    return;
+                }
+            }
+        }
+    }
     if (fs::is_directory(paths.sessions)) {
         for (const auto& entry : fs::directory_iterator(paths.sessions)) {
             if (entry.is_symlink() || !entry.is_regular_file() ||
@@ -276,7 +296,7 @@ int history(const Settings& cfg, const Options& opt) {
                     auto cid = entry.path().stem().string();
                     if (!identifier(cid) || seen.contains(cid)) continue;
                     if (!id.empty() && cid != id) continue;
-                    if (fs::exists(paths.meta(cid))) continue;
+                    if (fs::exists(paths.meta(cid)) || fs::exists(paths.swarm_meta(cid))) continue;
                     Fd owner;
                     if (fs::is_directory(paths.run)) {
                         for (int attempt = 0; attempt < 5; ++attempt) {

@@ -1,4 +1,5 @@
 #include "corps/commander.hpp"
+#include "swarm/swarm_board.hpp"
 #include <charconv>
 #include <cstdlib>
 #include <iostream>
@@ -11,7 +12,8 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode [选项]                         启动一个独立兵团
   kilncode [选项] "任务"                   单次执行，支持管道输入
   kilncode swarm "目标"                    在同一目录并发派工
-  kilncode resume 代号 [任务]               续接历史兵团
+  kilncode board <子命令> [选项]            无指挥官蜂群看板（open/takeover/dispatch/complete/list/read/approve/stop/close/resume）
+  kilncode resume 代号或session_id [任务]   续接历史兵团或无指挥官蜂群看板
   kilncode ls | status [代号] [--all]       查看本工作区或跨项目态势
   kilncode models | plugins                查看可选模型、思考等级或插件
   kilncode provider add 名称 --base-url URL --model 模型 --api-key-env 变量名
@@ -73,16 +75,18 @@ int cli(int argc, char** argv) {
         return run_wave_worker(fd);
     }
     Options opt;
+    BoardOptions bopt;
     fs::path root = ".";
     std::string cli_permission, cli_commander, cli_executor, cli_commander_effort,
         cli_executor_effort;
     std::string model, provider, base_url, key_env, protocol;
     bool literal = false, all = false, urgent = false, port_set = false, steps_set = false;
+    bool board_flag_used = false;
     int slots = 0;
     static const std::set<std::string> commands = {
-        "status",  "ls",       "resume",  "run",   "swarm",   "models",     "ui",
+        "status",  "ls",       "resume",  "run",   "swarm",   "board",      "models",     "ui",
         "plugins", "sessions", "show",    "stats", "scripts", "candidates", "forge",
-        "journal", "rollback", "context", "send",  "rpc",     "clean", "provider"};
+        "journal", "rollback", "context", "send",  "rpc",     "clean",      "provider"};
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto value = [&]() -> std::string {
@@ -159,7 +163,40 @@ int cli(int argc, char** argv) {
             steps_set = true;
         } else if (arg == "--max-concurrent-units")
             slots = number(value(), 1, 32);
-        else if (arg.starts_with('-'))
+        else if (arg == "--repo") {
+            bopt.repos.push_back(value());
+            board_flag_used = true;
+        } else if (arg == "--task") {
+            bopt.task = value();
+            board_flag_used = true;
+        } else if (arg == "--controller") {
+            bopt.controller = value();
+            board_flag_used = true;
+        } else if (arg == "--token") {
+            bopt.token = value();
+            board_flag_used = true;
+        } else if (arg == "--unit") {
+            bopt.units.push_back(value());
+            board_flag_used = true;
+        } else if (arg == "--units-json") {
+            bopt.units_json = value();
+            board_flag_used = true;
+        } else if (arg == "--units-file") {
+            bopt.units_file = value();
+            board_flag_used = true;
+        } else if (arg == "--note") {
+            bopt.note = value();
+            board_flag_used = true;
+        } else if (arg == "--keep-open") {
+            bopt.keep_open = true;
+            board_flag_used = true;
+        } else if (arg == "--approval-timeout") {
+            bopt.approval_timeout = number(value(), 1, 3600);
+            board_flag_used = true;
+        } else if (arg == "--limit") {
+            bopt.limit = number(value(), 1, 200);
+            board_flag_used = true;
+        } else if (arg.starts_with('-'))
             throw Error("unknown option: " + arg.substr(0, arg.find('=')));
         else if (opt.command.empty() && opt.args.empty() && commands.contains(arg))
             opt.command = arg;
@@ -170,17 +207,22 @@ int cli(int argc, char** argv) {
     auto& a = opt.args;
     auto cmd = opt.command;
     const bool run_cmd = cmd.empty() || cmd == "run" || cmd == "swarm" || cmd == "resume";
+    const bool board_cmd = cmd == "board";
+    if (board_flag_used && !board_cmd) throw Error("board option requires board subcommand");
     if (opt.repair && cmd != "journal") throw Error("--repair requires journal");
     if (opt.step && cmd != "context") throw Error("--step requires context");
-    if (all && cmd != "status" && cmd != "ls") throw Error("--all requires status or ls");
+    if (all && cmd != "status" && cmd != "ls" && !board_cmd)
+        throw Error("--all requires status, ls, or board");
     if (urgent && cmd != "send") throw Error("--urgent requires send");
     if (port_set && cmd != "ui") throw Error("--port requires ui");
     if (opt.headless && !run_cmd) throw Error("--headless requires run, swarm, or resume");
     if (steps_set && !run_cmd) throw Error("--max-steps requires run, swarm, or resume");
-    if (slots && !run_cmd) throw Error("--max-concurrent-units requires run, swarm, or resume");
-    if (!cli_permission.empty() && !run_cmd) throw Error("--mode requires run, swarm, or resume");
-    if (!opt.id.empty() && !run_cmd && cmd != "send")
-        throw Error("--name requires run, swarm, or send");
+    if (slots && !run_cmd && !board_cmd)
+        throw Error("--max-concurrent-units requires run, swarm, resume, or board");
+    if (!cli_permission.empty() && !run_cmd && !board_cmd)
+        throw Error("--mode requires run, swarm, resume, or board");
+    if (!opt.id.empty() && !run_cmd && cmd != "send" && !board_cmd)
+        throw Error("--name requires run, swarm, send, or board");
     if (cmd == "provider") {
         if (a.size() != 2 || a[0] != "add" || base_url.empty() || model.empty() ||
             key_env.empty() || opt.json || !provider.empty() || !cli_commander.empty() ||
@@ -199,10 +241,27 @@ int cli(int argc, char** argv) {
     if ((!model.empty() || !provider.empty() || !cli_commander.empty() ||
          !cli_executor.empty() || !cli_commander_effort.empty() ||
          !cli_executor_effort.empty()) &&
-        !run_cmd && cmd != "models")
-        throw Error("model selection flags require run, swarm, resume, or models");
+        !run_cmd && cmd != "models" && !board_cmd)
+        throw Error("model selection flags require run, swarm, resume, models, or board");
+    if (board_cmd && (!model.empty() || !provider.empty() || !cli_commander.empty() ||
+                      !cli_commander_effort.empty()))
+        throw Error("board uses --executor and --executor-effort (no commander model)");
     if (opt.json && cmd == "ui") throw Error("--json is not supported with ui");
     Paths paths(root);
+    if (board_cmd) {
+        if (a.empty())
+            throw Error("use kilncode board open|takeover|dispatch|complete|list|read|approve|close|stop|resume");
+        bopt.subcommand = a.front();
+        bopt.args.assign(a.begin() + 1, a.end());
+        bopt.name = opt.id;
+        bopt.permission = cli_permission;
+        bopt.executor = cli_executor;
+        bopt.executor_effort = cli_executor_effort;
+        bopt.slots = slots;
+        bopt.all = all;
+        bopt.json = opt.json;
+        return swarm_board_cli(paths, std::move(bopt));
+    }
     if (cmd == "status" || cmd == "ls") {
         if (a.size() > 1) throw Error("expected at most one corps ID");
         auto rows = a.empty() ? discover(paths, all) : Json::array({find_corps(paths, a.front())});
@@ -237,7 +296,24 @@ int cli(int argc, char** argv) {
         if (a.empty() || !opt.id.empty()) throw Error("use kilncode resume <corps_id>");
         opt.id = a.front();
         a.erase(a.begin());
-        saved = find_corps(paths, opt.id, true);
+        check_id(opt.id);
+        auto try_resume_board = [&]() -> int {
+            if (!model.empty() || !provider.empty() || !cli_commander.empty() ||
+                !cli_commander_effort.empty() || opt.headless || steps_set)
+                throw Error("resuming a swarm board supports --executor, --executor-effort, "
+                            "--mode, --max-concurrent-units, and --json");
+            return resume_swarm_board(paths, opt.id, join(a), cli_permission, cli_executor,
+                                      cli_executor_effort, slots, opt.json);
+        };
+        if (auto board = find_swarm_board(paths, opt.id, true);
+            board && board->value("session_id", "") == opt.id)
+            return try_resume_board();
+        try {
+            saved = find_corps(paths, opt.id, true);
+        } catch (const UnknownCorps&) {
+            if (find_swarm_board(paths, opt.id, true).has_value()) return try_resume_board();
+            throw;
+        }
         if (saved.at("online")) throw Error("corps is already online: " + opt.id);
         paths = Paths(saved.at("root").get<std::string>());
         opt.session_id = saved.value("session_id", "");

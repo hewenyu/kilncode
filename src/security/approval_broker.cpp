@@ -7,9 +7,11 @@
 
 namespace kilncode {
 ApprovalBroker::ApprovalBroker(const Settings& cfg, std::string corps_id, std::string actor,
-                               int unit_channel, ApprovalConsoleHooks console)
+                               int unit_channel, ApprovalConsoleHooks console,
+                               fs::path policy_dir)
     : cfg_(cfg), corps_id_(std::move(corps_id)), actor_(std::move(actor)),
-      unit_channel_(unit_channel), console_(std::move(console)) {}
+      unit_channel_(unit_channel), console_(std::move(console)),
+      policy_dir_(policy_dir.empty() ? cfg.paths.run : std::move(policy_dir)) {}
 
 Json ApprovalBroker::pending_array() const {
     Json out = Json::array();
@@ -19,7 +21,9 @@ Json ApprovalBroker::pending_array() const {
 }
 
 void ApprovalBroker::enqueue_external(const Json& request) {
-    pending_[request.at("approval_id").get<std::string>()] = request;
+    const auto id = request.at("approval_id").get<std::string>();
+    pending_[id] = request;
+    enqueued_at_[id] = Clock::now();
 }
 
 std::string ApprovalBroker::first_pending_id() const {
@@ -54,9 +58,26 @@ void ApprovalBroker::clear_console() {
     active_console_id_.clear();
 }
 
+void ApprovalBroker::expire_pending(int timeout_sec,
+                                    const std::function<void(const Json&)>& on_event,
+                                    const std::function<void()>& on_change) {
+    if (timeout_sec <= 0 || pending_.empty()) return;
+    const auto now = Clock::now();
+    const auto limit = std::chrono::seconds(timeout_sec);
+    std::vector<std::string> expired;
+    for (const auto& [id, req] : pending_.items()) {
+        (void)req;
+        auto it = enqueued_at_.find(id);
+        if (it != enqueued_at_.end() && now - it->second >= limit) expired.push_back(id);
+    }
+    for (const auto& id : expired)
+        decide(id, "reject", "approval timed out (no operator response)", on_event, on_change);
+}
+
 void ApprovalBroker::clear_all() {
     clear_console();
     pending_ = Json::object();
+    enqueued_at_.clear();
 }
 
 bool ApprovalBroker::decide(const std::string& id, const std::string& decision,
@@ -68,8 +89,8 @@ bool ApprovalBroker::decide(const std::string& id, const std::string& decision,
         throw Error("invalid approval decision");
     auto request = pending_.at(id);
     if (decision == "allow_and_whitelist") {
-        auto file = cfg_.paths.run / (corps_id_ + ".whitelist.json");
-        auto guard = lock_file(cfg_.paths.run / (corps_id_ + ".policy.lock"), LOCK_EX);
+        auto file = policy_dir_ / (corps_id_ + ".whitelist.json");
+        auto guard = lock_file(policy_dir_ / (corps_id_ + ".policy.lock"), LOCK_EX);
         auto permanent = load_json(file);
         const std::string hash =
             (request.contains("whitelist_hash") && request.at("whitelist_hash").is_string() &&
@@ -87,6 +108,7 @@ bool ApprovalBroker::decide(const std::string& id, const std::string& decision,
                    {"reason", request.at("audit_reason")},
                    {"note", clip(note, 2048)}};
     pending_.erase(id);
+    enqueued_at_.erase(id);
     decisions_[id] = result;
     if (active_console_id_ == id) {
         if (console_.clear) console_.clear(id, decision);
