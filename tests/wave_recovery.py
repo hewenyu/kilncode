@@ -52,32 +52,37 @@ class Waves(CLI):
 
     def test_cancelled_worker_is_counted_only_after_a_real_start(self):
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+        reader_started = threading.Event()
         release = threading.Event()
-        self.addCleanup(release.set)
 
         def respond(body):
             if len(self.api.requests) == 1:
                 return answer(call("spawn_unit", {"units": [
                     {"task": "inspect", "name": "reader"}, {"task": "review", "name": "blocked"}]}))
-            release.wait(8)
+            self.assertEqual(body["input"][0]["content"], "inspect")
+            reader_started.set()
+            release.wait()
             return answer(text="late")
 
         self.api.respond = respond
         win = self.window("cancel", "--executor", "pair", "--executor-effort", "max")
-        # A pre-existing worker log prevents the second member entering its turn.
-        sessions = next(self.home.glob("workspaces/*/sessions"))
-        (sessions / "cancel.sub").mkdir(exist_ok=True)
-        (sessions / "cancel.sub/wave-01-unit-2.jsonl").touch()
+        # Occupy the second worker's exact log path in this commander's workspace.
+        sessions = next(self.home.glob("workspaces/*/sessions/cancel.jsonl")).parent
+        (sessions / "cancel.sub/wave-01-unit-2.jsonl").mkdir(parents=True)
         win.send("/swarm review")
         try:
-            self.wait(lambda: len(self.api.requests) == 2)
-            self.wait(lambda: any(r["name"] == "blocked" and "summary" in r
-                                  for r in self.rpc("cancel")["active_units"]))
+            # Cancel on the real request. The other worker may finish its setup
+            # failure on either side of cancellation, so check both reports below.
+            self.assertTrue(reader_started.wait(6), "reader never reached the mock provider")
+            self.assertEqual(len(self.api.requests), 2)
             self.rpc("cancel", "control", action="abort_tool")
             self.wait(lambda: not self.rpc("cancel")["active_units"])
         finally:
             release.set()
         unit, blocked = self.rpc("cancel")["last_units"]
+        self.assertEqual(len(self.api.requests), 2)
+        self.assertEqual([unit["name"], blocked["name"]], ["reader", "blocked"])
+        self.assertTrue(blocked["summary"])
         self.assertEqual((unit["status"], unit.get("started")), ("interrupted", True))
         self.assertEqual(unit["route_source"], "user_executor")
         self.assertEqual((unit.get("wave_size"), blocked.get("wave_size")), (2, 2))

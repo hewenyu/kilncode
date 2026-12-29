@@ -12,6 +12,24 @@ class Swarm(CLI):
         super().setUp()
         self.config(profiles(self.env["KILNCODE_BASE_URL"]))
 
+    def test_long_assignment_uses_measured_files_instead_of_a_cut_off_report(self):
+        brief = "检查工时统计并处理跨日记录" * 24
+        summary = "已写入文件。\n## 详细说明\n" + "参数与边界。" * 45
+        task = {"task": brief, "files": ["worklog.py"], "name": "impl"}
+        self.sequence(answer(call("spawn_unit", task)),
+                      answer(call("edit_file", {"path": "worklog.py", "new_str": "pass"})),
+                      answer(text=summary), answer(text="verified"))
+        r = self.cli("--name", "brief", "--executor", "pair", "--executor-effort", "max", "swarm", brief)
+        status = self.cli("status", "brief").stdout
+        self.assertIn("已分配  impl  worklog.py", r.stderr)
+        self.assertIn("成功  impl  已改 worklog.py", r.stderr)
+        self.assertIn("执行模型  two · max", status)
+        for view in [r.stderr, status]:
+            self.assertNotIn("[truncated]", view)
+            self.assertNotIn("## 详细说明", view)
+            self.assertIn("worklog.py", view)
+        self.assertIn("## 详细说明", self.rows("brief")[0]["last_units"][0]["summary"])
+
     def test_discovery_does_not_delegate_model_selection(self):
         url = self.env.pop("KILNCODE_BASE_URL") + "/v1"
         self.env.pop("KILNCODE_API_KEY")

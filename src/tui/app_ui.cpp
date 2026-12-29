@@ -319,16 +319,26 @@ std::string unit_route(const Json& row) {
     auto choice = row.value("route_source", "") == "user_executor" ? " · 用户选择" : "";
     return one_line(model) + " · " + (level.is_null() ? "默认" : one_line(level.get<std::string>())) + choice;
 }
+
+std::string unit_detail(const Json& row, int room) {
+    const auto& state = row.at("status");
+    if (state == "interrupted" || state == "running") return {};
+    const bool assigned = state == "assigned";
+    const auto files = row.value(assigned ? "files" : "changes", Json::array());
+    if ((assigned || state == "done") && !files.empty()) {
+        auto text = (assigned ? "" : "已改 ") + files.front().get<std::string>();
+        if (files.size() > 1) text += " 等 " + std::to_string(files.size()) + " 个文件";
+        return line(text, room);
+    }
+    auto raw = trim(row.value(assigned ? "task" : "summary", ""));
+    return line(std::string_view(raw).substr(0, raw.find('\n')), room);
+}
 } // namespace
 
 void render_unit(const Json& row) {
-    std::cerr << "  " << unit_phase(row) << "  " << printable(row.value("name", ""));
-    if (row.at("status") == "assigned") {
-        const auto& task = row.at("task").get_ref<const std::string&>();
-        std::cerr << "  " << one_line(std::string_view(task).substr(0, task.find('\n')), 72);
-    } else if (row.contains("summary") && row.at("status") != "interrupted")
-        std::cerr << "  " << one_line(row.value("summary", ""), 160);
-    std::cerr << "\n";
+    auto heading = "  " + unit_phase(row) + "  " + printable(row.value("name", ""));
+    auto detail = unit_detail(row, width() - cells(heading) - 5);
+    std::cerr << heading << (detail.empty() ? "" : "  " + detail) << "\n";
 }
 
 void render_units(const Json& units) {
@@ -374,14 +384,17 @@ void show_status(const Json& rows, bool json) {
         if (row.contains("routing") && row.at("routing").empty()) {
             std::cout << "  尚未配置模型 · /provider 配置服务\n";
         } else if (row.contains("routing")) {
-            std::cout << "  CMD " << printable(route(row["routing"]["commander"])) << "  EXEC "
-                      << printable(route(row["routing"]["executor"])) << "  "
-                      << printable(row.value("permission_mode", "")) << "\n"
-                      << "  CTX " << context_summary(row.at("context")) << "\n";
+            const auto& routes = row.at("routing");
+            std::cout << "  主力模型  " << unit_route(routes.at("commander")) << "\n"
+                      << "  执行模型  " << unit_route(routes.at("executor")) << "\n";
+            if (row.value("permission_mode", "") == "auto" && routes.contains("auditor"))
+                std::cout << "  审批模型  " << unit_route(routes.at("auditor")) << "\n";
+            std::cout << "  上下文  " << context_summary(row.at("context")) << " · "
+                      << printable(row.value("permission_mode", "")) << "\n";
         }
         for (auto field : {"task", "summary", "last_error"})
             if (!row.value(field, "").empty())
-                std::cout << "  " << printable(one_line(row.value(field, ""), 320)) << "\n";
+                std::cout << "  " << line(row.value(field, ""), width() - 4) << "\n";
         if (!row.at("territory").empty())
             std::cout << "  防区 " << printable(dump(row.at("territory"))) << "\n";
         if (!row.at("changes").empty())
@@ -391,8 +404,7 @@ void show_status(const Json& rows, bool json) {
             for (const auto& u : row.at(group))
                 std::cout << "  ↳ 第 " << u.value("wave_index", 0) << " 波  " << unit_phase(u)
                           << "  " << printable(u.value("name", "")) << "  " << unit_route(u) << "  "
-                          << one_line(u.value("task", "")) << "  "
-                          << printable(dump(u.value("changes", Json::array()))) << "\n";
+                          << unit_detail(u, 54) << "\n";
         }
     }
     std::cout.flush();
