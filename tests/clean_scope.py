@@ -18,6 +18,7 @@ class CleanScope(CLI):
         self.space = Path(self.rows()[0]["socket"]).parent.parent
 
     def test_reject_ambiguous_scope_before_touching_history(self):
+        self.window("live")
         files = {path: path.read_bytes() for path in self.space.rglob("*") if path.is_file()}
         for args in (("", "--json"), ("  \t",), (), ("--json",), ("--all", ""),
                      ("first", "--all"), ("--all", "first"), ("first", "second"),
@@ -26,6 +27,7 @@ class CleanScope(CLI):
                 result = self.cli("clean", *args, code=1)
                 self.assertIn("--all", result.stderr)
                 self.assertEqual(files, {p: p.read_bytes() for p in self.space.rglob("*") if p.is_file()})
+        self.assertTrue(self.rpc("live")["online"])
 
     def test_explicit_scope_is_local_and_offline_only(self):
         self.window("live")
@@ -37,6 +39,15 @@ class CleanScope(CLI):
         self.assertEqual(json.loads(self.cli("clean", "--all", "--json").stdout), {"cleaned": ["second"]})
         self.assertEqual([r["corps_id"] for r in self.rows("--all")], ["live", "remote"])
         self.assertEqual(self.cli("clean", "--all").stdout.strip(), "cleaned 0 offline corps")
+
+    def test_json_is_noninteractive_even_with_a_terminal(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        result = subprocess.run([BIN, "clean", "--all", "--json"], cwd=self.root, env=self.env,
+                                stdin=slave, capture_output=True, timeout=3, check=True)
+        self.assertEqual(json.loads(result.stdout), {"cleaned": ["first", "second"]})
+        self.assertEqual(result.stderr, b"")
 
     def confirm(self, response, before_answer=None):
         master, slave = pty.openpty()
@@ -85,7 +96,7 @@ class CleanScope(CLI):
         win.send("/clean --all")
         win.expect("yes")
         win.send("no")
-        win.expect("取消")
+        win.expect("已取消清理")
         self.assertTrue(self.events("second"))
         win.send("/clean --all")
         win.expect("yes")

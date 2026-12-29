@@ -60,6 +60,7 @@ class BoardCLI(CLI):
         self.assertEqual(len(json.loads(before)["boards"]), 2)
         for args in (("stop", "--all", "--repo", str(self.root)),
                      ("close", "--all", "--name", "other"),
+                     ("stop", "--all", "-C", str(other)),
                      ("stop", "--all", "other")):
             with self.subTest(args=args):
                 self.cli("board", *args, code=1)
@@ -73,6 +74,11 @@ class BoardCLI(CLI):
              "--units-file"),
             (["complete", "missing", "--controller", "op"], "--token"),
             (["takeover", "missing"], "--controller"),
+            (["open", "-C", str(self.root), "--repo", str(self.root)], "--repo"),
+            (["open", "--mode", "auto", "--mode", "full"], "--mode"),
+            (["open", "--task", "--json"], "--task"),
+            (["dispatch", "missing", "--controller", "op", "--units-json", "[]",
+              "--units-json", "[]"], "--units-json"),
             (["read", "one", "two"], "board read"),
             (["resume"], "board resume"),
         ):
@@ -81,6 +87,16 @@ class BoardCLI(CLI):
                 self.assertIn(expected, error)
                 self.assertNotIn("unknown swarm board", error)
         self.assertFalse((self.home / "workspaces").exists())
+
+    def test_token_cannot_start_a_new_lease(self):
+        self.cli("board", "open", "--name", "fresh")
+        error = self.cli("board", "dispatch", "fresh", "--controller", "op", "--token",
+                         "stale-token", "--unit", '{"task":"do not run"}', code=1).stderr
+        self.assertIn("--token", error)
+        self.assertNotIn("stale-token", error)
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual(json.loads(self.cli("board", "read", "fresh", "--json").stdout)["state"],
+                         "open")
 
     def test_repeated_units_and_report_limits(self):
         self.cli("-C", str(self.root), "board", "open", "--name", "batch",
