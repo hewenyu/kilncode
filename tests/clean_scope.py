@@ -22,7 +22,7 @@ class CleanScope(CLI):
         files = {path: path.read_bytes() for path in self.space.rglob("*") if path.is_file()}
         for args in (("", "--json"), ("  \t",), (), ("--json",), ("--all", ""),
                      ("first", "--all"), ("--all", "first"), ("first", "second"),
-                     ("--", "--all")):
+                     ("--", "--all"), ("--all", "--all")):
             with self.subTest(args=args):
                 result = self.cli("clean", *args, code=1)
                 self.assertIn("--all", result.stderr)
