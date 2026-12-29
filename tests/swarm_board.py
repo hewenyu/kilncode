@@ -244,7 +244,7 @@ class SwarmBoard(CLI):
         )
         res = json.loads(
             self.cli("board", "dispatch", sid, "--controller", "claude",
-                     "--unit", json.dumps({"name": "flaky", "task": "edit then fail"}), "--json").stdout
+                     "--unit", json.dumps({"name": "flaky", "task": "edit then fail"}), "--json", code=4).stdout
         )
         self.assertEqual(res["state"], "stopped")
         self.assertEqual(res["failed_workers"], 1)
@@ -518,7 +518,7 @@ class SwarmBoard(CLI):
         t0 = time.monotonic()
         res_to = json.loads(
             self.cli("board", "dispatch", sid_to, "--controller", "claude",
-                     "--unit", json.dumps({"name": "timed", "task": "write blocked.txt"}), "--json").stdout
+                     "--unit", json.dumps({"name": "timed", "task": "write blocked.txt"}), "--json", code=4).stdout
         )
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 8.0)
@@ -801,7 +801,7 @@ class SwarmBoard(CLI):
         )
         res = json.loads(
             self.cli("board", "dispatch", sid, "--controller", "claude",
-                     "--unit", json.dumps({"name": "l2sw", "task": "try board_read"}), "--json").stdout
+                     "--unit", json.dumps({"name": "l2sw", "task": "try board_read"}), "--json", code=4).stdout
         )
         self.assertEqual(res["state"], "stopped")
         self.assertFalse(res["reports"][0]["ok"])

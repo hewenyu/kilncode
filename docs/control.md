@@ -118,7 +118,9 @@ kilncode board resume <session_id_1> <session_id_2> --json
 - **派工等待**　通过 `--units-file -` 读取标准输入时仍可停止看板。若此时看板被关闭、续接或接管，旧输入作废，需要重新派工。
 - **中断恢复**　若调度进程意外退出，续接时按波次和成员核对日志，保留已提交的结果，缺失的结果标记为中断或未启动。查看成员报告和 `kilncode journal` 核对已写入的文件，外部命令自行改写的文件可能没有账本记录。
 - **批量操作**　全停按保存的工作区定位，项目改名也能停止。批量续接先检查全部目标，包括重复名称与 ID。预检查失败不会开启任何一张板。执行期间个别写入失败时继续处理其余目标。批量命令部分失败返回 1，`--json` 中的 `failed` 给出原因，`retry` 列出尚待执行的有效 ID。修正错误后只重试这些目标，已成功的会话不用重跑。
-- **单线排他**：同一看板同一时刻仅允许单一接管者持有写调度权；多波次协作可用 `board takeover` 或 `dispatch --keep-open` 持有一次性 `lease_token`，完成后调用 `board complete` 停跑。
+- **接管和多波次**　`board takeover` 仅取得接管权。后续每次 `dispatch` 都需带同一 `--controller` 和 `--token`。如果下一波仍要继续接管，每次派工都要带 `--keep-open`。任意一次省略都会让本波结束后停跑，原令牌失效。也可在首次派工时直接加 `--keep-open` 获取令牌。结束接管用 `board complete`。接管和派工的 JSON 返回 `next_action` 指示下一步。
+- **判断结果**　`board dispatch` 退出码为 0 表示全员成功，4 表示至少一人失败，1 表示请求或运行错误，130 表示中断。退出码 4 时仍可读取 `--json` 中的 `wave_result.ok` 和成员报告，先核对已写文件再重试。成员通过 `unit_send` 发给 `leader` 的消息在当前派工返回的 `wave_result.messages` 中查看，不进入公开看板。波次结果有容量限制，超出部分计入 `messages_omitted`，阻塞事项也应写入最终报告。
+- **模型读取**　`board_read` 列表优先返回活跃看板，同一组内按最近更新排序。第一页从 `offset=1` 开始，后续使用返回的 `next_offset`，省略即到末尾。查询期间看板变化可能改变排序。指定 `target` 查看单板时不能传 `offset`。`limit` 控制每板最近报告数（默认 10，上限 20）。容量不足先省略路径，再保留最新完整报告。查看 `changes_omitted`、`reports_omitted` 和 `boards_omitted` 了解尚未展示的数量，计数以当前保留的数据为准。
 - **只读与隔离**：任何外部命令、旁观者或普通指挥官（`/boards [--all]` 与 `board_read` 工具）均可安全只读公开看板；普通兵团的 `corps_send`、`/pause`、`/abort` 无法越界干预无指挥官看板或其他普通兵团内部波次。
 - **账本与回滚**：同仓库下与普通兵团共享文件版本锁和 `file_journal.jsonl`，支持 `kilncode journal <session_id|成员>` 与 `kilncode rollback <session_id|成员>`。
 

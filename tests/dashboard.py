@@ -132,7 +132,7 @@ class Dashboard(CLI):
                 {"name": "retry-fixer", "task": "对齐 HTTP 重试退避策略", "files": ["retry.txt"]},
                 {"name": "cas-checker", "task": "检查并发写冲突保护"},
             ]),
-            "--json",
+            "--json", code=4,
         )
 
         # Closed swarm board in repo_coexist (regression: inactive board must NOT show 同仓共存) + open board in repo_swarms.
