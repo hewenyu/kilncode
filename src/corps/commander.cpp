@@ -1,5 +1,6 @@
 #include "corps/commander.hpp"
 #include "tui/screen.hpp"
+#include "tui/delivery.hpp"
 #include <algorithm>
 #include <fcntl.h>
 #include <iostream>
@@ -442,21 +443,31 @@ void Corps::start_unit(Json& row, const ModelProfile& route) {
     row["started"] = true;
     auto start = member_state(row, "running");
     log_->append("subagent_started", start, nullptr, &route);
-    if (!opt_.headless) render_unit(start);
+    if (auto* view = SessionScreen::current()) {
+        row["status"] = "running";
+        view->refresh(true);
+    } else if (!opt_.headless) render_unit(start);
 }
 
 void Corps::complete_unit(Json& row, Json& report, const ModelProfile& route) {
     const char* status = !row.at("started").get<bool>() ? "not_started"
                          : report.value("interrupted", false) ? "interrupted"
                          : report.value("ok", false) ? "done" : "error";
+    row["finished_ms"] = now_ms();
     report.update(member_state(row, status));
     log_->append("subagent_result", report, nullptr, &route);
     apply_unit_report(row, report);
-    if (!opt_.headless) render_unit(row);
+    if (auto* view = SessionScreen::current()) view->refresh(true);
+    else if (!opt_.headless) render_unit(row);
     refresh();
 }
 
 void Corps::finish_wave() {
+    // Only the settled rows belong in scrollback. Updates stayed in the pinned panel.
+    if (SessionScreen::current() && !active_units().empty()) {
+        std::cerr << "蜂群 · 第 " << wave_ << " 波  ·  " << unit_route(active_units().front()) << "\n";
+        for (const auto& row : active_units()) render_unit(row);
+    }
     for (auto& row : active_units()) meta_["last_units"].push_back(std::move(row));
     meta_["active_units"] = Json::array();
     if (!opt_.headless) render_wave_totals(meta_.at("last_units"));
@@ -478,8 +489,10 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     };
     std::map<std::string, PendingWave> unverified;
     uint64_t response = 0;
+    TurnDelivery delivery;
     auto track = [&](const std::string& name, const Json& args, const std::string& status,
                      const std::string& id, const Json& details) {
+        if (interactive_) delivery.record(name, args, status, details);
         auto path = args.is_object() && args.contains("path") ? dump(args.at("path")) : "";
         // Only a retry of the same plugin action or shell command resolves its failure.
         // Don't expose arbitrary arguments in the report; point to the failing call in the log.
@@ -543,7 +556,10 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     };
     struct Done {
         bool& value;
-        ~Done() { value = false; }
+        ~Done() {
+            value = false;
+            if (auto* view = SessionScreen::current()) view->end_turn();
+        }
     } done{busy_};
     user = cfg_.clean(trim(user));
     if (!continuing) {
@@ -582,8 +598,10 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                 track(p.at("name"), *args.at(p.at("call_id")), p.at("status"), p.at("call_id"), p);
         }
     }
+    if (auto* view = SessionScreen::current()) view->begin_turn();
     files_.turn_id = turn_id_;
     transition(CorpsState::Thinking);
+    if (auto* view = SessionScreen::current(); view && opt_.swarm) view->refresh(true);
     if (!unit_.active())
         while (!inbox_.empty()) {
             check();
@@ -709,6 +727,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             reply_pending(msg);
             meta_["unfinished"] = false;
             transition(CorpsState::Idle);
+            if (interactive_) std::cerr << delivery.render(cfg_, changes_, cache_rate_);
             Json risks = Json::array();
             for (auto& [key, risk] : blocked) risks.push_back(risk);
             return {{"actor", actor_},     {"ok", blocked.empty()}, {"summary", clip(msg, 4000)},
@@ -732,13 +751,21 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             auto name = batch ? "spawn_unit" : call.value("name", "");
             const auto& args = call.at("arguments");
             meta_["tool"] = name;
+            if (unit_.active())
+                meta_["tool_path"] = args.contains("path") && args.at("path").is_string()
+                                         ? args.at("path").get<std::string>() : "";
             transition(CorpsState::ToolRunning);
+            auto* view = SessionScreen::current();
+            std::string target;
             if (!unit_.active()) {
-                std::cerr << "  → " << printable(name);
                 for (auto field : {"path", "command", "to", "corps_id"})
-                    if (!batch && args.contains(field))
-                        std::cerr << " " << one_line(dump(args.at(field)));
-                std::cerr << "\n";
+                    if (!batch && args.contains(field) && args.at(field).is_string()) {
+                        target = cfg_.clean(args.at(field).get<std::string>());
+                        break;
+                    }
+                if (view) view->start_tool(name, target);
+                else std::cerr << "  → " << printable(name)
+                               << (target.empty() ? "" : " " + one_line(dump(target))) << "\n";
             }
             auto start = Clock::now();
             std::vector<Result> results;
@@ -761,6 +788,10 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                 remember_inline_reply(result.details);
                 track(item.at("name"), item.at("arguments"), result.status, item.at("id"),
                       result.details);
+                if (view) {
+                    view->finish_tool(item.at("name"), target, result.details);
+                    continue;
+                }
                 if (result.status == "ok" || unit_.active()) continue;
                 if (batch && i > 1 && result.content == results.front().content) continue;
                 // The terminal already rendered each member and the totals. Keep machine

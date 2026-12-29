@@ -190,6 +190,75 @@ class TuiSession(CLI):
         self.assertNotIn("正在思考", result.stderr)
         self.assertNotIn("\033[", result.stderr)
 
+    def delivery(self, w, answer_text):
+        w.expect(answer_text)
+        output = w.expect(w.name + " ›")
+        self.assertIn("本轮交付", output)
+        # The final redraw can repeat a section already painted while streaming.
+        return output.rsplit("本轮交付", 1)[1]
+
+    def test_delivery_uses_recorded_changes_and_shell_results_only(self):
+        w = self.window("proof")
+        final = answer(text="模型声称全部通过")
+        final["usage"] = {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 35}}
+        self.sequence(
+            answer(call("edit_file", {"path": "demo.txt", "new_str": "value"}, "edit"),
+                   call("edit_file", {"path": "absent.txt", "delete": True}, "missing"),
+                   call("shell", {"command": "test -f demo.txt"}, "exists"),
+                   call("shell", {"command": "python3 -m unittest private_argument"}, "check")),
+            final, answer(text="下一轮只聊天"))
+        w.send("写文件并验证")
+        summary = self.delivery(w, "模型声称全部通过")
+        self.assertIn("末次主力请求缓存 35%", summary)
+        self.assertIn("1 个文件", summary)
+        self.assertIn("demo.txt", summary)
+        self.assertNotIn("absent.txt", summary)
+        self.assertIn("test 成功", summary)
+        self.assertIn("python3 -m unittest 失败", summary)
+        self.assertNotIn("private_argument", summary)
+        w.send("你好")
+        w.expect("下一轮只聊天")
+        self.assertNotIn("本轮交付", w.expect("proof ›").rsplit("下一轮只聊天", 1)[-1])
+        self.assertNotIn("本轮交付", str(self.api.requests[-1][2]))
+
+    def test_delivery_does_not_treat_command_output_or_earlier_checks_as_verification(self):
+        w = self.window("unchecked")
+        self.sequence(
+            answer(call("shell", {"command": "test -d ."}, "before"),
+                   call("shell", {"command": "echo changed > sample.txt"}, "write"),
+                   call("shell", {"command": "echo pytest passed"}, "claim"),
+                   call("shell", {"command": "test -f missing || true"}, "masked")),
+            answer(text="虚构的测试结果"))
+        w.send("改完再检查")
+        summary = self.delivery(w, "虚构的测试结果")
+        self.assertIn("sample.txt", summary)
+        self.assertIn("未验证", summary)
+        self.assertIn("末次主力请求缓存 --", summary)
+        self.assertNotIn("pytest", summary)
+        self.assertEqual(summary.count("test 成功"), 1)
+
+    def test_delivery_is_terminal_only(self):
+        self.sequence(answer(call("edit_file", {"path": "written", "new_str": "ok"})),
+                      answer(text="已写入"))
+        result = self.cli("写文件")
+        self.assertEqual(result.stdout, "已写入\n")
+        self.assertNotIn("本轮交付", result.stderr)
+
+    def test_delivery_marks_unexecuted_checks_as_unverified(self):
+        w = Window(self.env, self.root, "invalidcheck", dimensions=(20, 36))
+        self.addCleanup(w.exit)
+        w.expect("invalidcheck ›")
+        self.sequence(
+            answer(call("edit_file", {"path": "data.txt", "new_str": "ok"}, "edit"),
+                   call("shell", {"command": "test -f data.txt", "timeout_sec": -1}, "invalid")),
+            answer(text="结束任务"))
+        w.send("保存并检查")
+        summary = self.delivery(w, "结束任务")
+        self.assertIn("末次主力请求缓存 --", summary)
+        self.assertIn("未验证", summary)
+        self.assertIn("未识别到主力验证命令", summary)
+        self.assertNotIn("test 失败", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

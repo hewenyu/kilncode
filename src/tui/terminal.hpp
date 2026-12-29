@@ -31,6 +31,8 @@ class Terminal {
     };
     struct Frame;
     Input edit(Frame& frame, std::string& prompt, const std::function<bool()>& tick);
+    bool details_key(const std::string& key, bool pasting);
+    bool details_paste_ = false, typeahead_paste_ = false;
     // A bracketed paste may span the final packet of a response.
     struct {
         bool pasting = false, overflow = false, paste_cr = false;

@@ -54,6 +54,10 @@ class RawInput {
         // Darwin reserves Ctrl+Y for delayed suspend. Leave Ctrl+Z available.
         raw.c_cc[VDSUSP] = _POSIX_VDISABLE;
 #endif
+#ifdef VSTATUS
+        // Ctrl+T is the status character on BSD terminals.
+        raw.c_cc[VSTATUS] = _POSIX_VDISABLE;
+#endif
         raw.c_iflag &= ~ICRNL;
         // Handle Ctrl+C as an editor key even on PTYs without a foreground
         // group. Keep job control enabled and restore VINTR outside the editor.
@@ -61,7 +65,7 @@ class RawInput {
         raw.c_cc[VMIN] = 1;
         raw.c_cc[VTIME] = 0;
         if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) system_error("set terminal mode");
-        SessionScreen::display() << "\033[?2004h" << std::flush;
+        if (!SessionScreen::current()) SessionScreen::display() << "\033[?2004h" << std::flush;
     }
     void install_tstp() const {
         struct sigaction st{};
@@ -98,7 +102,8 @@ class RawInput {
         sigaction(SIGCONT, &prev_cont_, nullptr);
         sigaction(SIGWINCH, &prev_winch_, nullptr);
         tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
-        SessionScreen::display() << "\033[?2004l" << std::flush;
+        // The full-screen session also accepts bracketed paste during tools.
+        if (!SessionScreen::current()) SessionScreen::display() << "\033[?2004l" << std::flush;
     }
 };
 
@@ -377,8 +382,14 @@ std::string read_device_key() {
     return key;
 }
 
+// Keys entered before opening details still belong to the composer, even
+// if the tool finishes while the reader is open.
+bool has_typeahead(SessionScreen* view) {
+    return view && !view->details_open() && !view->typeahead.empty();
+}
+
 std::string read_key() {
-    if (auto* view = SessionScreen::current(); view && !view->typeahead.empty()) {
+    if (auto* view = SessionScreen::current(); has_typeahead(view)) {
         auto key = std::move(view->typeahead.front());
         view->typeahead.pop_front();
         return key;
@@ -408,7 +419,7 @@ bool mouse_report(std::string_view key, Menu* picker = nullptr) {
     button &= ~28; // Strip Shift, Meta and Ctrl, not motion or horizontal wheel.
     if (view->in_overlay() || x < 1 || y < 1 || (button != 64 && button != 65)) return true;
     int direction = button == 65 ? 1 : -1;
-    if (picker && view->in_panel(y)) {
+    if (!view->details_open() && picker && view->in_panel(y)) {
         if (!picker->matches.empty())
             picker->selected = std::clamp(int(picker->selected) + direction, 0, int(picker->matches.size()) - 1);
     } else view->wheel(direction);
@@ -436,8 +447,7 @@ bool device_readable(int wait) {
 }
 
 bool readable(int wait) {
-    auto* view = SessionScreen::current();
-    return (view && !view->typeahead.empty()) || device_readable(wait);
+    return has_typeahead(SessionScreen::current()) || device_readable(wait);
 }
 
 // A delayed paste terminator must not stall the control socket. Throttle
@@ -451,6 +461,19 @@ bool tick_due(bool pasting, std::chrono::steady_clock::time_point& next) {
 
 bool text_key(const std::string& key) {
     return !key.empty() && static_cast<unsigned char>(key[0]) >= ' ' && key[0] != 127;
+}
+
+bool paste_text(const std::string& key) {
+    return text_key(key) || key.starts_with('\t') || key.starts_with('\r') || key.starts_with('\n');
+}
+
+// A paste can span multiple polls. Include both delimiters so a modal view
+// never treats a pasted key or newline as a shortcut or confirmation.
+bool paste_packet(const std::string& key, bool& pasting) {
+    if (key == "\033[200~") pasting = true;
+    if (!pasting) return false;
+    if (key == "\033[201~") pasting = false;
+    return true;
 }
 
 size_t line_start(const std::string& s, size_t pos) {
@@ -894,12 +917,17 @@ struct Terminal::Frame {
     }
 
     std::string progress(int cols, bool draft) const {
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+        auto* screen = SessionScreen::current();
+        auto ms = screen ? screen->elapsed_ms() : -1;
+        if (ms < 0)
+            ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
         static constexpr const char* dots[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
         std::string s = panel.color ? dots[(ms / 120) % 10] : "·";
-        s += streaming ? " 正在回复  " : " 正在思考  ";
-        s += std::to_string(ms / 1000) + "s";
+        auto phase = screen && !streaming ? screen->phase() : std::string{};
+        if (phase.empty()) phase = streaming ? "正在回复" : "正在思考";
+        s += " " + phase + "  " + std::to_string(ms / 1000) + "s";
         std::string keys = draft ? "Esc / Ctrl+C 中止 · Tab 排队" : "Esc 中止 · Ctrl+C 任务菜单";
+        if (screen && cells(s + "  ·  " + keys + " · Ctrl+T 详情") <= cols) keys += " · Ctrl+T 详情";
         if (cells(s + "  ·  " + keys) > cols) return keys;
         return s + "  ·  " + keys;
     }
@@ -995,8 +1023,9 @@ void Terminal::Request::finish() {
 bool SessionScreen::read_approval(std::string& line) {
     for (int n = 0; n < 128 && device_readable(0); ++n) {
         auto key = read_device_key();
-        if (mouse_report(key)) continue;
-        if (key.empty() || key == "\004") return true; // default reject
+        if (key.empty()) return true; // default reject
+        if (mouse_report(key) || paste_packet(key, approval_paste_)) continue;
+        if (key == "\004") return true;
         if (key == "\r" || key == "\n") {
             line.swap(approval_line_);
             return true;
@@ -1014,16 +1043,40 @@ bool SessionScreen::read_approval(std::string& line) {
     return false;
 }
 
+bool Terminal::details_key(const std::string& key, bool pasting) {
+    auto* screen = SessionScreen::current();
+    if (!screen) return false;
+    if (!screen->details_open()) {
+        if (pasting || key != "\024") return false;
+        details_paste_ = false;
+    } else if (paste_packet(key, details_paste_)) return true;
+    if (key == "\024" || key == "\033" || key == "\003") screen->toggle_details();
+    else screen->scroll(key);
+    return true;
+}
+
 void Terminal::refresh_screen() {
     auto* screen = SessionScreen::current();
     if (!screen) return;
     if (!g_raw_active && !screen->in_overlay()) {
-        // During tools the control pump still runs. Process wheel packets now
-        // and leave other keys for the editor, with bounded read-ahead.
-        for (int n = 0; n < 64 && screen->typeahead.size() < 4096 && device_readable(0); ++n) {
+        // During tools, handle navigation and interruption immediately. Track
+        // paste delimiters in the deferred input until the editor consumes it.
+        auto& queued = screen->typeahead;
+        if (queued.empty()) typeahead_paste_ = paste_state_.pasting;
+        for (int n = 0; n < 8192 && queued.size() < 4096 && device_readable(0); ++n) {
             auto key = read_device_key();
             if (key.empty()) break;
-            if (!mouse_report(key)) screen->typeahead.push_back(std::move(key));
+            if (mouse_report(key) || details_key(key, typeahead_paste_)) continue;
+            if (!paste_packet(key, typeahead_paste_) && key == "\033" && screen->elapsed_ms() >= 0) {
+                interrupted = 1;
+                break;
+            }
+            // Coalesce only paste text. A full 128 KiB paste must leave room
+            // for its terminator and an interrupt, without unbounded buffering.
+            if (typeahead_paste_ && paste_text(key) && !queued.empty() &&
+                queued.back().size() < 128 && paste_text(queued.back()))
+                queued.back() += key;
+            else queued.push_back(std::move(key));
         }
     }
     screen->refresh();
@@ -1184,6 +1237,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         int active = -1;
         if (help && available > 0) {
             const char* shortcuts[] = {"快捷键  ·  Esc 收起", "  /model  模型   /provider  提供商",
+                                       SessionScreen::current() ? "  Ctrl+T  执行详情   Esc  返回或中止任务"
+                                                                : "  Esc  返回或中止模型请求",
                                        "  /effort  推理强度   /window  上下文窗口",
                                        "  /clear  新对话   Ctrl+L  只清屏",
                                        "  滚轮 / PgUp / PgDn  回看   End  回到底部",
@@ -1217,8 +1272,10 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             if (overflow) rows.emplace_back("超过 128 KiB，已保留草稿");
             else if (running) rows.push_back(frame.progress(size.cols, !view.empty()));
             else {
-                auto hint = help ? "Ctrl+C 收起" : !view.empty() ? "Ctrl+C 清空" :
-                            quit_until != Frame::Clock::time_point{} ? "再按 Ctrl+C 退出" : "Ctrl+C ×2 退出";
+                std::string hint = help ? "Ctrl+C 收起" : !view.empty() ? "Ctrl+C 清空" :
+                                   quit_until != Frame::Clock::time_point{} ? "再按 Ctrl+C 退出" : "Ctrl+C ×2 退出";
+                if (!help && SessionScreen::current() && cells(status + "  Ctrl+T 详情  " + hint) <= size.cols)
+                    hint = "Ctrl+T 详情  " + hint;
                 rows.push_back(footer(status, size.cols, hint));
             }
         }
@@ -1287,14 +1344,16 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             dirty = !readable(0);
             continue;
         }
+        if (details_key(key, pasting || frame.menu_paste)) {
+            quit_until = {};
+            cleared = false;
+            dirty = !readable(0);
+            continue;
+        }
         if (frame.tasks) {
             auto& choices = *frame.tasks;
             if (key == "\003") return Input::Exit;
-            if (key == "\033[200~") frame.menu_paste = true;
-            if (frame.menu_paste) {
-                if (key == "\033[201~") frame.menu_paste = false;
-                continue;
-            }
+            if (paste_packet(key, frame.menu_paste)) continue;
             if (key == "\033") frame.tasks.reset();
             else if (key == "\033[A") choices.move(false);
             else if (key == "\033[B" || key == "\t") choices.move(true);
@@ -1356,10 +1415,11 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 if (!overflow) cursor_ += input_.paste(cursor_, paste);
                 paste.clear();
                 dirty = true;
-            } else if (!overflow) {
-                if (key == "\r" || (key == "\n" && !paste_cr)) paste += '\n';
-                else if (key == "\t" || text_key(key)) paste += key;
-                paste_cr = key == "\r";
+            } else if (!overflow && paste_text(key)) {
+                for (char c : key) {
+                    if (c != '\n' || !paste_cr) paste += c == '\r' ? '\n' : c;
+                    paste_cr = c == '\r';
+                }
                 overflow = paste.size() > paste_room;
             }
             continue;

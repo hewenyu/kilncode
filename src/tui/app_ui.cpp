@@ -300,7 +300,6 @@ ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
     return hooks;
 }
 
-namespace {
 std::string unit_phase(const Json& row) {
     const auto status = row.value("status", "");
     if (status == "assigned") return "○ 已分配";
@@ -320,6 +319,7 @@ std::string unit_route(const Json& row) {
     return one_line(model) + " · " + (level.is_null() ? "默认" : one_line(level.get<std::string>())) + choice;
 }
 
+namespace {
 std::string unit_detail(const Json& row, int room) {
     const auto& state = row.at("status");
     if (state == "interrupted" || state == "running") return {};
@@ -342,6 +342,10 @@ void render_unit(const Json& row) {
 }
 
 void render_units(const Json& units) {
+    if (auto* view = SessionScreen::current()) {
+        view->refresh(true);
+        return;
+    }
     const auto& first = units.front();
     std::cerr << "蜂群 · 第 " << first.at("wave_index") << " 波 · 计划 " << units.size() << " 项\n"
               << "  执行模型  " << unit_route(first) << "\n";

@@ -128,6 +128,9 @@ Type `/` to open the command list and keep typing to filter. Use ↑↓ to selec
 | Mention files or peers | Type `@` and part of a name. Use ←→ to filter, ↑↓ to select and Tab or Enter to insert. Files insert a relative path. A line starting with `@name instruction` sends work to that peer. |
 | Edit a draft | Press `?` on an empty prompt or Ctrl+G while editing for shortcuts. Alt+Enter inserts a line. Long pastes collapse to a line count. Ctrl+R searches history, Ctrl+W cuts a word and Ctrl+Y restores it. |
 | Queue a follow-up | Type during a response and press Tab to queue. Shift+← or Alt+↑ recalls the most recent item for editing. Cancellation, failure or a route change pauses automatic sending. |
+| Follow parallel work | See the phase, elapsed time and outstanding count. Each member row separates the assigned file from current activity. Results stay in the transcript. |
+| Inspect work | Press Ctrl+T for assignments, recent tools and command output. Scroll with the wheel, arrows or PgUp/PgDn. Esc or Ctrl+T returns to your draft. |
+| Review delivery | Successful consecutive reads share a line. Commands show duration, available exit codes and the first line of failure output. The summary lists changed files, recognized commander checks and the last commander request's cache hit rate. Compound commands and worker claims don't count as commander checks. |
 | Manage a running request | Esc interrupts it. Ctrl+C with an empty prompt opens a menu to cancel, continue in the background or exit. Numbers move the selection. Press Enter to confirm. Queued messages and saved drafts keep the task in the foreground. Ctrl+C with a draft interrupts the request and keeps the draft. |
 | Leave an idle session | **Press Ctrl+C twice**, or press Ctrl+D on an empty prompt. With a draft, the first Ctrl+C clears it. Exact lines `/exit`, `/quit`, `exit`, `quit`, `exit()` and `quit()` also exit locally. |
 
