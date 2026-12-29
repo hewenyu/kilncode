@@ -5,13 +5,17 @@
 #include <ftxui/screen/string.hpp>
 #include <iostream>
 #include <sys/ioctl.h>
+#include <termios.h>
 
 namespace kilncode {
 namespace {
 SessionScreen* active = nullptr;
 volatile std::sig_atomic_t owned = 0, suspended = 0, invalidated = 0;
-constexpr char enter[] = "\033[?1049h\033[2J\033[H";
-constexpr char leave_alt[] = "\033[0m\033[?25h\033[?1049l";
+// Button tracking is sufficient for wheel events. Avoid enabling motion or
+// drag tracking, which flood slow PTYs. Restore the shell on every handoff.
+constexpr char enter[] = "\033[?1049h\033[?1000h\033[?1006h\033[2J\033[H";
+constexpr char leave_alt[] = "\033[?1000l\033[?1006l\033[0m\033[?25h\033[?1049l";
+termios shell_mode{}, session_mode{};
 void pause_between_prompts(int) {
     suspend_screen();
     signal(SIGTSTP, SIG_DFL);
@@ -53,6 +57,7 @@ std::string plain(std::string_view s) {
 void suspend_screen() {
     if (!owned || suspended) return;
     suspended = 1;
+    tcsetattr(STDIN_FILENO, TCSANOW, &shell_mode);
     auto n = ::write(STDERR_FILENO, leave_alt, sizeof(leave_alt) - 1);
     (void)n;
 }
@@ -60,6 +65,7 @@ void suspend_screen() {
 void resume_screen() {
     if (!owned || !suspended) return;
     suspended = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &session_mode);
     invalidated = 1;
     auto n = ::write(STDERR_FILENO, enter, sizeof(enter) - 1);
     (void)n;
@@ -114,6 +120,15 @@ SessionScreen::SessionScreen(const Json& meta, bool interactive)
     const auto term = std::getenv("TERM");
     if (!interactive || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) || !isatty(STDERR_FILENO) ||
         (term && std::string_view(term) == "dumb")) return;
+    // Wheel reports arrive even between model requests. Keep them out of
+    // canonical input and echo, while leaving Ctrl+C as a signal during tools.
+    if (tcgetattr(STDIN_FILENO, &shell_mode)) return;
+    session_mode = shell_mode;
+    session_mode.c_lflag &= ~(ICANON | ECHO | IEXTEN);
+    session_mode.c_iflag &= ~ICRNL;
+    session_mode.c_cc[VMIN] = 1;
+    session_mode.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &session_mode)) return;
     std::cout.flush();
     std::cerr.flush();
     struct sigaction action{};
@@ -141,7 +156,10 @@ void SessionScreen::leave() {
     std::cerr.rdbuf(err_);
     active = nullptr;
     owned = 0;
-    if (!suspended) tty_ << leave_alt << std::flush;
+    if (!suspended) {
+        tty_ << leave_alt << std::flush;
+        tcsetattr(STDIN_FILENO, TCSANOW, &shell_mode);
+    }
     suspended = 0;
     sigaction(SIGTSTP, &tstp_, nullptr);
     sigaction(SIGCONT, &cont_, nullptr);
@@ -149,6 +167,8 @@ void SessionScreen::leave() {
 
 void SessionScreen::overlay(bool showing) {
     overlay_ = showing;
+    typeahead.clear();
+    approval_line_.clear();
     invalidated = 1;
     tty_ << "\033[H\033[2J" << std::flush;
 }
@@ -159,7 +179,7 @@ void SessionScreen::clear(const std::string& notice) {
     history_.clear();
     wrapped_.clear();
     partial_.clear();
-    bytes_ = pending_ = offset_ = 0;
+    bytes_ = pending_ = offset_ = total_ = 0;
     invalidated = 1;
 }
 
@@ -171,6 +191,15 @@ void SessionScreen::follow(std::string_view prompt) {
     // always follows the latest response.
     report_ = command == "/help" || command == "/context" || command == "/models" ||
               command == "/corps" || command == "/plugins" ? history_.size() : std::string::npos;
+}
+
+void SessionScreen::wheel(int direction) {
+    // Clamp each notch, even when a trackpad sends a whole burst at once.
+    int next = std::clamp(offset_ - 3 * direction, 0, std::max(0, total_ - page_));
+    // The editor coalesces buffered events into one paint. During tools
+    // the control pump must request its own repaint.
+    if (!editing_ && offset_ != next) dirty_ = true;
+    offset_ = next;
 }
 
 bool SessionScreen::scroll(const std::string& key) {
@@ -228,7 +257,6 @@ void SessionScreen::wrap(int cols) {
         columns_ = cols;
         pending_ = 0;
     }
-    auto old = wrapped_.size();
     while (pending_ < history_.size()) {
         if (pending_ == report_) first_row_ = int(wrapped_.size());
         std::string_view rest(history_[pending_++]);
@@ -239,7 +267,6 @@ void SessionScreen::wrap(int cols) {
             rest.remove_prefix(n);
         } while (!rest.empty());
     }
-    if (offset_ && old) offset_ += int(wrapped_.size() - old);
 }
 
 std::string SessionScreen::style(int dark, int light, bool bold) const {
@@ -262,13 +289,15 @@ std::vector<std::string> SessionScreen::home(int rows, int cols) const {
     add("权限", full ? (cols >= 51 ? "full · 自动运行命令与写入文件，无系统沙箱"
                                       : "full · 无系统沙箱") : "auto · 按策略审批工具调用");
     if (!routes.empty()) {
-        for (auto role : {"commander", "executor"}) {
+        for (auto role : {"commander", "executor", "auditor"}) {
+            if (role == std::string_view("auditor") && full) continue;
             const auto& model = routes.at(role);
             auto value = one_line(model.value("model", ""));
             if (model.at("reasoning_level").is_string())
                 value += " · " + one_line(model.at("reasoning_level").get<std::string>());
-            add(role == std::string_view("commander") ? (cols >= 48 ? "主力模型" : "主力")
-                                                       : (cols >= 48 ? "执行模型" : "执行"), value);
+            std::string label = role == std::string_view("commander") ? "主力" :
+                                role == std::string_view("executor") ? "执行" : "审批";
+            add(cols >= 48 ? label + "模型" : label, value);
         }
     }
     if (notice_.empty() && !meta_.value("label", "").empty())
@@ -329,6 +358,11 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         rest.remove_prefix(n);
     }
     const int total = int(wrapped_.size() + live.size());
+    // Pin the reader to the same rows as the streaming line grows or is
+    // committed. Counting just completed rows makes the view jump on newline.
+    if (offset_ && !fresh) offset_ += total - total_;
+    total_ = total;
+    panel_top_ = space + (size.framed ? 3 : 1);
     if (report_ != std::string::npos && editing_ && !body_only) {
         offset_ = total - space - first_row_;
         report_ = std::string::npos;
@@ -420,7 +454,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         if (size.framed) {
             std::string hint;
             if (offset_) hint = w >= 55 ? "PgUp / PgDn 翻页  ·  End 回到底部" : "PgDn  End";
-            else if (total > space) hint = "PgUp 回看";
+            else if (total > space) hint = w >= 55 ? "滚轮 / PgUp 回看" : "PgUp 回看";
             auto heading = stage ? std::to_string(stage) + "/5 " + steps[stage] : title;
             if (offset_) heading = "回看 ↑" + std::to_string(offset_);
             rail(1 + space, false, heading, hint);

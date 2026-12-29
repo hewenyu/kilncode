@@ -57,11 +57,11 @@ const tokenHash = shortHash(token);
 const labels = {
   idle: "待命", thinking: "推理中", tool_running: "执行中", auditing: "审核中",
   paused: "已暂停", halted: "已停机", assigned: "已派发", awaiting_approval: "待审批",
-  done: "已完成", offline: "已离线", error: "失败", interrupted: "已中断"
+  done: "已完成", offline: "已离线", error: "失败", interrupted: "已中断", not_started: "未启动"
 };
 const tone = s => (["halted","interrupted","error"].includes(s) ? "error"
   : ["auditing","awaiting_approval","paused"].includes(s) ? "waiting"
-  : s === "idle" ? "idle" : s === "offline" ? "" : "running");
+  : s === "idle" ? "idle" : ["offline","not_started","assigned"].includes(s) ? "" : "running");
 const status = c => !c.online && c.status !== "halted" ? "offline" : c.status;
 const chip = s => `<span class="state ${tone(s)}"><i class="dot"></i>${esc(labels[s] ?? s)}</span>`;
 const btn = (act, glyph, text, cls = "") => `<button data-action="${act}" class="btn ${cls}">${icon(glyph,15)}${text}</button>`;
@@ -168,7 +168,7 @@ function overview() {
       <p>进入项目目录运行以下命令，兵团会自动出现在这里。</p><code>kilncode</code></div>`);
     return;
   }
-  const amount = rows.reduce((n,c) => n + c.active_units.length, 0);
+  const amount = rows.reduce((n,c) => n + runningCount(c), 0);
   let out = `<div class="title"><div class="title-main"><h1 class="normal">全局概览</h1>
     <p>${projects.size} 个项目 · ${rows.filter(r => r.online).length} 个在线兵团 · ${amount} 名活跃执行者</p></div></div>`;
   for (const [path,list] of projects) {
@@ -177,7 +177,7 @@ function overview() {
         <span class="row"><span class="glyph">${icon("commander",20)}</span>
         <strong class="clip">${esc(c.corps_id)}</strong>${chip(status(c))}</span>
         <p>${esc(c.task || "等待第一条任务")}</p>
-        <span class="foot"><code>${esc(c.routing.commander.profile)}</code><span>执行者 ${c.active_units.length} · 改动 ${c.changes.length}</span></span>
+        <span class="foot"><code>${esc(c.routing.commander.model || c.routing.commander.profile)}</code><span>活跃 ${runningCount(c)} · 改动 ${c.changes.length}</span></span>
       </button>`).join("")}</div>`;
   }
   setHTML($("#view"), out);
@@ -241,24 +241,29 @@ function renderTitle(c) {
     <button data-action="review">查看审批</button></div>`;
   setHTML($("#alerts"), alerts);
 }
+function runningCount(c) {
+  return c.active_units.filter(u => u.started && !["done","error","interrupted","not_started"].includes(u.status)).length;
+}
+function waveMembers(c) {
+  return [...(c.last_units || []), ...c.active_units];
+}
 function graph(c) {
-  const active = c.active_units;
-  const units = active.length ? active : c.last_units || [];
+  const units = waveMembers(c);
   const n = units.length, cols = Math.min(n, 3);
   const m = c.routing.commander;
   const state = status(c);
   const leader = `<button class="node lead" data-action="inspect">
     <span class="glyph">${icon("commander",22)}</span>
     <span class="ntext"><b>${esc(c.corps_id)}</b>
-    <small>指挥官 · ${esc(m.profile)}${m.reasoning_level ? " / "+esc(m.reasoning_level):""}</small></span>
+    <small>指挥官 · ${esc(m.model || m.profile)}${m.reasoning_level ? " / "+esc(m.reasoning_level):""}</small></span>
     <i class="dot ${tone(state)}"></i></button>`;
   const children = n ? `<div class="children ${n > 3 ? "multi" : ""}" style="--count:${cols};--inset:calc(${50/cols}% - ${6-6/cols}px)">
     ${units.map((u,i) => `<button class="node ${tone(u.status)}" data-unit="${i}" title="${esc(u.task)}">
       <span class="glyph">${icon("unit",18)}</span><span class="ntext">
-        <b>${esc(u.name)}</b><small>${esc(labels[u.status] || u.status)} · ${esc(u.profile)}</small>
+        <b>${esc(u.name)}</b><small>${esc(labels[u.status] || u.status)} · ${esc(u.model || u.profile)}</small>
       </span><i class="dot"></i></button>`).join("")}</div>` :
       `<div class="solo-msg">${c.online?"当前由指挥官独立处理，派工后将在这里显示执行者。":"这个兵团暂无执行者记录。"}</div>`;
-  const count = active.filter(u => !["done","error","interrupted"].includes(u.status)).length;
+  const count = runningCount(c);
   return `<div class="heading"><h2>${icon("diagram",18)}蜂群拓扑</h2><div class="hrow">
       ${n?"第 "+fmt(c.wave)+" 波 · ":""}<code>${count} / ${fmt(c.max_concurrent_units)}</code> 活跃</div></div>
     <div class="map ${n?"":"solo"}">${leader}${children}</div>
@@ -282,7 +287,7 @@ function renderRoutes(c) {
       profile: route.profile,
       level: route.reasoning_level,
       levels,
-      choices: choices.map(p => [p.profile, p.levels])
+      choices: choices.map(p => [p.profile, p.model, p.provider, p.levels])
     });
     const activeInRoute = routeEl && routeEl.contains(document.activeElement) && document.activeElement.tagName === "SELECT";
     if (!activeInRoute || routeEl._routeSig !== routeSig) {
@@ -290,10 +295,10 @@ function renderRoutes(c) {
       setHTML(routeEl, `<div class="row"><label for="${role}-profile">${title}</label>
         <small>${route.protocol === "openai_responses"?"Responses":"Messages"} · ${esc(authTag)}</small></div>
         <div class="selects">
-          <select data-role="${role}" data-field="profile" id="${role}-profile" aria-label="${title}模型" ${c.online?"":"disabled"}>
-            ${choices.map(p => option(p.profile,p.profile,p.profile===route.profile)).join("")}
+          <select data-expected-profile="${esc(route.profile)}" data-role="${role}" data-field="profile" id="${role}-profile" aria-label="${title}模型" ${c.online?"":"disabled"}>
+            ${choices.map(p => option(p.profile,[p.model,p.provider,p.profile].filter((v,i,a)=>v && a.indexOf(v)===i).join(" · "),p.profile===route.profile)).join("")}
           </select>
-          <select data-role="${role}" data-field="reasoning_level" id="${role}-effort" aria-label="${title}思考等级"
+          <select data-expected-profile="${esc(route.profile)}" data-role="${role}" data-field="reasoning_level" id="${role}-effort" aria-label="${title}思考等级"
             title="${levels.length===1?"上游锁定此档位":levels.length?"思考等级":"上游未声明推理档位"}" ${c.online&&levels.length>1?"":"disabled"}>
             ${levels.length?levels.map(id => option(id,(profile?.labels?.[id] || id)
               + (levels.length===1?" · 固定":""),id===route.reasoning_level)).join(""):option("","无档位",true)}
@@ -581,11 +586,12 @@ function detail(title, html) {
 }
 function inspect(c, index) {
   if (!c) return;
-  const u = index != null ? (c.active_units.length ? c.active_units : c.last_units)[index] : c;
+  const u = index != null ? waveMembers(c)[index] : c;
   if (!u) return;
   const m = u.routing?.commander || u;
   const state = u === c ? status(c) : u.status;
-  detail(u.actor || u.corps_id, `${chip(state)} <code>${esc(m.profile)} / ${esc(m.reasoning_level || "无档位")}</code>
+  detail(u.actor || u.corps_id, `${chip(state)} <code>${esc(m.model || m.profile)} / ${esc(m.reasoning_level || "无档位")}</code>
+    ${u.route_source === "user_executor" ? `<span class="label">第 ${fmt(u.wave_index)} 波 · 用户选择的执行模型</span><p>${esc(u.provider)}</p>` : ""}
     <span class="label">任务</span><p>${esc(u.task || "尚未接到任务")}</p>
     <span class="label">${u === c?"项目路径":"文件分配"}</span><p>${esc(u.root || u.files?.join("、") || "无指定路径")}</p>
     <span class="label">改动文件</span><p>${esc(u.changes?.join("\n") || "无")}</p>
@@ -686,7 +692,7 @@ document.addEventListener("change", async ev => {
   const row = select.closest(".route");
   select.disabled = true;
   try {
-    const result = await rpc(c,op,{role,[field]:select.value});
+    const result = await rpc(c,op,{role,expected_profile:select.dataset.expectedProfile,[field]:select.value});
     if (frameId === key) notice(result.adjusted ? "已自动对齐思考等级 · "+(result.reasoning_level||"无档位") : "配置已更新，将在下一次请求生效");
   } catch (err) { if (frameId === key) notice(err.message); }
   finally { select.disabled = false; row._content = ""; row._routeSig = ""; await refresh(true); }

@@ -2,7 +2,5 @@
   "name": "reader",
   "kind": "preset",
   "system_prompt": "Review only the supplied files. Cite paths and line numbers, state what remains unverified, and do not modify anything.",
-  "allowed_tools": ["read_file", "unit_send", "unit_receive"],
-  "preferred_profile": "flash",
-  "preferred_reasoning": "high"
+  "allowed_tools": ["read_file", "unit_send", "unit_receive"]
 }

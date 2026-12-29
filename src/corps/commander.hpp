@@ -99,7 +99,8 @@ class Corps {
     Json& active_units() { return meta_.at("active_units"); }
     void begin_wave();
     void assign_unit(const Json& row, const ModelProfile& route);
-    void complete_unit(Json& row, const Json& report, const ModelProfile& route);
+    void start_unit(Json& row, const ModelProfile& route);
+    void complete_unit(Json& row, Json& report, const ModelProfile& route);
     void finish_wave();
     void refresh(bool notify = true);
     void pulse();

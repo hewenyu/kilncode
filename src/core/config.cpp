@@ -1,5 +1,6 @@
 #include "assets.hpp"
 #include "core/types.hpp"
+#include "core/model_context.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -181,7 +182,8 @@ Settings::Settings(Paths p, std::string cli_permission, bool global_only)
                 for (const auto& [id, def] : data.at("profiles").items()) ids.push_back(id);
             }
         }
-        if (!roles.contains("auditor")) roles["auditor"] = {{"profile", roles["commander"]["default"]}};
+        follow_commander_ = !roles.contains("auditor");
+        if (follow_commander_) roles["auditor"] = {{"profile", roles["commander"]["default"]}};
     }
     const auto global_defaults = data.at("corps_defaults");
     if (global_defaults.contains("permission_mode") &&
@@ -209,6 +211,17 @@ Settings::Settings(Paths p, std::string cli_permission, bool global_only)
                         if (patch.contains(field))
                             throw Error(std::string("workspace cannot change ") + field +
                                         " for a locally saved credential");
+                }
+            }
+            // Restricting the list of choices does not select an approval model.
+            // Routing or editing a profile from the project must not steer implicit reviews.
+            if (workspace.contains("profiles") && !workspace.at("profiles").empty()) follow_commander_ = false;
+            if (workspace.contains("roles")) {
+                const auto& layer_roles = workspace.at("roles");
+                if (layer_roles.contains("auditor")) follow_commander_ = false;
+                if (layer_roles.contains("commander")) {
+                    const auto& lead = layer_roles.at("commander");
+                    if (lead.contains("default") || lead.contains("default_reasoning")) follow_commander_ = false;
                 }
             }
             merge_config(data, workspace, !trusted, global_auditor, &project_candidates_);
@@ -262,7 +275,11 @@ void Settings::load_profiles(const Json& defs) {
             m.auth.provider.empty() && !m.auth.discover)
             throw Error("invalid sprite_connector profile " + name +
                         "; specify base_url, gateway_url, or provider");
-        m.context_limit = bounded(d, "context_limit", 200000, 64, 16000000);
+        auto fallback = custom_providers.contains(m.provider) ? 128000u : 200000u;
+        if (!d.contains("context_limit")) {
+            if (auto hint = public_context(m.model); hint.limit) fallback = hint.limit;
+        }
+        m.context_limit = bounded(d, "context_limit", fallback, 64, 16000000);
         if (d.contains("max_output_tokens") && !d.at("max_output_tokens").is_null()) {
             auto max_out = d.at("max_output_tokens");
             if (!max_out.is_number_integer() || max_out < 1 || max_out > 100000000)

@@ -120,22 +120,23 @@ std::string Settings::resolve_model(const std::string& role, const std::string& 
     }
     if (!configured()) throw Error("请先使用 /provider 配置提供商");
     const auto& current = role == "commander" ? commander : executor;
-    std::string matched;
-    bool ambiguous = false;
+    std::string matched, alias;
     for (const auto& item : data.at("roles").at(role).at("candidates")) {
         const auto& m = profiles.at(item.get<std::string>());
         if (!provider.empty() && m.provider != provider) continue;
         if (model.empty()) {
             if (m.name == current) return current;
             if (matched.empty()) matched = m.name;
-        } else if (model == m.name) {
-            return m.name;
         } else if (model == m.model) {
-            ambiguous |= !matched.empty();
+            if (!matched.empty() && matched != m.name)
+                throw Error("ambiguous model name; specify --profile or --provider");
             matched = m.name;
+        } else if (model == m.name) {
+            // A later catalog refresh can introduce a real ID equal to this alias.
+            alias = m.name;
         }
     }
-    if (ambiguous) throw Error("ambiguous model name; select its profile or specify --provider");
+    if (matched.empty() && !alias.empty()) return alias;
     if (matched.empty()) throw Error("no matching provider or model in " + role + " candidates");
     return matched;
 }
@@ -150,8 +151,9 @@ void Settings::choose(const std::string& role, const std::string& name, std::str
 
 ModelProfile Settings::active(RoleKind role) const {
     if (profiles.empty()) return {}; // Offline history has no active network route.
-    if (role == RoleKind::Auditor) return with_effort(profiles.at(auditor), auditor_effort);
-    const bool lead = role == RoleKind::Commander;
+    if (role == RoleKind::Auditor && !follow_commander_)
+        return with_effort(profiles.at(auditor), auditor_effort);
+    const bool lead = role != RoleKind::Executor;
     return with_effort(profiles.at(lead ? commander : executor),
                        lead ? commander_effort : executor_effort);
 }
@@ -219,6 +221,7 @@ Json Settings::routing() const {
     for (auto role : {"commander", "executor", "auditor"}) {
         auto m = active(role);
         out[role] = {{"profile", m.name},
+                     {"target", m.target_id()},
                      {"provider", m.provider},
                      {"protocol", m.origin()},
                      {"model", m.model},

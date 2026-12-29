@@ -155,37 +155,95 @@ struct RejectedInput : AuthenticationError {
     using AuthenticationError::AuthenticationError;
 };
 
+// Keep individual calls in the protocol and journal. Only the validated work, hooks,
+// approval and worker lifetime are shared, exactly as for one explicit units array.
+std::vector<Result> dispatch_wave(ToolDispatcher& tools, const Json& calls, const Json& schemas,
+                                  size_t limit) {
+    const std::string hint = "Send a single spawn_unit with a units array of independent tasks "
+                             "within the slot limit, separately from other tools.";
+    const auto reject = [&](const std::string& reason) {
+        return std::vector<Result>(calls.size(), {reason + ". " + hint, "error"});
+    };
+    for (const auto& call : calls) {
+        const auto& task = call.at("arguments");
+        if (call.at("name") != "spawn_unit" || !task.is_object() || task.contains("units"))
+            return reject("Mixed or nested calls not started");
+    }
+    if (calls.size() > limit)
+        return reject("max_concurrent_units exceeded, limit " + std::to_string(limit));
+    Json units = Json::array();
+    std::vector<std::string> ids;
+    for (const auto& call : calls) {
+        units.push_back(call.at("arguments"));
+        ids.push_back(call.at("id"));
+    }
+    auto result = tools.dispatch({{"name", "spawn_unit"}, {"arguments", {{"units", units}}}},
+                                 schemas, std::move(ids));
+    auto wave = Json::parse(result.content, nullptr, false);
+    if (!wave.contains("wave") || !wave.contains("reports") || !wave.contains("messages") ||
+        wave.at("reports").size() != calls.size()) {
+        if (result.status == "error" && !result.changed)
+            result.content = hint + " " + result.content;
+        return std::vector<Result>(calls.size(), result);
+    }
+    std::vector<Result> results;
+    for (const auto& member : wave.at("reports")) {
+        Json report = {{"wave", wave.at("wave")}, {"wave_size", calls.size()},
+                       {"reports", Json::array({member})}, {"messages", Json::array()}};
+        for (const auto& message : wave.at("messages"))
+            if (message.contains("from") && message.at("from") == member.at("name"))
+                report["messages"].push_back(message);
+        if (wave.contains("messages_omitted"))
+            report["messages_omitted"] = wave.at("messages_omitted");
+        bool changed = !member.value("changes", Json::array()).empty() ||
+                       member.value("changes_count", 0) > 0;
+        results.push_back(
+            {encode_wave_report(report), member.value("ok", false) ? "ok" : "error", changed});
+    }
+    return results;
+}
+
 std::string unit_file(const std::string& actor) {
     auto id = actor.substr(actor.find('/') + 1);
     std::replace(id.begin(), id.end(), '/', '-');
     return id + ".jsonl";
 }
 
+// Record the selection made at dispatch, even when a user switches models
+// while workers run. An assignment alone is not proof that a worker started.
+Json member_state(const Json& row, const std::string& status) {
+    Json state = {{"status", status}};
+    for (auto field : {"turn_id", "wave_index", "wave_size", "call_id", "actor", "name", "started",
+                       "route_source", "profile", "provider", "model", "reasoning_level"})
+        state[field] = row.at(field);
+    return state;
+}
+
 void apply_unit_report(Json& row, const Json& result) {
-    row["status"] = result.value("interrupted", false) ? "interrupted"
-                    : result.value("ok", false) ? "done" : "error";
+    row["started"] = result.value("started", true);
+    row["status"] = result.value("status", result.value("ok", false) ? "done" : "error");
     row["changes"] = result.value("changes", Json::array());
     row["summary"] = clip(result.value("summary", ""), 400);
 }
 
-// The last published seq may include reports that were still in active_units.
-// Rebuild the latest manifest for this turn even if crash detection cleared it.
+// A snapshot can include reports that were still in active_units. Recover
+// every wave of this task, keeping missing reports distinct from cancellation.
 void restore_wave(Json& meta, const Json& events) {
-    const auto wave = meta.value("wave", uint64_t{});
-    if (!wave) return;
     Json units = Json::array();
+    std::map<std::string, size_t> index;
     for (size_t i = meta.value("turn_id", size_t{}); i < events.size(); ++i) {
         const auto& e = events[i];
         const auto& p = e.at("payload");
-        if (e.at("type") == "subagent_spawn" && p.value("wave_index", uint64_t{}) == wave) {
+        if (e.at("type") == "subagent_spawn") {
+            index[p.at("actor")] = units.size();
             units.push_back(p);
             units.back()["status"] = "missing";
-        } else if (e.at("type") == "subagent_result") {
-            for (auto& unit : units) {
-                if (unit.at("actor") != p.at("actor")) continue;
-                apply_unit_report(unit, p);
-                break;
-            }
+        } else if (e.at("type") == "subagent_started" || e.at("type") == "subagent_result") {
+            auto it = index.find(p.at("actor"));
+            if (it == index.end()) continue;
+            auto& row = units[it->second];
+            if (e.at("type") == "subagent_started") row["started"] = true;
+            else apply_unit_report(row, p);
         }
     }
     if (!units.empty()) meta["last_units"] = std::move(units);
@@ -380,15 +438,28 @@ void Corps::assign_unit(const Json& row, const ModelProfile& route) {
     active_units().push_back(row);
 }
 
-void Corps::complete_unit(Json& row, const Json& report, const ModelProfile& route) {
+void Corps::start_unit(Json& row, const ModelProfile& route) {
+    row["started"] = true;
+    auto start = member_state(row, "running");
+    log_->append("subagent_started", start, nullptr, &route);
+    if (!opt_.headless) render_unit(start);
+}
+
+void Corps::complete_unit(Json& row, Json& report, const ModelProfile& route) {
+    const char* status = !row.at("started").get<bool>() ? "not_started"
+                         : report.value("interrupted", false) ? "interrupted"
+                         : report.value("ok", false) ? "done" : "error";
+    report.update(member_state(row, status));
     log_->append("subagent_result", report, nullptr, &route);
     apply_unit_report(row, report);
+    if (!opt_.headless) render_unit(row);
     refresh();
 }
 
 void Corps::finish_wave() {
-    meta_["last_units"] = std::move(active_units());
+    for (auto& row : active_units()) meta_["last_units"].push_back(std::move(row));
     meta_["active_units"] = Json::array();
+    if (!opt_.headless) render_wave_totals(meta_.at("last_units"));
     refresh();
 }
 
@@ -401,8 +472,9 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     opt_.swarm = swarm;
     std::map<std::string, std::string> blocked;
     struct PendingWave {
-        uint64_t response;
-        bool partial;
+        uint64_t response = 0;
+        bool partial = false;
+        size_t succeeded = 0;
     };
     std::map<std::string, PendingWave> unverified;
     uint64_t response = 0;
@@ -435,24 +507,25 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                                              : key;
         if (!opt_.swarm || outcome_ == WaveOutcome::Succeeded) return;
         if (name == "spawn_unit") {
-            if (status == "ok") {
-                outcome_ = WaveOutcome::Succeeded;
-                return;
-            }
             auto report = Json::parse(details.value("content", ""), nullptr, false);
             if (!report.is_object() || !report.contains("wave") || !report.contains("reports"))
                 return; // Validation or transport errors supply no results to verify.
             const auto& members = report.at("reports");
-            if (status == "unknown") {
+            auto& pending = unverified[report.at("wave").get<std::string>()];
+            pending.response = response;
+            // A successful sibling cannot satisfy /swarm for a partially failed or missing wave.
+            if (status == "ok") {
+                if (++pending.succeeded == report.value("wave_size", size_t{1}))
+                    outcome_ = WaveOutcome::Succeeded;
+            } else if (status == "unknown") {
                 outcome_ = WaveOutcome::Incomplete;
             } else if (status == "error" && !members.empty()) {
                 if (outcome_ != WaveOutcome::Incomplete) outcome_ = WaveOutcome::Failed;
             } else {
                 return;
             }
-            bool partial = std::any_of(members.begin(), members.end(),
-                                       [](const Json& row) { return row.value("ok", false); });
-            unverified[report.at("wave").get<std::string>()] = {response, partial};
+            pending.partial |= std::any_of(members.begin(), members.end(),
+                                           [](const Json& row) { return row.value("ok", false); });
         } else if (!unverified.empty() && status == "ok" &&
                    ((name == "read_file" && details.value("read_file", false)) ||
                     (name == "shell" && details.value("check_output", false)))) {
@@ -642,43 +715,64 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                     {"changes", changes_}, {"risks", risks},         {"turn_id", turn_id_},
                     {"session", actor_}};
         }
-        for (auto& call : calls)
-            log_->append("tool_call",
-                         {{"call_id", call.at("id")},
-                          {"name", call.at("name")},
-                          {"arguments", call.at("arguments")}},
-                         nullptr, &used);
-        for (const auto& call : calls) {
+        const auto spawns = std::count_if(calls.begin(), calls.end(), [](const Json& call) {
+            return call.at("name") == "spawn_unit";
+        });
+        const bool batch = !unit_.active() && spawns > 1;
+        for (size_t i = 0; i < calls.size(); ++i) {
+            const auto& call = calls.at(i);
+            Json row = {{"call_id", call.at("id")}, {"name", call.at("name")},
+                        {"arguments", call.at("arguments")}};
+            if (batch && call.at("name") == "spawn_unit") row["wave_member"] = i + 1;
+            log_->append("tool_call", std::move(row), nullptr, &used);
+        }
+        for (size_t i = 0; i < calls.size();) {
             check();
-            auto name = call.value("name", "");
+            const auto& call = calls.at(i);
+            auto name = batch ? "spawn_unit" : call.value("name", "");
             const auto& args = call.at("arguments");
             meta_["tool"] = name;
             transition(CorpsState::ToolRunning);
             if (!unit_.active()) {
                 std::cerr << "  → " << printable(name);
                 for (auto field : {"path", "command", "to", "corps_id"})
-                    if (args.contains(field)) std::cerr << " " << one_line(dump(args.at(field)));
+                    if (!batch && args.contains(field))
+                        std::cerr << " " << one_line(dump(args.at(field)));
                 std::cerr << "\n";
             }
             auto start = Clock::now();
-            auto result = tools_.dispatch(call, schemas);
-            result.content = clip(cfg_.clean(result.content));
+            std::vector<Result> results;
+            if (batch)
+                results = dispatch_wave(tools_, calls, schemas, cfg_.slots);
+            else
+                results.push_back(tools_.dispatch(call, schemas));
             auto elapsed =
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-            result.details.update({{"call_id", call.at("id")},
-                                   {"name", name},
-                                   {"status", result.status},
-                                   {"content", result.content},
-                                   {"duration_ms", elapsed},
-                                   {"changed", result.changed}});
-            log_->append("tool_result", result.details, nullptr, &used);
-            remember_inline_reply(result.details);
-            track(name, args, result.status, call.at("id"), result.details);
-            // Deliver cancellation only after a committed write is in the tool result.
+            for (auto& result : results) {
+                const auto& item = calls.at(i++);
+                result.content = clip(cfg_.clean(result.content));
+                result.details.update({{"call_id", item.at("id")},
+                                       {"name", item.at("name")},
+                                       {"status", result.status},
+                                       {"content", result.content},
+                                       {"duration_ms", elapsed},
+                                       {"changed", result.changed}});
+                log_->append("tool_result", result.details, nullptr, &used);
+                remember_inline_reply(result.details);
+                track(item.at("name"), item.at("arguments"), result.status, item.at("id"),
+                      result.details);
+                if (result.status == "ok" || unit_.active()) continue;
+                if (batch && i > 1 && result.content == results.front().content) continue;
+                // The terminal already rendered each member and the totals. Keep machine
+                // reports in the journal and provider reply, but still show validation errors.
+                if (!opt_.headless && name == "spawn_unit" &&
+                    Json::parse(result.content, nullptr, false).contains("reports"))
+                    continue;
+                std::cerr << "    " << result.status << "  "
+                          << printable(clip(result.content, 600)) << "\n";
+            }
+            // Commit every result of the completed wave before delivering cancellation.
             check();
-            if (result.status != "ok" && !unit_.active())
-                std::cerr << "    " << result.status << "  " << printable(clip(result.content, 600))
-                          << "\n";
         }
         if (!unit_.active()) {
             gather_mail();

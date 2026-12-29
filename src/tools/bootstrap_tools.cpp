@@ -130,7 +130,7 @@ Json ToolDispatcher::schemas() const {
     auto& plugins = plugins_;
     auto defs = Json::array();
     auto add = [&](const std::string& name, const std::string& description, Json params) {
-        if (unit.allowed && !unit.allowed->contains(name)) return;
+        if (!unit.permits(name)) return;
         if (corps_.options().swarm && (name == "read_file" || name == "shell"))
             params["properties"]["verify_wave"] =
                 str("Wave ID (e.g. wave-01) whose failed or missing results this check verifies");
@@ -141,27 +141,25 @@ Json ToolDispatcher::schemas() const {
     add("read_file",
         "Read numbered lines of a file or list entries of a workspace directory (e.g. \".\"). Required before editing an existing file.",
         object({{"path", path}, {"offset", integer(1048576)}, {"limit", integer(2000)}}, {"path"}));
-    if (!unit.active() || !unit.restricted || !unit.files.empty())
-        add("edit_file",
-            "Replace one unique old_str with new_str. For a new file omit old_str. Set delete=true "
-            "to remove a previously read file.",
-            object({{"path", path},
-                    {"old_str", str("Exact unique text")},
-                    {"new_str", str("Replacement or new file contents")},
-                    {"replace_all",
-                     {{"type", "boolean"},
-                      {"description", "Replace the entire previously read file"}}},
-                    {"delete", {{"type", "boolean"}}}},
-                   {"path"}));
-    if (!unit.active() || !unit.restricted)
-        add("shell",
-            "Run a non-interactive /bin/sh command in the project root. Use it for listing, "
-            "searching and tests.",
-            object({{"command", str("Command")},
-                    {"timeout_sec", integer(3600)},
-                    {"lease",
-                     {{"type", "string"}, {"enum", {"git-write", "pkg-install", "build-test"}}}}},
-                   {"command"}));
+    add("edit_file",
+        "Replace one unique old_str with new_str. For a new file omit old_str. Set delete=true "
+        "to remove a previously read file.",
+        object({{"path", path},
+                {"old_str", str("Exact unique text")},
+                {"new_str", str("Replacement or new file contents")},
+                {"replace_all",
+                 {{"type", "boolean"},
+                  {"description", "Replace the entire previously read file"}}},
+                {"delete", {{"type", "boolean"}}}},
+               {"path"}));
+    add("shell",
+        "Run a non-interactive /bin/sh command in the project root. Use it for listing, "
+        "searching and tests.",
+        object({{"command", str("Command")},
+                {"timeout_sec", integer(3600)},
+                {"lease",
+                 {{"type", "string"}, {"enum", {"git-write", "pkg-install", "build-test"}}}}},
+               {"command"}));
     if (unit.active()) {
         add("unit_send", "Send a note inside this wave to another named unit or leader.",
             object({{"to", str("Unit name or leader")}, {"content", str("Note")}},
@@ -195,9 +193,12 @@ Json ToolDispatcher::schemas() const {
                              {{"type", "array"},
                               {"items", path},
                               {"description", "Exclusive write paths. [] makes the unit read-only. "
-                                              "Omit for unrestricted CAS work."}}},
-                            {"profile", str("Executor profile ID")},
-                            {"reasoning_level", str("ID supported by that executor profile")},
+                                              "Any files list disables shell. Omit for unrestricted CAS work."}}},
+                            {"required_tools",
+                             {{"type", "array"},
+                              {"items", {{"type", "string"}, {"enum", {"read_file", "edit_file", "shell"}}}},
+                              {"description", "Core tools this task requires. Declare shell for any command "
+                                              "or test. The commander must run checks for restricted units."}}},
                             {"preset", str("Installed role preset")},
                             {"max_turns", integer(cfg.unit_turns)},
                             {"timeout_sec", integer(cfg.timeout)}},
@@ -208,7 +209,8 @@ Json ToolDispatcher::schemas() const {
             {"type", "array"}, {"items", task}, {"maxItems", cfg.slots}, {"minItems", 1}};
         add("spawn_unit",
             "Spawn a parallel wave in this directory and wait for all results. Prefer one units "
-            "array with distinct files for each member. A single task is also accepted.",
+            "array with distinct files for each member. A single task is also accepted. "
+            "All members use the user's selected executor model and reasoning level.",
             params);
     }
     for (auto& spec : plugins.schemas()) {
@@ -225,7 +227,6 @@ Json ToolDispatcher::schemas() const {
 
 std::string ToolDispatcher::instructions() const {
     auto& unit = corps_.unit();
-    auto& cfg = corps_.settings();
     std::string text = R"(You are kilncode, a terminal coding agent. Respond in the user's language.
 Inspect relevant code, make requested edits, test them when possible, and report what actually happened.
 Use relative paths and read existing files before editing them. Never retry a denied operation by another route.
@@ -239,14 +240,16 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
                 "any need to split the task.";
         if (unit.restricted)
             text += "\nYour exclusive write set is " + dump(unit.files) +
-                    ". Let the commander run tests.";
+                    ". You cannot run shell commands. Let the commander run tests.";
+        text += "\nIf a required tool is unavailable, stop immediately and report what is blocked "
+                "and what the commander must do.";
         text += "\n" + unit.system;
     } else {
         text += "\nYour commander ID is " + corps_.options().id +
                 ". Coordinate across projects with corps_list(all=true), corps_inspect and "
-                "corps_send. Use the blackboard sparingly.";
-        text += "\nExecutor candidates and their exact reasoning IDs: " +
-                dump(cfg.choices("executor"));
+                "corps_send. Use the blackboard sparingly."
+                "\nDeclare required_tools when delegating. Units with files (including []) cannot "
+                "run commands. Run their tests yourself and keep existing file restrictions.";
         text += "\nInstalled presets: ";
         for (auto& item : plugins_.list())
             if (item.at("kind") == "preset") text += item.value("name", "") + " ";
@@ -308,7 +311,7 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
     return note;
 }
 
-Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std::string& call_id) {
+Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
     auto& cfg = corps_.settings();
     auto& unit = corps_.unit();
     auto& files = files_;
@@ -412,7 +415,6 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std:
         corps_.post_board(a.at("content"), a.value("kind", "notice"));
         return {"posted"};
     }
-    if (name == "spawn_unit") return scheduler_.spawn(a, call_id);
     auto* plugin = plugins.find(name);
     if (!plugin) throw Error("unknown tool: " + name);
     auto h = plugin->value("harness", Json::object());
@@ -421,9 +423,9 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a, const std:
     return h.value("mutates_files", true) ? files.track(name, run) : run();
 }
 
-Result ToolDispatcher::dispatch(const Json& call, const Json& table) {
+Result ToolDispatcher::dispatch(const Json& call, const Json& table,
+                                std::vector<std::string> spawn_ids) {
     auto name = call.value("name", "");
-    auto& args = call.at("arguments");
     const auto before = corps_.log().seq();
     auto collect_changed = [&] {
         Json changed = Json::array();
@@ -438,8 +440,21 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table) {
         auto entry = std::find_if(table.begin(), table.end(),
                                   [&](const auto& spec) { return spec.at("name") == name; });
         if (entry == table.end()) return {"tool not available to this actor: " + name, "denied"};
+        Json data = {{"tool_name", name}, {"arguments", call.at("arguments")}};
+        auto& args = data.at("arguments");
+        if (name == "spawn_unit") {
+            // Keep the original response in history. Only the assignments go to
+            // validation, hooks and approval, even if the model included route hints.
+            auto drop_route = [](Json& task) {
+                if (!task.is_object()) return;
+                task.erase("profile");
+                task.erase("reasoning_level");
+            };
+            drop_route(args);
+            if (args.contains("units") && args.at("units").is_array())
+                for (auto& task : args.at("units")) drop_route(task);
+        }
         validate(entry->at("parameters"), args, "arguments", name != "spawn_unit");
-        Json data = {{"tool_name", name}, {"arguments", args}};
         auto note = hooks("pre_tool", data);
         Json auth_args = args;
         std::map<std::string, std::string> preset_fingerprints;
@@ -494,7 +509,8 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table) {
             }
         }
         corps_.check();
-        auto result = invoke(name, args, call.at("id"));
+        if (name == "spawn_unit" && spawn_ids.empty()) spawn_ids.push_back(call.at("id"));
+        auto result = name == "spawn_unit" ? scheduler_.spawn(args, spawn_ids) : invoke(name, args);
         auto changed = collect_changed();
         if (!changed.empty()) {
             data["changes"] = changed;

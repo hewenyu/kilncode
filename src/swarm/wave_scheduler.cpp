@@ -507,25 +507,16 @@ bool WaveScheduler::validate_wave_units(const Json& args, WaveContext& ctx, Resu
             unit.task += "\nRelevant context:\n" + ctx_text;
         }
         if (unit.task.size() > 128 * 1024) throw Error("execution brief exceeds 128 KiB");
-        Json preset = Json::object();
         if (task.contains("preset")) {
-            auto found = plugins.find(task.at("preset"), "preset");
-            if (!found) throw Error("unknown executor preset");
-            preset = *found;
-            unit.system = preset.value("system_prompt", "");
-            if (preset.contains("allowed_tools"))
-                unit.allowed = preset.at("allowed_tools").get<std::set<std::string>>();
+            auto preset = plugins.find(task.at("preset"), "preset");
+            if (!preset) throw Error("unknown executor preset");
+            unit.system = preset->value("system_prompt", "");
+            if (preset->contains("allowed_tools"))
+                unit.allowed = preset->at("allowed_tools").get<std::set<std::string>>();
         }
-        unit.profile = task.value("profile", preset.value("preferred_profile", cfg.executor));
-        const auto& target = cfg.select("executor", unit.profile);
-        auto chosen = task.value("reasoning_level", preset.value("preferred_reasoning", ""));
-        if (chosen.empty()) {
-            std::optional<std::string> inherit =
-                unit.profile == cfg.executor ? std::optional<std::string>(cfg.executor_effort)
-                                             : std::nullopt;
-            chosen = target.reasoning.resolve_on_switch(inherit).value_or("");
-        }
-        unit.effort = with_effort(target, chosen).reasoning_level.value_or("");
+        // Freeze the user's active executor selection for this wave.
+        unit.profile = cfg.executor;
+        unit.effort = cfg.executor_effort;
         unit.dir = ctx.dir;
         unit.turn_id = corps_.turn_id();
         unit.timeout = task.value("timeout_sec", cfg.timeout);
@@ -549,6 +540,12 @@ bool WaveScheduler::validate_wave_units(const Json& args, WaveContext& ctx, Resu
             }
             claims.emplace_back(key, path);
             unit.files.push_back(path);
+        }
+        for (const auto& tool : task.value("required_tools", Json::array())) {
+            const auto name = tool.get<std::string>();
+            if (!unit.permits(name))
+                throw Error(unit.name + " requires unavailable tool " + name +
+                            ". No units started. Keep the restrictions and run this step as commander.");
         }
         ctx.jobs.push_back(std::move(job));
     }
@@ -633,7 +630,7 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                 }
                 continue;
             }
-            if (cleanup) continue;
+            if (cleanup && type != "unit_state") continue;
             if (type == "unit_state") {
                 if (!event.contains("status") || !event.at("status").is_string() ||
                     !event.contains("context_tokens") ||
@@ -643,6 +640,13 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                     (!event.at("actor").is_string() ||
                      event.at("actor").get<std::string>() != job.unit.actor))
                     throw Error("spoofed unit_state actor");
+                // The worker has loaded its route and entered its turn. A
+                // successful posix_spawn or bootstrap write cannot prove this.
+                if (!row.at("started").get<bool>()) {
+                    const auto& model = corps_.settings().profiles.at(job.unit.profile);
+                    corps_.start_unit(row, with_effort(model, job.unit.effort));
+                }
+                if (cleanup) continue;
                 row["status"] = event.at("status");
                 row["context_tokens"] = event.at("context_tokens");
             } else if (type == "approval_requested") {
@@ -809,7 +813,6 @@ void WaveScheduler::spawn_wave_jobs(WaveContext& ctx) {
 
 void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
     auto& cfg = corps_.settings();
-    auto& opt = corps_.options();
     auto& approvals = approvals_;
     size_t remaining = ctx.jobs.size();
     while (remaining) {
@@ -866,12 +869,9 @@ void WaveScheduler::drive_wave_loop(WaveContext& ctx) {
                 report["changes"] = row.at("changes");
             if (!report.contains("risks") || !report.at("risks").is_array())
                 report["risks"] = Json::array();
-            if (job.stopping) report["interrupted"] = true;
+            report["interrupted"] = job.stop_reason == "interrupted" || job.stop_reason == "paused";
             auto route = with_effort(cfg.profiles.at(job.unit.profile), job.unit.effort);
             corps_.complete_unit(row, report, route);
-            if (!opt.headless)
-                std::cerr << "  " << (ok ? "✓ " : "× ") << job.unit.name << "  "
-                          << one_line(report.value("summary", ""), 160) << "\n";
         }
         if (remaining) {
             if (fds.empty())
@@ -921,6 +921,18 @@ void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
             corps_.close_pending(job.unit.actor);
         } catch (...) {
         }
+        try {
+            // An exception between launches leaves some assignments without
+            // a process. Settle those too, without duplicating closed members.
+            auto& row = corps_.active_units().at(i);
+            if (row.contains("summary")) continue;
+            Json report = {{"ok", false}, {"process_ok", false}, {"interrupted", corps_.cancelled()},
+                           {"summary", job.stop_reason}, {"changes", row.at("changes")},
+                           {"risks", {"incomplete dispatch"}}};
+            const auto& model = corps_.settings().profiles.at(job.unit.profile);
+            corps_.complete_unit(row, report, with_effort(model, job.unit.effort));
+        } catch (...) {
+        }
     }
     try {
         cleanup_wave_dir(ctx);
@@ -954,7 +966,7 @@ Result WaveScheduler::finalize_wave_report(WaveContext& ctx) {
     return {encoded, ok ? "ok" : "error"};
 }
 
-Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
+Result WaveScheduler::spawn(const Json& args, const std::vector<std::string>& call_ids) {
     WaveContext ctx;
     Result early;
     if (!validate_wave_units(args, ctx, early)) return early;
@@ -968,18 +980,26 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
     private_dir(ctx.dir);
     private_dir(cfg.paths.sessions / (actor + ".sub"));
     corps_.begin_wave();
-    for (auto& job : ctx.jobs) {
+    for (size_t i = 0; i < ctx.jobs.size(); ++i) {
+        auto& job = ctx.jobs[i];
+        const auto& call_id = call_ids.at(call_ids.size() == 1 ? 0 : i);
         auto& u = job.unit;
         u.peers = ctx.mailboxes;
         auto route = with_effort(cfg.profiles.at(u.profile), u.effort);
         Json row = {{"actor", u.actor},
                     {"call_id", call_id},
                     {"wave_index", corps_.wave()},
+                    {"wave_size", ctx.jobs.size()},
+                    {"turn_id", u.turn_id},
+                    {"route_source", "user_executor"},
+                    {"started", false},
                     {"name", u.name},
                     {"task", clip(u.task, 500)},
                     {"files", u.files},
                     {"changes", Json::array()},
                     {"profile", route.name},
+                    {"model", route.model},
+                    {"provider", route.provider},
                     {"reasoning_level", route.level()},
                     {"protocol", route.origin()},
                     {"status", "assigned"},
@@ -988,7 +1008,7 @@ Result WaveScheduler::spawn(const Json& args, const std::string& call_id) {
         corps_.assign_unit(row, route);
     }
     corps_.refresh();
-    if (corps_.interactive()) render_units(corps_.active_units());
+    if (!corps_.options().headless) render_units(corps_.active_units());
     try {
         spawn_wave_jobs(ctx);
         drive_wave_loop(ctx);

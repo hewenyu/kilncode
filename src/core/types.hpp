@@ -46,6 +46,7 @@ struct ModelProfile {
     ReasoningSchema reasoning;
     std::optional<std::string> reasoning_level;
     Json level() const { return reasoning_level ? Json(*reasoning_level) : Json(nullptr); }
+    std::string target_id() const;
     Json wire() const;
     Json request_options() const;
     Json extra = Json::object();
@@ -66,22 +67,28 @@ struct Paths {
     fs::path socket(const std::string& id) const { return run / (id + ".sock"); }
 };
 
+struct ModelWindow {
+    uint32_t limit = 128000;
+    double ratio = 0.8;
+};
 struct ProviderSetup {
     std::string base_url, key, model, effort = "auto", protocol = "responses";
-    uint32_t context_limit = 128000;
-    double compact_ratio = 0.8;
+    // Discovery is transient. Only the two selected IDs can become profiles.
     std::vector<std::string> models;
+    std::map<std::string, uint32_t> advertised;
+    std::map<std::string, ModelWindow> windows;
     bool remember_key = true;
     std::string executor_model, executor_effort, name, key_env;
 };
 bool valid_provider_model(const std::string& id);
 void validate_provider_key(const std::string& key);
 std::vector<std::string> discover_models(const std::string& url, const std::string& key,
-                                         const Pump& tick);
+                                         const Pump& tick, std::map<std::string, uint32_t>& advertised);
 struct Settings {
     Paths paths;
     Json data;
     std::map<std::string, ModelProfile> profiles;
+    Json session_windows = Json::object();
     std::map<std::string, std::string> secrets;
     std::set<std::string> explicitly_cleared;
     std::vector<std::string> secret_values;
@@ -122,6 +129,7 @@ struct Settings {
   private:
     void expand_providers(Json& layer);
     std::map<std::string, std::string> key_sources_;
+    bool follow_commander_ = false;
     std::set<std::string> project_candidates_;
     void load_profiles(const Json& definitions);
     void load_roles();
@@ -149,6 +157,11 @@ struct Unit {
     uint64_t turn_id = 0;
     int timeout = 0;
     bool active() const { return channel >= 0; }
+    bool permits(const std::string& tool) const {
+        if (allowed && !allowed->contains(tool)) return false;
+        if (!restricted) return true;
+        return tool != "shell" && (tool != "edit_file" || !files.empty());
+    }
 };
 
 int64_t now_ms();
