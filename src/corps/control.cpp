@@ -74,16 +74,25 @@ void Corps::refresh(bool notify) {
         paused_ ? "paused" : (!approvals_.empty() ? "awaiting_approval" : state_name(state_));
     if (unit_.active()) {
         if (!notify) return;
-        Json state = {{"type", "unit_state"}, {"actor", actor_},
-                      {"status", status}, {"context_tokens", log_->tokens()}};
+        const bool running_tool = state_ == CorpsState::ToolRunning;
+        Json state = {{"type", "unit_state"},
+                      {"actor", actor_},
+                      {"status", status},
+                      {"context_tokens", log_->tokens()},
+                      {"output_tokens", telemetry_.total_output_tokens()},
+                      {"tok_s", telemetry_.tok_s},
+                      {"cache_pct", telemetry_.cache_pct},
+                      {"phase", running_tool ? "tool" : stream_phase_name(telemetry_.phase)},
+                      {"retry_sec", running_tool ? 0 : telemetry_.retry_sec}};
         // tool_call events for the whole batch precede execution. Only the
         // dispatch transition identifies which tool is actually running.
-        if (state_ == CorpsState::ToolRunning) {
+        if (running_tool) {
             auto name = meta_.value("tool", "");
             state["tool"] = identifier(name) ? cfg_.clean(name) : "?";
             if (name == "read_file" || name == "edit_file")
                 state["path"] = one_line(cfg_.clean(meta_.value("tool_path", "")), 256);
         }
+        telemetry_.last_unit_emit = Clock::now();
         emit(state);
         return;
     }
@@ -91,7 +100,10 @@ void Corps::refresh(bool notify) {
     meta_["updated_ms"] = now_ms();
     meta_["status"] = status;
     auto active_profile = cfg_.active(role_);
-    meta_["context"] = {{"used", log_->tokens()},
+    uint64_t ctx_used = log_->tokens();
+    if (telemetry_.live_input_tokens > 0)
+        ctx_used = std::max<uint64_t>(ctx_used, static_cast<uint64_t>(telemetry_.live_input_tokens));
+    meta_["context"] = {{"used", ctx_used},
                         {"resident_events", log_->events().size()},
                         {"limit", active_profile.context_limit},
                         {"compact_ratio", active_profile.compact_ratio}};
@@ -327,6 +339,7 @@ void Corps::reset_conversation() {
     changes_.clear();
     cache_rate_.clear();
     cache_profile_.clear();
+    telemetry_.reset_turn();
     meta_.erase("turn_id");
     meta_.update({{"task", ""}, {"label", ""}, {"summary", ""}, {"last_error", ""},
                   {"tool", ""}, {"swarm", false}, {"unfinished", false},

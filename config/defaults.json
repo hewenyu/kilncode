@@ -2,7 +2,7 @@
   "profiles": {},
   "roles": {},
   "swarm": {"max_depth": 2, "max_concurrent_units": 4, "default_max_turns": 25, "default_timeout_sec": 300},
-  "retry": {"max_attempts": 5, "base_delay_ms": 1000, "max_delay_ms": 16000},
+  "retry": {"max_attempts": 5, "base_delay_ms": 1000, "max_delay_ms": 16000, "retry_after_max_ms": 120000},
   "corps_defaults": {
     "permission_mode": "full",
     "whitelist": {

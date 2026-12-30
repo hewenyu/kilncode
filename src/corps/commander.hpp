@@ -1,4 +1,5 @@
 #pragma once
+#include "core/telemetry.hpp"
 #include "event/log.hpp"
 #include "ipc/uds.hpp"
 #include "plugin/registry.hpp"
@@ -15,6 +16,61 @@ namespace kilncode {
 struct MailItem {
     Json row;
     uint64_t through = 0;
+};
+
+struct LiveTelemetry {
+    StreamPhase phase = StreamPhase::Connecting;
+    std::string tool_name;
+    int64_t live_output_tokens = 0;
+    int64_t step_output_est = 0;
+    int64_t step_output_exact = -1;
+    int64_t live_input_tokens = -1;
+    double tok_s = -1.0;
+    int cache_pct = -1;
+    int retry_attempt = 0;
+    int retry_max = 0;
+    int retry_sec = 0;
+    std::string retry_reason;
+    Clock::time_point first_delta_at{};
+    Clock::time_point last_unit_emit{};
+    bool has_delta = false;
+
+    void reset_turn() {
+        phase = StreamPhase::Connecting;
+        tool_name.clear();
+        live_output_tokens = 0;
+        step_output_est = 0;
+        step_output_exact = -1;
+        live_input_tokens = -1;
+        tok_s = -1.0;
+        cache_pct = -1;
+        retry_attempt = 0;
+        retry_max = 0;
+        retry_sec = 0;
+        retry_reason.clear();
+        first_delta_at = {};
+        last_unit_emit = {};
+        has_delta = false;
+    }
+
+    void reset_attempt() {
+        phase = StreamPhase::Connecting;
+        tool_name.clear();
+        step_output_est = 0;
+        step_output_exact = -1;
+        tok_s = -1.0;
+        retry_attempt = 0;
+        retry_max = 0;
+        retry_sec = 0;
+        retry_reason.clear();
+        first_delta_at = {};
+        has_delta = false;
+    }
+
+    int64_t total_output_tokens() const {
+        return live_output_tokens +
+               (step_output_exact >= 0 ? step_output_exact : step_output_est);
+    }
 };
 
 class Foreground;
@@ -49,6 +105,7 @@ class Corps : public WaveHost, public ToolHost {
     Clock::time_point next_check_{};
     std::string last_mail_error_;
     CorpsState state_ = CorpsState::Idle;
+    LiveTelemetry telemetry_;
 
     void transition(CorpsState state);
     void emit(const Json& event);
@@ -81,6 +138,7 @@ class Corps : public WaveHost, public ToolHost {
     // Shared observations are immutable. Only the commander commits session transitions.
     const Settings& settings() const override { return cfg_; }
     const Options& options() const override { return opt_; }
+    const LiveTelemetry& telemetry() const { return telemetry_; }
     const std::string& host_id() const override { return opt_.id; }
     const std::string& session_id() const override { return opt_.session_id; }
     const Unit& unit() const override { return unit_; }

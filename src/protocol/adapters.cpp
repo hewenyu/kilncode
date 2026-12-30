@@ -2,6 +2,8 @@
 #include "protocol/protocol.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <set>
@@ -13,10 +15,13 @@ std::string str_or(const Json& obj, const char* key, const std::string& fallback
     auto it = obj.find(key);
     return (it != obj.end() && it->is_string()) ? it->get<std::string>() : fallback;
 }
-int64_t int_or(const Json& obj, const char* key, int64_t fallback = 0) {
-    if (!obj.is_object()) return fallback;
+std::string code_or(const Json& obj, const char* key) {
+    if (!obj.is_object()) return {};
     auto it = obj.find(key);
-    return (it != obj.end() && it->is_number_integer()) ? it->get<int64_t>() : fallback;
+    if (it == obj.end()) return {};
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_number_integer()) return std::to_string(it->get<int64_t>());
+    return {};
 }
 Json obj_or(const Json& obj, const char* key) {
     if (!obj.is_object()) return Json::object();
@@ -28,217 +33,63 @@ Json arr_or(const Json& obj, const char* key) {
     auto it = obj.find(key);
     return (it != obj.end() && it->is_array()) ? *it : Json::array();
 }
-} // namespace
-
-Json request_body(const Events& events, size_t request_index) {
-    size_t setup = request_index;
-    while (setup > 0 && events.at(setup).at("type") != "setup")
-        --setup;
-    const auto& header = events.at(setup);
-    const auto& req = events.at(request_index);
-    const bool anthropic = req.at("protocol") == "anthropic";
-    auto options = obj_or(req, "extra");
-    if (req.contains("wire")) options.merge_patch(req.at("wire"));
-    if (options.contains("min_output_tokens") && !options.at("min_output_tokens").is_number_integer())
-        throw Error("invalid min_output_tokens");
-    auto minimum = int_or(options, "min_output_tokens", 4096);
-    if (minimum < 1 || minimum > 100000000) throw Error("invalid min_output_tokens");
-    options.erase("min_output_tokens");
-    if (anthropic && options.contains("thinking") && options["thinking"].is_object() &&
-        str_or(options["thinking"], "type") != "enabled") {
-        options["thinking"].erase("budget_tokens");
-    }
-    // An unspecified setting preserves provider defaults and permits same-profile replay.
-    bool reasoning_active = false, reasoning_disabled = false;
-    auto mode = options.find(anthropic ? "thinking" : "reasoning");
-    if (mode != options.end() && mode->is_object()) {
-        auto value = str_or(*mode, anthropic ? "type" : "effort");
-        reasoning_disabled = value == (anthropic ? "disabled" : "none");
-        reasoning_active = anthropic ? value == "enabled" || value == "adaptive"
-                                     : !reasoning_disabled;
-    }
-    auto tools = Json::array();
-    for (auto spec : header.at("tools")) {
-        if (anthropic) {
-            spec["input_schema"] = spec.at("parameters");
-            spec.erase("parameters");
-        } else {
-            spec["type"] = "function";
-            spec["strict"] = false;
-        }
-        tools.push_back(std::move(spec));
-    }
-
-    auto messages = Json::array();
-    auto block = [&](const std::string& role, Json content) {
-        if (messages.empty() || messages.back().at("role") != role)
-            messages.push_back({{"role", role}, {"content", Json::array()}});
-        messages.back()["content"].push_back(std::move(content));
-    };
-    for (size_t i = req.at("from").get<size_t>(); i < request_index; ++i) {
-        const auto& event = events[i];
-        auto type = event.at("type").get<std::string>();
-        if (type == "user" || type == "assistant") {
-            if (type == "assistant" && !reasoning_disabled && event.contains("provider_opaque")) {
-                const auto origin = anthropic ? "anthropic_messages" : "openai_responses";
-                if (str_or(event, "protocol_origin") == origin)
-                    for (const auto& item : event.at("provider_opaque")) {
-                        if (anthropic)
-                            block("assistant", item);
-                        else
-                            messages.push_back(item);
-                    }
-            }
-            auto text = event.at("text").get<std::string>();
-            if (!trim(text).empty()) {
-                if (anthropic)
-                    block(type, {{"type", "text"}, {"text", text}});
-                else
-                    messages.push_back({{"role", type}, {"content", text}});
-            }
-            if (type == "user") continue;
-            for (const auto& call : event.at("calls")) {
-                auto args = call.at("arguments");
-                if (anthropic) {
-                    block("assistant",
-                          {{"type", "tool_use"},
-                           {"id", call.at("id")},
-                           {"name", call.at("name")},
-                           {"input", args.is_object() ? args : Json{{"_raw", args}}}});
-                } else {
-                    messages.push_back(
-                        {{"type", "function_call"},
-                         {"call_id", call.at("id")},
-                         {"name", call.at("name")},
-                         {"arguments", args.is_string() ? args.get<std::string>() : dump(args)}});
-                }
-            }
-        } else if (type == "tool") {
-            auto result = event.at("content").get<std::string>();
-            bool failed = event.at("status") != "ok";
-            if (anthropic) {
-                block("user", {{"type", "tool_result"},
-                               {"tool_use_id", event.at("call_id")},
-                               {"content", result},
-                               {"is_error", failed}});
-            } else {
-                if (failed) {
-                    // Responses has no is_error field. Keep an executor report parseable
-                    // even if only one member failed or the wave exceeded its slot limit.
-                    auto object = Json::parse(result, nullptr, false);
-                    if (object.is_object()) {
-                        object["tool_status"] = event.at("status");
-                        result = dump(object);
-                    } else {
-                        result = event.at("status").get<std::string>() + ": " + result;
-                    }
-                }
-                messages.push_back({{"type", "function_call_output"},
-                                    {"call_id", event.at("call_id")},
-                                    {"output", result}});
-            }
-        }
-    }
-    if (anthropic && reasoning_active) {
-        // Anthropic rejects thinking: enabled if any assistant tool_use after the last user text
-        // lacks a thinking/redacted_thinking block (e.g. mid-turn cross-protocol switch).
-        size_t last_user_text = 0;
-        bool found_user = false;
-        for (size_t i = messages.size(); i-- > 0;) {
-            if (str_or(messages[i], "role") != "user") continue;
-            bool has_text = false, has_tool_result = false;
-            for (const auto& b : arr_or(messages[i], "content")) {
-                auto bt = str_or(b, "type");
-                if (bt == "text") has_text = true;
-                if (bt == "tool_result") has_tool_result = true;
-            }
-            if (has_text && !has_tool_result) {
-                last_user_text = i;
-                found_user = true;
-                break;
-            }
-        }
-        bool missing_thinking = false;
-        for (size_t i = found_user ? last_user_text + 1 : 0; i < messages.size(); ++i) {
-            if (str_or(messages[i], "role") != "assistant") continue;
-            bool has_tool = false, has_think = false;
-            for (const auto& b : arr_or(messages[i], "content")) {
-                auto bt = str_or(b, "type");
-                if (bt == "tool_use") has_tool = true;
-                if (bt == "thinking" || bt == "redacted_thinking") has_think = true;
-            }
-            if (has_tool && !has_think) {
-                missing_thinking = true;
-                break;
-            }
-        }
-        if (missing_thinking) {
-            reasoning_active = false;
-            options.erase("thinking");
-            options.erase("output_config");
-        }
-    }
-    Json body{{"model", req.at("model")}, {"stream", true}};
-    if (!tools.empty()) body["tools"] = tools;
-    body[anthropic ? "system" : "instructions"] = header.at("instructions").get<std::string>();
-    body[anthropic ? "messages" : "input"] = std::move(messages);
-    auto max_key = anthropic ? "max_tokens" : "max_output_tokens";
-    int64_t default_ceiling = reasoning_active ? 16384LL : 8192LL;
-    if (req.contains("max_output_tokens") && req.at("max_output_tokens").is_number_integer()) {
-        default_ceiling = req.at("max_output_tokens").get<int64_t>();
-    }
-    body[max_key] = default_ceiling;
-    body.merge_patch(options);
-    if (!body.contains(max_key) || !body.at(max_key).is_number_integer())
-        body[max_key] = default_ceiling;
-    if (anthropic && body.contains("thinking") && body["thinking"].is_object() &&
-        str_or(body["thinking"], "type") != "enabled") {
-        body["thinking"].erase("budget_tokens");
-    }
-    if (anthropic && reasoning_active) {
-        body.erase("temperature");
-        body.erase("top_p");
-        body.erase("top_k");
-        const auto& thinking = body.at("thinking");
-        if (str_or(thinking, "type") == "enabled" && thinking.contains("budget_tokens") &&
-            thinking["budget_tokens"].is_number_integer()) {
-            int64_t budget = thinking.at("budget_tokens").get<int64_t>();
-            if (budget < 1 || budget > 100000000) throw Error("invalid budget_tokens");
-            body["max_tokens"] =
-                std::max<int64_t>(int_or(body, "max_tokens", default_ceiling), budget + minimum);
-        }
-    }
-    if (!anthropic && (reasoning_active || body.contains("include"))) {
-        auto include = arr_or(body, "include");
-        if (body.contains("include") && !body["include"].is_array())
-            throw Error("include must be an array of strings");
-        std::set<std::string> seen;
-        body["include"] = Json::array();
-        for (const auto& item : include) {
-            if (!item.is_string()) throw Error("include must be an array of strings");
-            if (seen.insert(item.get<std::string>()).second) body["include"].push_back(item);
-        }
-        if (reasoning_active && !seen.contains("reasoning.encrypted_content"))
-            body["include"].push_back("reasoning.encrypted_content");
-    }
-    body["model"] = req.at("model");
-    body["stream"] = true;
-    if (!anthropic) body["store"] = false;
-    return body;
-}
-
-namespace {
-bool is_retryable_stream_error(std::string_view kind) {
-    return kind == "overloaded_error" || kind == "rate_limit_error" || kind == "api_error" ||
-           kind == "server_error" || kind == "rate_limit_exceeded" ||
-           kind == "service_unavailable" || kind == "internal_error" || kind == "timeout";
-}
 
 std::string lower_ascii_str(std::string_view s) {
     std::string out(s);
     std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return out;
+}
+
+bool is_retryable_stream_error(std::string_view kind) {
+    const auto k = lower_ascii_str(kind);
+    return k == "overloaded_error" || k == "rate_limit_error" || k == "api_error" ||
+           k == "server_error" || k == "rate_limit_exceeded" || k == "service_unavailable" ||
+           k == "internal_error" || k == "timeout" || k == "too_many_requests" ||
+           k == "rate_limit" || k == "tokens_limit_exceeded" ||
+           k == "concurrency_limit_exceeded" || k == "capacity_exceeded" ||
+           k == "model_overloaded" || k == "slow_down" || k == "throttling_error" || k == "429" ||
+           k == "500" || k == "502" || k == "503" || k == "504" || k == "529";
+}
+
+std::optional<double> nonneg_number(const Json& val) {
+    if (val.is_number()) {
+        double d = val.get<double>();
+        if (std::isfinite(d) && d >= 0.0) return d;
+        return std::nullopt;
+    }
+    if (val.is_string()) {
+        auto sv = trim(val.get<std::string>());
+        if (sv.empty() || sv.size() > 32) return std::nullopt;
+        char* end = nullptr;
+        double d = std::strtod(sv.c_str(), &end);
+        if (end && *end == '\0' && std::isfinite(d) && d >= 0.0) return d;
+    }
+    return std::nullopt;
+}
+
+std::optional<int> extract_retry_after_from(const Json& obj) {
+    if (!obj.is_object()) return std::nullopt;
+    for (const char* key : {"retry_after_ms", "reset_ms"}) {
+        if (auto it = obj.find(key); it != obj.end()) {
+            if (auto v = nonneg_number(*it))
+                return static_cast<int>(std::clamp(std::ceil(*v), 0.0, 300000.0));
+        }
+    }
+    for (const char* key : {"retry_after", "retry_after_seconds"}) {
+        if (auto it = obj.find(key); it != obj.end()) {
+            if (auto v = nonneg_number(*it))
+                return static_cast<int>(std::clamp(std::ceil(*v * 1000.0), 0.0, 300000.0));
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<int> extract_retry_after_ms(const Json& err_obj, const Json& root) {
+    if (auto v = extract_retry_after_from(err_obj)) return v;
+    if (auto v = extract_retry_after_from(obj_or(err_obj, "details"))) return v;
+    if (auto v = extract_retry_after_from(obj_or(err_obj, "metadata"))) return v;
+    return extract_retry_after_from(root);
 }
 
 std::string redact_error_text(std::string text, const TransportOptions& config) {
@@ -274,6 +125,11 @@ class Decoder {
 
     TextSink output_;
     std::function<std::string(std::string)> scrub_;
+    ProgressSink progress_;
+    StreamPhase current_phase_ = StreamPhase::Connecting;
+    std::string current_tool_;
+    bool phase_emitted_ = false;
+    size_t ascii_rem_ = 0;
     std::string text_;
     Json calls_ = Json::array();
     std::set<std::string> ids_;
@@ -292,6 +148,72 @@ class Decoder {
     std::string clean_error(std::string raw) const {
         if (scrub_) raw = scrub_(std::move(raw));
         return clip(raw, 500);
+    }
+
+    size_t consume_delta_tokens(std::string_view chunk) {
+        size_t wide = 0;
+        for (unsigned char c : chunk) {
+            if (c < 128)
+                ++ascii_rem_;
+            else if ((c & 0xc0) != 0x80)
+                ++wide;
+        }
+        const size_t ascii_toks = ascii_rem_ / 4;
+        ascii_rem_ %= 4;
+        return ascii_toks + wide;
+    }
+
+    void emit_phase(StreamPhase phase, std::string tool = {}) {
+        if (!progress_) return;
+        if (phase_emitted_ && phase == current_phase_ && tool == current_tool_) return;
+        current_phase_ = phase;
+        current_tool_ = std::move(tool);
+        phase_emitted_ = true;
+        StreamProgress ev;
+        ev.kind = StreamProgress::Kind::Phase;
+        ev.phase = current_phase_;
+        ev.tool_name = current_tool_;
+        progress_(ev);
+    }
+
+    void emit_delta(std::string_view chunk, bool visible) {
+        if (!progress_ || chunk.empty()) return;
+        StreamProgress ev;
+        ev.kind = StreamProgress::Kind::Delta;
+        ev.phase = current_phase_;
+        ev.tool_name = current_tool_;
+        ev.delta_bytes = chunk.size();
+        ev.delta_tokens_est = consume_delta_tokens(chunk);
+        ev.is_visible_text = visible;
+        progress_(ev);
+    }
+
+    void emit_usage(bool anthropic) {
+        if (!progress_ || usage_.empty()) return;
+        StreamProgress ev;
+        ev.kind = StreamProgress::Kind::Usage;
+        ev.phase = current_phase_;
+        ev.tool_name = current_tool_;
+        auto get_opt = [&](const char* key) -> int64_t {
+            if (!usage_.contains(key) || !usage_.at(key).is_number_integer()) return -1;
+            return std::max<int64_t>(0, usage_.at(key).get<int64_t>());
+        };
+        const int64_t raw_in = get_opt("input_tokens");
+        const int64_t out = get_opt("output_tokens");
+        const int64_t cached = get_opt("cache_read_input_tokens");
+        const int64_t cache_create = get_opt("cache_creation_input_tokens");
+        if (raw_in >= 0) {
+            int64_t total_in = raw_in;
+            if (anthropic) {
+                if (cached > 0) total_in += cached;
+                if (cache_create > 0) total_in += cache_create;
+            }
+            ev.input_tokens = total_in;
+        }
+        ev.output_tokens = out;
+        ev.cached_tokens = cached;
+        ev.cache_creation_tokens = cache_create;
+        progress_(ev);
     }
 
     // All supplied identifiers must describe one slot. Only item events create
@@ -342,8 +264,10 @@ class Decoder {
     }
 
     void text(const std::string& chunk) {
+        if (chunk.empty()) return;
         text_ += chunk;
         output_(chunk);
+        emit_delta(chunk, true);
     }
 
     void usage(const Json& event) {
@@ -383,10 +307,68 @@ class Decoder {
         calls_.push_back({{"name", name}, {"id", id}, {"arguments", args}});
     }
 
-    void responses(const Json& response) {
-        if (str_or(response, "status", "completed") != "completed")
-            throw Error("API response did not complete");
+    bool try_finish_incomplete_max_tokens(const Json& response) {
+        if (!tool_slots_.empty()) return false;
+        auto items = arr_or(response, "output");
+        std::set<std::string> seen_reasoning_ids;
+        bool had_output_reasoning = false, had_output_text = false;
+        std::string full;
+        Json pending_opaque = Json::array();
+        for (const auto& item : items) {
+            if (!item.is_object()) continue;
+            auto itype = str_or(item, "type");
+            if (itype == "function_call") return false;
+            if (itype == "reasoning") {
+                had_output_reasoning = true;
+                auto rid = str_or(item, "id");
+                if (!rid.empty()) seen_reasoning_ids.insert(rid);
+                pending_opaque.push_back(item);
+            } else if (itype == "message") {
+                for (const auto& part : arr_or(item, "content")) {
+                    auto pt = str_or(part, "type");
+                    if (pt == "output_text") {
+                        full += str_or(part, "text");
+                        had_output_text = true;
+                    }
+                    if (pt == "refusal") return false;
+                }
+            }
+        }
+        if (had_output_text) {
+            if (!full.starts_with(text_))
+                throw TransportError("final text conflicts with streamed output");
+        }
+        const std::string& candidate_text = had_output_text ? full : text_;
+        if (trim(candidate_text).empty()) return false;
         usage(response);
+        emit_usage(false);
+        for (auto& item : pending_opaque) opaque_.push_back(std::move(item));
+        for (const auto& r : done_reasoning_) {
+            auto rid = str_or(r, "id");
+            if (!rid.empty() ? !seen_reasoning_ids.contains(rid) : !had_output_reasoning)
+                opaque_.push_back(r);
+        }
+        if (had_output_text) text(full.substr(text_.size()));
+        stop_reason_ = "max_output_tokens";
+        finished_ = true;
+        return true;
+    }
+
+    void responses(const Json& response) {
+        const auto status = str_or(response, "status", "completed");
+        if (status != "completed") {
+            if (status == "incomplete" &&
+                str_or(obj_or(response, "incomplete_details"), "reason") == "max_output_tokens") {
+                if (try_finish_incomplete_max_tokens(response)) return;
+                Json detail = response.contains("incomplete_details")
+                                  ? response.at("incomplete_details")
+                                  : Json(nullptr);
+                throw Error("response.incomplete: " + clean_error(dump(detail)));
+            }
+            throw Error("API response did not complete");
+        }
+        usage(response);
+        emit_usage(false);
         auto items = arr_or(response, "output");
         const size_t streamed = tool_slots_.size();
         std::vector<size_t> order;
@@ -480,15 +462,27 @@ class Decoder {
     void anthropic_event(const std::string& type, const Json& e) {
         if (type == "message") {
             usage(e);
+            emit_usage(true);
             for (const auto& block : arr_or(e, "content"))
                 anthropic_block(block);
             stop_reason_ = str_or(e, "stop_reason");
             finished_ = true;
         } else if (type == "message_start") {
-            if (e.contains("message") && e["message"].is_object()) usage(e.at("message"));
+            if (e.contains("message") && e["message"].is_object()) {
+                usage(e.at("message"));
+                emit_usage(true);
+            }
         } else if (type == "content_block_start") {
             auto& block = blocks_[e.at("index").get<int>()] = e.at("content_block");
-            if (str_or(block, "type") == "text") text(str_or(block, "text"));
+            auto bt = str_or(block, "type");
+            if (bt == "thinking" || bt == "redacted_thinking") {
+                emit_phase(StreamPhase::Thinking);
+            } else if (bt == "text") {
+                emit_phase(StreamPhase::Responding);
+                text(str_or(block, "text"));
+            } else if (bt == "tool_use") {
+                emit_phase(StreamPhase::PreparingTool, str_or(block, "name"));
+            }
         } else if (type == "content_block_delta") {
             const auto& delta = e.at("delta");
             auto it = blocks_.find(e.at("index").get<int>());
@@ -496,11 +490,17 @@ class Decoder {
                 throw TransportError("malformed API event: unknown content block index");
             auto& block = it->second;
             auto dt = str_or(delta, "type");
-            if (dt == "text_delta") text(str_or(delta, "text"));
+            if (dt == "text_delta") {
+                emit_phase(StreamPhase::Responding);
+                text(str_or(delta, "text"));
+            }
             if (dt == "thinking_delta") {
+                emit_phase(StreamPhase::Thinking);
+                auto chunk = str_or(delta, "thinking");
                 if (!block.contains("thinking") || !block["thinking"].is_string())
                     block["thinking"] = "";
-                block["thinking"].get_ref<std::string&>() += str_or(delta, "thinking");
+                block["thinking"].get_ref<std::string&>() += chunk;
+                emit_delta(chunk, false);
             }
             if (dt == "signature_delta") {
                 if (!block.contains("signature") || !block["signature"].is_string())
@@ -508,8 +508,10 @@ class Decoder {
                 block["signature"].get_ref<std::string&>() += str_or(delta, "signature");
             }
             if (dt == "input_json_delta") {
+                auto chunk = str_or(delta, "partial_json");
                 if (!block.contains("parts")) block["parts"] = "";
-                block.at("parts").get_ref<std::string&>() += str_or(delta, "partial_json");
+                block.at("parts").get_ref<std::string&>() += chunk;
+                emit_delta(chunk, false);
             }
         } else if (type == "content_block_stop") {
             int index = e.at("index").get<int>();
@@ -531,6 +533,7 @@ class Decoder {
             blocks_.erase(it);
         } else if (type == "message_delta") {
             usage(e);
+            emit_usage(true);
             if (e.contains("delta") && e["delta"].is_object()) {
                 auto sr = str_or(e["delta"], "stop_reason");
                 if (!sr.empty()) stop_reason_ = std::move(sr);
@@ -541,21 +544,25 @@ class Decoder {
     }
 
   public:
-    Decoder(TextSink output, std::function<std::string(std::string)> scrub)
-        : output_(std::move(output)), scrub_(std::move(scrub)) {}
+    Decoder(TextSink output, std::function<std::string(std::string)> scrub,
+            ProgressSink progress = {})
+        : output_(std::move(output)), scrub_(std::move(scrub)), progress_(std::move(progress)) {}
 
     void receive(const Json& e, bool anthropic, const std::string& sse_event = {}) {
         auto type = str_or(e, "type");
         const bool is_error_event =
-            sse_event == "error" || type == "error" || (e.contains("error") && !e["error"].is_null());
+            sse_event == "error" || type == "error" ||
+            (e.contains("error") && !e["error"].is_null());
         if (is_error_event) {
             const Json& err_obj =
                 (e.contains("error") && e["error"].is_object()) ? e.at("error") : e;
+            const auto retry_after = extract_retry_after_ms(err_obj, e);
             for (const auto& candidate :
-                 {str_or(err_obj, "type"), str_or(err_obj, "code"), str_or(e, "code"),
+                 {code_or(err_obj, "type"), code_or(err_obj, "code"), code_or(err_obj, "status"),
+                  code_or(e, "code"), code_or(e, "status"),
                   (sse_event == "error" && type != "error") ? type : std::string{}}) {
                 if (!candidate.empty() && is_retryable_stream_error(candidate))
-                    throw TransportError("stream error: " + candidate);
+                    throw TransportError("stream error: " + candidate, retry_after);
             }
             const Json& detail =
                 (e.contains("error") && !e["error"].is_null()) ? e.at("error") : e;
@@ -564,22 +571,44 @@ class Decoder {
         if (finished_) return;
         if (anthropic) {
             anthropic_event(type, e);
+        } else if (type == "response.created" || type == "response.in_progress") {
+            emit_phase(StreamPhase::Connecting);
+            if (e.contains("response") && e["response"].is_object() &&
+                e["response"].contains("usage") && e["response"]["usage"].is_object()) {
+                usage(e["response"]);
+                emit_usage(false);
+            }
         } else if (type == "response.output_text.delta") {
+            emit_phase(StreamPhase::Responding);
             text(str_or(e, "delta"));
+        } else if (type == "response.reasoning_summary_text.delta" ||
+                   type == "response.reasoning_text.delta") {
+            emit_phase(StreamPhase::Thinking);
+            emit_delta(str_or(e, "delta"), false);
         } else if (type == "response.output_item.added" && e.contains("item") &&
-                   str_or(e["item"], "type") == "function_call") {
+                   e["item"].is_object()) {
             auto item = e.at("item");
-            size_t pos = tool_slot(e, item);
-            auto& slot = tool_slots_[pos];
-            auto initial_args = str_or(item, "arguments");
-            if (slot.streamed_args.empty() && !initial_args.empty())
-                slot.streamed_args = initial_args;
-            item["arguments"] = slot.streamed_args;
-            slot.item = std::move(item);
+            auto itype = str_or(item, "type");
+            if (itype == "reasoning") {
+                emit_phase(StreamPhase::Thinking);
+            } else if (itype == "message") {
+                emit_phase(StreamPhase::Responding);
+            } else if (itype == "function_call") {
+                emit_phase(StreamPhase::PreparingTool, str_or(item, "name"));
+                size_t pos = tool_slot(e, item);
+                auto& slot = tool_slots_[pos];
+                auto initial_args = str_or(item, "arguments");
+                if (slot.streamed_args.empty() && !initial_args.empty())
+                    slot.streamed_args = initial_args;
+                item["arguments"] = slot.streamed_args;
+                slot.item = std::move(item);
+            }
         } else if (type == "response.function_call_arguments.delta") {
             auto& slot = tool_slots_[tool_slot(e)];
-            slot.streamed_args += str_or(e, "delta");
+            auto chunk = str_or(e, "delta");
+            slot.streamed_args += chunk;
             slot.item["arguments"] = slot.streamed_args;
+            emit_delta(chunk, false);
         } else if (type == "response.function_call_arguments.done") {
             auto& slot = tool_slots_[tool_slot(e)];
             auto done_args = str_or(e, "arguments");
@@ -622,10 +651,16 @@ class Decoder {
             responses(e.at("response"));
         } else if (type == "response.failed" || type == "response.incomplete") {
             const auto& response = e.at("response");
+            if (type == "response.incomplete" &&
+                str_or(obj_or(response, "incomplete_details"), "reason") == "max_output_tokens") {
+                if (try_finish_incomplete_max_tokens(response)) return;
+            }
             auto error = obj_or(response, "error");
-            for (const auto& candidate : {str_or(error, "code"), str_or(error, "type")}) {
+            const auto retry_after = extract_retry_after_ms(error, response);
+            for (const auto& candidate :
+                 {code_or(error, "code"), code_or(error, "type"), code_or(error, "status")}) {
                 if (!candidate.empty() && is_retryable_stream_error(candidate))
-                    throw TransportError(type + ": " + candidate);
+                    throw TransportError(type + ": " + candidate, retry_after);
             }
             const char* detail_key = type == "response.failed" ? "error" : "incomplete_details";
             Json detail = response.contains(detail_key) ? response.at(detail_key) : Json(nullptr);
@@ -640,20 +675,34 @@ class Decoder {
     Json finish() {
         if (!finished_ || !blocks_.empty())
             throw TransportError("incomplete API stream; no tools were executed");
-        if (stop_reason_ == "max_tokens") throw Error("model reached its output limit");
+        bool truncated = false;
+        if (stop_reason_ == "max_tokens" || stop_reason_ == "max_output_tokens") {
+            if (calls_.empty() && !trim(text_).empty()) {
+                truncated = true;
+            } else {
+                throw Error("model reached its output limit");
+            }
+        }
         if (stop_reason_ == "refusal") throw Error("model refused to respond");
         if (trim(text_).empty() && calls_.empty()) throw Error("empty assistant response");
         if (calls_.size() > 32) throw Error("too many tool calls in one model response");
         Json result = {
             {"type", "assistant"}, {"text", text_}, {"calls", calls_}, {"usage", usage_}};
+        if (truncated) {
+            result["truncated"] = true;
+            result["stop_reason"] = "max_output_tokens";
+        }
         if (!opaque_.empty()) result["provider_opaque"] = std::move(opaque_);
         return result;
     }
 };
-}
+} // namespace
 
-Json complete(const TransportOptions& config, const Json& body, const TextSink& output) {
-    Decoder decoder(output, [&](std::string text) { return redact_error_text(std::move(text), config); });
+Json complete(const TransportOptions& config, const Json& body, const TextSink& output,
+              const ProgressSink& progress) {
+    Decoder decoder(
+        output, [&](std::string text) { return redact_error_text(std::move(text), config); },
+        progress);
     post(
         config, body,
         [&](const Json& e, const std::string& sse_event) {
@@ -666,4 +715,4 @@ Json complete(const TransportOptions& config, const Json& body, const TextSink& 
         [&] { return decoder.done(); });
     return decoder.finish();
 }
-}
+} // namespace kilncode

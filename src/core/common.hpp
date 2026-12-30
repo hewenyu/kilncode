@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,8 +18,9 @@ using Events = std::vector<Json>;
 using TextSink = std::function<void(std::string_view)>;
 using Error = std::runtime_error;
 struct TransportError : Error {
-    int retry_after_ms = 0;
-    explicit TransportError(const std::string& msg, int retry_after = 0)
+    std::optional<int> retry_after_ms;
+    explicit TransportError(const std::string& msg,
+                            std::optional<int> retry_after = std::nullopt)
         : Error(msg), retry_after_ms(retry_after) {}
 };
 struct Cancelled : Error {

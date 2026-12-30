@@ -390,6 +390,7 @@ void Settings::load_roles_and_policy() {
     attempts = bounded(retry, "max_attempts", 5, 5, 5);
     base_delay = bounded(retry, "base_delay_ms", 1000, 0, 60000);
     max_delay = bounded(retry, "max_delay_ms", 16000, 0, 120000);
+    retry_after_max_ms = bounded(retry, "retry_after_max_ms", 120000, 0, 300000);
 }
 
 const ModelProfile& Settings::select(const std::string& role, const std::string& name) const {

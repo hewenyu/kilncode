@@ -97,7 +97,7 @@ struct Settings {
     std::string commander_effort, executor_effort, auditor_effort;
     PermissionMode permission = PermissionMode::Full;
     int slots = 4, unit_turns = 25, timeout = 300, attempts = 5, base_delay = 1000,
-        max_delay = 16000;
+        max_delay = 16000, retry_after_max_ms = 120000;
     explicit Settings(Paths p, std::string cli_permission = {}, bool global_only = false);
     std::string resolve_model(const std::string& role, const std::string& provider,
                               const std::string& model, bool exact = false) const;

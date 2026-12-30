@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <poll.h>
@@ -36,6 +37,11 @@ bool allowed_worker_status(std::string_view status) {
     return status == "idle" || status == "thinking" || status == "tool_running" ||
            status == "auditing" || status == "awaiting_approval" || status == "running" ||
            status == "paused" || status == "halted";
+}
+
+bool allowed_worker_phase(std::string_view phase) {
+    return phase == "connecting" || phase == "thinking" || phase == "responding" ||
+           phase == "tool" || phase == "retrying";
 }
 
 // Repeated state updates (approval, mutations) belong to the same invocation.
@@ -262,6 +268,35 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                 if (cleanup) continue;
                 row["status"] = st;
                 row["context_tokens"] = event.at("context_tokens");
+                if (event.contains("output_tokens")) {
+                    if (!event.at("output_tokens").is_number_integer())
+                        throw Error("invalid unit_state output_tokens");
+                    row["output_tokens"] = std::clamp<int64_t>(
+                        event.at("output_tokens").get<int64_t>(), 0, 100000000);
+                }
+                if (event.contains("tok_s")) {
+                    if (!event.at("tok_s").is_number()) throw Error("invalid unit_state tok_s");
+                    double v = event.at("tok_s").get<double>();
+                    if (!std::isfinite(v)) throw Error("invalid unit_state tok_s");
+                    row["tok_s"] = v < 0.0 ? -1.0 : std::clamp(v, 0.0, 100000.0);
+                }
+                if (event.contains("cache_pct")) {
+                    if (!event.at("cache_pct").is_number_integer())
+                        throw Error("invalid unit_state cache_pct");
+                    int v = event.at("cache_pct").get<int>();
+                    row["cache_pct"] = v < 0 ? -1 : std::clamp(v, 0, 100);
+                }
+                if (event.contains("phase")) {
+                    if (!event.at("phase").is_string()) throw Error("invalid unit_state phase");
+                    const auto ph = event.at("phase").get<std::string>();
+                    if (!allowed_worker_phase(ph)) throw Error("invalid unit_state phase");
+                    row["phase"] = ph;
+                }
+                if (event.contains("retry_sec")) {
+                    if (!event.at("retry_sec").is_number_integer())
+                        throw Error("invalid unit_state retry_sec");
+                    row["retry_sec"] = std::clamp(event.at("retry_sec").get<int>(), 0, 3600);
+                }
                 start_tool(row, event);
             } else if (type == "tool_result") {
                 if (event.at("actor") != job.unit.actor) throw Error("spoofed tool_result actor");
