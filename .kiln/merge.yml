@@ -6,7 +6,7 @@ required:
   - release/linux
   - release/macos
   - release/npm-launcher
-auto: false
+auto: true
 tag:
   prefix: v
   initial: 1.0.0
