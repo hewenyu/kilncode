@@ -248,6 +248,78 @@ class Console(CLI):
         self.cli("clean", "boot")
         self.assertFalse((run / "boot.stderr.log").exists())
 
+    def test_console_scrubs_secrets_and_enforces_op_allowlist(self):
+        extra_secret = "sk-console-extra-secret-998877"
+        self.stop_web(self.web)
+        self.env["OPENAI_API_KEY"] = extra_secret
+        self.start_web(self.root, self.home)
+        w = self.window("scrub")
+        w.send("/post board-secret " + extra_secret)
+        w.expect("已发送到战情板")
+        self.sequence(
+            answer(call("edit_file", {"path": "leak.txt", "new_str": "val=" + extra_secret})),
+            answer(text="done " + extra_secret),
+        )
+        w.send("task with " + extra_secret)
+        w.expect("done ")
+
+        api = "/api/corps/scrub"
+        corps_body = json.dumps(self.fetch("/api/corps"), ensure_ascii=False)
+        snap_body = json.dumps(self.fetch(api, {"op": "snapshot"}), ensure_ascii=False)
+        board_body = json.dumps(self.fetch(api, {"op": "board"}), ensure_ascii=False)
+        journal_body = json.dumps(self.fetch(api, {"op": "journal"}), ensure_ascii=False)
+        turns_body = json.dumps(self.fetch(api, {"op": "tail_turns"}), ensure_ascii=False)
+        for label, payload in (
+            ("corps", corps_body),
+            ("snapshot", snap_body),
+            ("board", board_body),
+            ("journal", journal_body),
+            ("tail_turns", turns_body),
+        ):
+            with self.subTest(endpoint=label):
+                self.assertNotIn(extra_secret, payload)
+                self.assertIn("[REDACTED]", payload)
+
+        # Unknown UDS operations must be rejected by the web allowlist before rpc().
+        err = self.fetch(api, {"op": "bogus_internal_op"}, status=409)
+        self.assertIn("unsupported control operation", err["error"])
+
+    def test_rpc_interrupts_promptly_on_sigint(self):
+        import signal, socket, time
+
+        self.cli("run", "--name", "hung", "seed")
+        meta_path = next(self.home.rglob("hung.meta.json"))
+        sock_path = meta_path.with_name("hung.sock")
+        lock_path = meta_path.with_name("hung.lock")
+        if sock_path.exists():
+            sock_path.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        self.addCleanup(srv.close)
+        self.addCleanup(lambda: sock_path.exists() and sock_path.unlink())
+        # Keep lock held and mark meta online so find_corps treats the socket as live.
+        import fcntl
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(os.close, lock_fd)
+        meta = json.loads(meta_path.read_text())
+        meta.update(online=True, pid=os.getpid())
+        meta_path.write_text(json.dumps(meta))
+
+        t0 = time.monotonic()
+        proc = subprocess.Popen(
+            [BIN, "rpc", "hung", '{"op":"snapshot"}'],
+            cwd=self.root, env=self.env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        time.sleep(0.15)
+        proc.send_signal(signal.SIGINT)
+        _, stderr = proc.communicate(timeout=4)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(proc.returncode, 130, stderr)
+        self.assertLess(elapsed, 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

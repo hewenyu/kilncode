@@ -387,9 +387,6 @@ class Decoder {
         if (str_or(response, "status", "completed") != "completed")
             throw Error("API response did not complete");
         usage(response);
-        for (const auto& slot : tool_slots_) {
-            if (!slot.done) throw TransportError("incomplete function arguments");
-        }
         auto items = arr_or(response, "output");
         const size_t streamed = tool_slots_.size();
         std::vector<size_t> order;
@@ -405,7 +402,14 @@ class Decoder {
                 if (cid.empty() || !seen_call_ids.insert(cid).second)
                     throw Error("empty or duplicate tool call identifier");
                 auto pos = tool_slot(Json::object(), item);
-                tool_slots_[pos].item = item;
+                auto& slot = tool_slots_[pos];
+                slot.item = item;
+                if (str_or(item, "status", "completed") == "completed" &&
+                    item.contains("arguments") && !item["arguments"].is_null() &&
+                    (!item["arguments"].is_string() ||
+                     !trim(item["arguments"].get<std::string>()).empty())) {
+                    slot.done = true;
+                }
                 order.push_back(pos);
             } else if (itype == "reasoning") {
                 had_output_reasoning = true;
@@ -422,6 +426,9 @@ class Decoder {
                     if (pt == "refusal") stop_reason_ = "refusal";
                 }
             }
+        }
+        for (size_t i = 0; i < streamed; ++i) {
+            if (!tool_slots_[i].done) throw TransportError("incomplete function arguments");
         }
         for (const auto& r : done_reasoning_) {
             auto rid = str_or(r, "id");
@@ -445,7 +452,6 @@ class Decoder {
         for (size_t pos : order) {
             const auto& slot = tool_slots_[pos];
             const auto& item = slot.item;
-            if (str_or(item, "type") != "function_call") continue;
             if (str_or(item, "status", "completed") != "completed")
                 throw Error("incomplete tool call");
             Json args = item.contains("arguments") ? item.at("arguments") : Json(nullptr);
@@ -629,6 +635,8 @@ class Decoder {
         }
     }
 
+    bool done() const { return finished_; }
+
     Json finish() {
         if (!finished_ || !blocks_.empty())
             throw TransportError("incomplete API stream; no tools were executed");
@@ -646,13 +654,16 @@ class Decoder {
 
 Json complete(const TransportOptions& config, const Json& body, const TextSink& output) {
     Decoder decoder(output, [&](std::string text) { return redact_error_text(std::move(text), config); });
-    post(config, body, [&](const Json& e, const std::string& sse_event) {
-        try {
-            decoder.receive(e, config.protocol == ProtocolKind::AnthropicMessages, sse_event);
-        } catch (const Json::exception& err) {
-            throw TransportError(std::string("malformed API event: ") + err.what());
-        }
-    });
+    post(
+        config, body,
+        [&](const Json& e, const std::string& sse_event) {
+            try {
+                decoder.receive(e, config.protocol == ProtocolKind::AnthropicMessages, sse_event);
+            } catch (const Json::exception& err) {
+                throw TransportError(std::string("malformed API event: ") + err.what());
+            }
+        },
+        [&] { return decoder.done(); });
     return decoder.finish();
 }
 }

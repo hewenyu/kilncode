@@ -265,7 +265,13 @@ std::streamsize SessionScreen::xsputn(const char* data, std::streamsize count) {
     while (!text.empty()) {
         auto n = text.find_first_of("\r\n");
         partial_.append(text.substr(0, n));
-        if (partial_.size() > limit) partial_.erase(0, partial_.size() - limit);
+        if (partial_.size() > limit) {
+            size_t drop = partial_.size() - limit;
+            while (drop < partial_.size() &&
+                   (static_cast<unsigned char>(partial_[drop]) & 0xC0) == 0x80)
+                ++drop;
+            partial_.erase(0, drop);
+        }
         if (n == text.npos) break;
         if (text[n] == '\r') {
             // Progress replaces the pending line with CR + EL. CRLF is a

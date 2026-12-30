@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史文档（已由现行实现文档替代）**：本文档保留最初的 v1 产品需求与技术蓝图。当前可执行文件的行为、配置、控制接口及实际技术栈（CMake FetchContent、POSIX 轮询、cpp-httplib、libyaml 等）请以 [实现边界与验证](architecture.md)、[模型配置](configuration.md)、[同机兵团与控制接口](control.md) 以及 [v1 硬化与技术栈对齐决策](../.agents/notes/implemented/architecture/2026-12-27-v1-hardening-and-stack-reconciliation.md) 为准。
+
 # kilncode 需求规格与 C++20 技术架构文档（v1.0）
 
 - **项目名称**：kilncode（CLI：`kilncode`）
@@ -137,7 +140,7 @@ kilncode 采用严格的**两级分形架构**：对外是多个平级自治的�
 - **极简内置引导工具（Bootstrap）**：初期仅内置 `read_file`、`edit_file`、`shell`，以及调度原语（`corps_list`、`corps_inspect`、`corps_send`、`blackboard_post`、`spawn_unit`）。
 - **双层插件目录**：全局 `~/.kilncode/plugins/` 与仓库级 `{workspace}/.kilncode/plugins/`（优先级更高），一目录一插件（`plugin.json` + 任意可执行脚本/二进制）。
 - **双执行模式**：默认 **One-shot**（短命进程 `stdin/stdout` JSON，脚本零门槛转正）；按需 **Daemon**（长驻 JSON-RPC，懒启动闲置回收）。
-- **三类扩展插槽**：`tool`（LLM 主动调用）、`hook`（`pre_tool` / `post_file_edit` / `pre_turn` / `on_corps_msg`）、`preset`（角色模板、插件白名单、默认模型与思考等级）。
+- **三类扩展插槽**：`tool`（LLM 主动调用）、`hook`（`pre_tool` / `post_file_edit` / `pre_turn` / `on_corps_msg`）、`preset`（角色模板与可选工具限制；模型与思考等级由用户配置决定）。
 - **上下文沉淀闭环**：新开兵团可扫描历史 `sessions/*.jsonl`（含 `.sub/`），聚类高频重复 Shell 脚本并直接生成插件目录，经 `/reload` 热加载即刻生效。
 
 ---

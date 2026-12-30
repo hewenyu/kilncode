@@ -217,7 +217,8 @@ Json find_corps(const Paths& paths, const std::string& id, bool for_resume) {
     throw UnknownCorps("unknown corps: " + id);
 }
 
-Fd connect_socket(const fs::path& path, bool* in_progress) {
+Fd connect_socket(const fs::path& path, bool* in_progress, int timeout_ms) {
+    if (interrupted || terminating) throw Cancelled("interrupted");
     auto fd = new_socket();
     nonblocking(fd.get());
     bool connecting = false;
@@ -227,8 +228,9 @@ Fd connect_socket(const fs::path& path, bool* in_progress) {
         return fd;
     }
     if (connecting) {
-        auto deadline = Clock::now() + std::chrono::milliseconds(2500);
+        auto deadline = Clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
         for (;;) {
+            if (interrupted || terminating) throw Cancelled("interrupted");
             auto left =
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
                     .count();
@@ -304,11 +306,13 @@ std::string read_frame(int fd, std::string& bytes, bool* eof) {
 }
 
 Json rpc(const fs::path& path, const Json& request, int timeout, const Pump& pump) {
+    if (interrupted || terminating) throw Cancelled("interrupted");
     bool connecting = false;
     auto sock = connect_socket(path, &connecting);
     std::string out = dump(request) + "\n", in, line;
     auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
     for (;;) {
+        if (interrupted || terminating) throw Cancelled("interrupted");
         if (pump) pump();
         if (Clock::now() >= deadline) throw Error("local RPC timed out");
         short events = (connecting || !out.empty()) ? POLLOUT : POLLIN;
