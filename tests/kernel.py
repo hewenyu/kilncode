@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import unittest
 
@@ -742,7 +743,7 @@ class Kernel(CLI):
             "whitelist": {
                 "allowed_tools": ["read_file"],
                 "allowed_paths": ["."],
-                "shell_prefixes": ["git", "git diff", "git ls-remote", "find .", "rg", "sort", "cat"],
+                "shell_prefixes": ["git", "git diff", "git ls-remote", "find .", "rg", "sort", "cat", "echo"],
             },
         }
         self.config(cfg)
@@ -754,6 +755,41 @@ class Kernel(CLI):
         (self.root / "link_out").symlink_to(self.base)
 
         bypass_vectors = [
+            # F-01: brace expansion / metacharacters rejected in safe_prefix
+            "cat {/,}etc/passwd",
+            "cat {.en,v}{v,}",
+            "git ls-remote {--upload-pack=/tmp/pwn,} .",
+            "git ls-remote {--upload-pack=sh,} .",
+            # F-02: unambiguous -- long-option prefix abbreviations
+            "git ls-remote --upload-p=sh .",
+            "git ls-remote --u=sh .",
+            "sort --out=target.txt safe.txt",
+            "sort --o=target.txt safe.txt",
+            "git diff --no-i safe.txt safe.txt",
+            "git --exec-p=. status",
+            "git --git-d=. status",
+            "git --work-t=. status",
+            "rg --pr=sh foo",
+            "rg --hostname-bin=sh --hyperlink-format=default foo",
+            "sort --compress-program=sh safe.txt",
+            "sort --comp=sh safe.txt",
+            "sort -uo target.txt safe.txt",
+            # F-03: rg hidden / ignore / symlink / glob / zip flags
+            "rg --hidden foo",
+            "rg -uuu foo",
+            "rg -L foo",
+            "rg -. foo",
+            "rg -iL foo",
+            "rg -g safe.txt foo",
+            "rg --no-ignore foo",
+            "rg --no-ignore-vcs foo",
+            "rg --follow foo",
+            "rg --unrestricted foo",
+            "rg --ignore-file safe.txt foo",
+            "rg --glob safe.txt foo",
+            "rg --search-zip foo",
+            "rg -z foo",
+            # Existing vectors
             "git ls-remote --upload-pack=/tmp/pwn .",
             "git ls-remote --receive-pack=/tmp/pwn .",
             "sort -o../../.bashrc safe.txt",
@@ -777,18 +813,29 @@ class Kernel(CLI):
             "cat .ssh/id_rsa",
             "cat link_out",
         ]
-        safe_cmds = ["cat safe.txt", "find . -maxdepth 1 -type f"]
+        safe_cmds = [
+            "cat safe.txt",
+            "find . -maxdepth 1 -type f",
+            "echo #direct_exec_literal",
+            "sort --unique safe.txt",
+        ]
         audited_cmds = []
 
+        all_calls = [call("shell", {"command": c}, f"b{i}") for i, c in enumerate(bypass_vectors)]
+        all_calls += [call("shell", {"command": c}, f"s{i}") for i, c in enumerate(safe_cmds)]
+        batches = [all_calls[i:i + 20] for i in range(0, len(all_calls), 20)]
+        batch_idx = 0
+
         def respond(body):
+            nonlocal batch_idx
             if body["model"] == "auditor":
                 req = json.loads(body["input"][0]["content"])
                 audited_cmds.append(req["arguments"]["command"])
                 return answer(text='{"decision":"reject","reason":"blocked bypass"}')
-            if not outputs(body):
-                calls = [call("shell", {"command": c}, f"b{i}") for i, c in enumerate(bypass_vectors)]
-                calls += [call("shell", {"command": c}, f"s{i}") for i, c in enumerate(safe_cmds)]
-                return answer(*calls)
+            if batch_idx < len(batches):
+                chunk = batches[batch_idx]
+                batch_idx += 1
+                return answer(*chunk)
             return answer(text="done")
 
         self.api.respond = respond
@@ -805,9 +852,14 @@ class Kernel(CLI):
         audit_sources = [e["payload"]["source"] for e in events if e["type"] == "audit_decision"]
         self.assertEqual(audit_sources.count("model"), len(bypass_vectors))
         self.assertEqual(audit_sources.count("whitelist"), len(safe_cmds))
-        safe_res = [e["payload"] for e in events if e["type"] == "tool_result" and e["payload"]["call_id"] == "s0"]
-        self.assertEqual(len(safe_res), 1)
-        self.assertIn("safe content", safe_res[0]["content"])
+        results_by_id = {e["payload"]["call_id"]: e["payload"] for e in events if e["type"] == "tool_result"}
+        self.assertIn("safe content", results_by_id["s0"]["content"])
+        # Direct execvp (not /bin/sh -c) preserves '#direct_exec_literal' instead of treating it as a shell comment.
+        self.assertEqual(results_by_id["s2"]["status"], "ok")
+        self.assertIn("#direct_exec_literal", results_by_id["s2"]["content"])
+        # Safe full long options like --unique remain allowed.
+        self.assertEqual(results_by_id["s3"]["status"], "ok")
+        self.assertIn("safe content", results_by_id["s3"]["content"])
 
     def test_config_trust_resume_mode_home_dotfiles_ids_and_cli_flags(self):
         url = self.env["KILNCODE_BASE_URL"]
@@ -1037,6 +1089,203 @@ class Kernel(CLI):
                 blob = path.read_bytes()
                 self.assertNotIn(lower_pct.encode(), blob, path)
                 self.assertNotIn(json_esc.encode(), blob, path)
+
+    def test_auto_mode_shell_cap_tui_full_command_and_worker_ipc_approval(self):
+        # F-04: shell.command up to 16 KiB passes unclipped to Auditor and TUI (no 1600 B re-clip),
+        # while > 16 KiB shell commands fail closed in auto mode.
+        url = self.env["KILNCODE_BASE_URL"]
+        cfg = profiles(url)
+        cfg["corps_defaults"] = {
+            "permission_mode": "auto",
+            "whitelist": {"allowed_tools": ["read_file"], "allowed_paths": ["."], "shell_prefixes": []},
+        }
+        self.config(cfg)
+
+        medium_cmd = "echo " + ("A" * 5200) + " TAIL_VISIBLE_6K"
+        huge_cmd = "echo " + ("B" * 17000)
+        audited = []
+
+        def respond_shell(body):
+            if body["model"] == "auditor":
+                audited.append(json.loads(body["input"][0]["content"]))
+                return answer(text='{"decision":"reject","reason":"review shell"}')
+            if not outputs(body):
+                return answer(call("shell", {"command": medium_cmd}, "sh_med"),
+                              call("shell", {"command": huge_cmd}, "sh_huge"))
+            return answer(text="shell cap done")
+
+        self.api.respond = respond_shell
+        w = self.window("shcap")
+        w.send("check shell cap")
+        modal = w.expect("裁决 [1/2/3]")
+        # TUI must render full <=16 KiB shell.command without re-clipping to 1600 B.
+        self.assertIn("TAIL_VISIBLE_6K", modal)
+        w.send("1")
+        w.expect("shell cap done")
+        w.exit()
+
+        # Auditor received exact unclipped 5.2 KiB command, and was never called for >16 KiB shell.
+        self.assertEqual(len(audited), 1)
+        self.assertEqual(audited[0]["arguments"]["command"], medium_cmd)
+        ev = self.events("shcap")
+        by_id = {e["payload"]["call_id"]: e["payload"] for e in ev if e["type"] == "tool_result"}
+        self.assertEqual(by_id["sh_med"]["status"], "ok")
+        self.assertIn("TAIL_VISIBLE_6K", by_id["sh_med"]["content"])
+        self.assertEqual(by_id["sh_huge"]["status"], "denied")
+        self.assertIn("16 KiB", by_id["sh_huge"]["content"])
+        policy_rejects = [e["payload"] for e in ev
+                          if e["type"] == "audit_decision" and e["payload"].get("source") == "policy"]
+        self.assertEqual(len(policy_rejects), 1)
+        self.assertEqual(policy_rejects[0]["decision"], "reject")
+
+        # F-19: worker IPC approval_requested disallows allow_and_whitelist on clipped args
+        # and verifies/recomputes whitelist_hash on unclipped args.
+        big_worker_text = "W" * 60000
+
+        def respond_ipc(body):
+            if body["model"] == "auditor":
+                req = json.loads(body["input"][0]["content"])
+                if req["tool_name"] == "spawn_unit":
+                    return answer(text='{"decision":"allow","reason":"allow spawn"}')
+                return answer(text='{"decision":"reject","reason":"worker review"}')
+            prompt = body["input"][0]["content"]
+            outs = outputs(body)
+            if prompt == "delegate ipc check":
+                if not outs:
+                    return answer(call("spawn_unit", {"name": "w1", "task": "worker ipc task"}))
+                return answer(text="ipc delegate done")
+            if not outs:
+                return answer(
+                    call("edit_file", {"path": "wbig.txt", "new_str": big_worker_text}, "w_big"),
+                    call("shell", {"command": "echo ipc_unclipped_ok"}, "w_sh"),
+                )
+            return answer(text="worker finished")
+
+        self.api.respond = respond_ipc
+        w2 = self.window("ipcguard")
+        wl_path = Path(self.rows("ipcguard")[0]["socket"]).with_suffix(".whitelist.json")
+        w2.send("delegate ipc check")
+        # 1) Clipped worker edit_file over IPC must reject allow_and_whitelist and accept allow_once.
+        req1 = self.wait(lambda: (self.rpc("ipcguard").get("pending_approvals") or [None])[0])
+        self.assertEqual(req1["tool_name"], "edit_file")
+        self.assertFalse(req1.get("allow_whitelist", True))
+        self.assertNotIn("whitelist_hash", req1)
+        bad_wl = self.cli("rpc", "ipcguard", json.dumps({
+            "op": "resolve_approval", "approval_id": req1["approval_id"],
+            "decision": "allow_and_whitelist",
+        }), code=1)
+        self.assertIn("truncated", bad_wl.stderr)
+        self.assertFalse(wl_path.exists())
+        self.rpc("ipcguard", "resolve_approval",
+                 approval_id=req1["approval_id"], decision="allow_once")
+        # 2) Unclipped worker shell over IPC verifies hash and allows allow_and_whitelist.
+        req2 = self.wait(lambda: next(
+            (r for r in self.rpc("ipcguard").get("pending_approvals", [])
+             if r["approval_id"] != req1["approval_id"]), None))
+        self.assertEqual(req2["tool_name"], "shell")
+        self.assertTrue(req2.get("allow_whitelist", False))
+        self.rpc("ipcguard", "resolve_approval",
+                 approval_id=req2["approval_id"], decision="allow_and_whitelist")
+        w2.expect("ipc delegate done")
+        w2.exit()
+
+        self.assertEqual((self.root / "wbig.txt").read_text(), big_worker_text)
+        wl_data = json.loads(wl_path.read_text())
+        self.assertEqual([v["name"] for v in wl_data.values()], ["shell"])
+
+        # F-19: worker wait_for_decision() ignores non-JSON and missing/non-bool 'allowed' frames.
+        def respond_raw_worker(body):
+            if body["model"] == "auditor":
+                return answer(text='{"decision":"reject","reason":"need decision"}')
+            if not outputs(body):
+                return answer(call("shell", {"command": "echo ipc_robust_ok"}, "rw1"))
+            return answer(text="raw worker ok")
+
+        self.api.respond = respond_raw_worker
+        space = next(p for p in (self.home / "workspaces").iterdir() if p.is_dir())
+        wave_dir = space / "run" / "rawipc.wave-01"
+        wave_dir.mkdir(parents=True, exist_ok=True)
+        (space / "sessions" / "rawipc.sub").mkdir(parents=True, exist_ok=True)
+        exec_route = json.loads(self.cli("models").stdout)["routing"]["executor"]
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(parent_sock.close)
+        try:
+            proc = subprocess.Popen(
+                [BIN, "--internal-worker-fd", str(child_sock.fileno())],
+                cwd=self.root,
+                env=self.env,
+                pass_fds=(child_sock.fileno(),),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        finally:
+            child_sock.close()
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        boot = {
+            "root": str(self.root),
+            "home": str(self.home),
+            "secrets": {"KILNCODE_API_KEY": KEY},
+            "explicitly_cleared": [],
+            "permission": "auto",
+            "commander": "pair",
+            "commander_effort": "high",
+            "slots": 4,
+            "steps": 6,
+            "id": "rawipc",
+            "session_id": "sess_rawipc",
+            "unit": {
+                "name": "u1",
+                "actor": "rawipc/wave-01/unit-1",
+                "profile": "fast",
+                "route": {
+                    "target": exec_route["target"],
+                    "session_key": False,
+                    "context_limit": exec_route["context_limit"],
+                    "compact_ratio": exec_route["compact_ratio"],
+                },
+                "effort": "",
+                "task": "run echo",
+                "system": "",
+                "files": [],
+                "restricted": False,
+                "peers": ["leader"],
+                "allowed": None,
+                "dir": str(wave_dir),
+                "policy_dir": str(space / "run"),
+                "turn_id": 1,
+                "timeout": 30,
+            },
+        }
+        parent_sock.settimeout(10)
+        parent_sock.sendall((json.dumps(boot) + "\n").encode())
+        reader = parent_sock.makefile("rb")
+        self.addCleanup(reader.close)
+        apr_id = None
+        sub_result = None
+        while True:
+            raw_line = reader.readline()
+            if not raw_line:
+                self.fail(f"worker exited prematurely: {proc.stderr.read().decode(errors='replace')}")
+            msg = json.loads(raw_line)
+            if msg.get("type") == "approval_requested":
+                apr_id = msg["payload"]["approval_id"]
+                # Send malformed JSON, missing 'allowed', non-bool 'allowed', then valid decision.
+                parent_sock.sendall(b"{not valid json\n")
+                parent_sock.sendall((json.dumps({"approval_id": apr_id}) + "\n").encode())
+                parent_sock.sendall((json.dumps({"approval_id": apr_id, "allowed": "yes"}) + "\n").encode())
+                parent_sock.sendall((json.dumps({
+                    "approval_id": apr_id, "actor": "rawipc/wave-01/unit-1",
+                    "decision": "allow_once", "allowed": True, "reason": "ok", "note": "",
+                }) + "\n").encode())
+            elif msg.get("type") == "subagent_result":
+                sub_result = msg["payload"]
+                break
+        self.assertIsNotNone(apr_id)
+        self.assertTrue(sub_result["ok"], sub_result)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        proc.stderr.close()
 
 
 if __name__ == "__main__":

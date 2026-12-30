@@ -30,7 +30,7 @@ class Child {
 };
 Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
                      const std::function<std::string(std::string)>& clean = {},
-                     size_t redact_margin = 0);
+                     size_t redact_margin = 0, bool direct_exec = false);
 std::string lease_for(const std::string& command);
 Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
 

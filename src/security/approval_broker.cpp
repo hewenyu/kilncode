@@ -6,6 +6,30 @@
 #include <sys/file.h>
 
 namespace kilncode {
+namespace {
+bool has_truncation_marker(const Json& value) {
+    if (value.is_string()) {
+        const auto& s = value.get_ref<const std::string&>();
+        return s == "[truncated]" || s.ends_with("\n[truncated]");
+    }
+    if (value.is_array()) {
+        for (const auto& item : value)
+            if (has_truncation_marker(item)) return true;
+        return false;
+    }
+    if (value.is_object()) {
+        if (value.contains("_truncated") && value.at("_truncated").is_boolean() &&
+            value.at("_truncated").get<bool>())
+            return true;
+        for (const auto& [k, v] : value.items()) {
+            (void)k;
+            if (has_truncation_marker(v)) return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 ApprovalBroker::ApprovalBroker(const Settings& cfg, std::string corps_id, std::string actor,
                                int unit_channel, ApprovalConsoleHooks console,
                                fs::path policy_dir)
@@ -22,7 +46,34 @@ Json ApprovalBroker::pending_array() const {
 
 void ApprovalBroker::enqueue_external(const Json& request) {
     const auto id = request.at("approval_id").get<std::string>();
-    pending_[id] = request;
+    Json req = request;
+    if (req.contains("arguments_truncated") && !req.at("arguments_truncated").is_boolean())
+        throw Error("invalid arguments_truncated");
+    if (req.contains("arguments_redacted") && !req.at("arguments_redacted").is_boolean())
+        throw Error("invalid arguments_redacted");
+    if (req.contains("allow_whitelist") && !req.at("allow_whitelist").is_boolean())
+        throw Error("invalid allow_whitelist");
+    if (req.contains("whitelist_hash") && !req.at("whitelist_hash").is_string())
+        throw Error("invalid whitelist_hash");
+    const auto tool_name = req.at("tool_name").get<std::string>();
+    const auto fingerprint = req.value("fingerprint", std::string{});
+    const bool clipped = req.value("arguments_truncated", false) ||
+                         req.value("arguments_redacted", false) ||
+                         !req.value("allow_whitelist", true) ||
+                         has_truncation_marker(req.at("arguments"));
+    if (clipped) {
+        req["allow_whitelist"] = false;
+        req.erase("whitelist_hash");
+    } else {
+        const auto computed = whitelist_hash(tool_name, req.at("arguments"), fingerprint);
+        if (req.contains("whitelist_hash")) {
+            const auto given = req.at("whitelist_hash").get<std::string>();
+            if (!given.empty() && given != computed) throw Error("whitelist_hash mismatch");
+        }
+        req["whitelist_hash"] = computed;
+        req["allow_whitelist"] = true;
+    }
+    pending_[id] = std::move(req);
     enqueued_at_[id] = Clock::now();
 }
 
@@ -32,9 +83,20 @@ std::string ApprovalBroker::first_pending_id() const {
 
 std::string ApprovalBroker::whitelist_hash(const std::string& name, Json args,
                                            const std::string& fingerprint) const {
-    if (name == "corps_msg_in") {
-        args.erase("ts_ms");
-        args.erase("id");
+    if (args.is_object()) {
+        if (name == "corps_msg_in") {
+            args.erase("ts_ms");
+            args.erase("id");
+        } else if (args.contains("hook_point") && args.at("hook_point").is_string()) {
+            const auto& point = args.at("hook_point").get_ref<const std::string&>();
+            if (point == "pre_turn" && args.contains("step") &&
+                args.at("step").is_number_integer()) {
+                args.erase("step");
+            } else if (point == "on_corps_msg") {
+                args.erase("ts_ms");
+                args.erase("id");
+            }
+        }
     }
     return sha256(name + "\n" + fingerprint + "\n" + dump(args));
 }
@@ -77,6 +139,7 @@ void ApprovalBroker::expire_pending(int timeout_sec,
 void ApprovalBroker::clear_all() {
     clear_console();
     pending_ = Json::object();
+    decisions_ = Json::object();
     enqueued_at_.clear();
 }
 
@@ -89,6 +152,22 @@ bool ApprovalBroker::decide(const std::string& id, const std::string& decision,
         throw Error("invalid approval decision");
     auto request = pending_.at(id);
     if (decision == "allow_and_whitelist") {
+        const bool allowed_to_whitelist =
+            request.contains("allow_whitelist")
+                ? (request.at("allow_whitelist").is_boolean() &&
+                   request.at("allow_whitelist").get<bool>())
+                : !request.value("arguments_truncated", false);
+        if (!allowed_to_whitelist) {
+            const bool truncated = request.contains("arguments_truncated") &&
+                                   request.at("arguments_truncated").is_boolean() &&
+                                   request.at("arguments_truncated").get<bool>();
+            const bool redacted = request.contains("arguments_redacted") &&
+                                  request.at("arguments_redacted").is_boolean() &&
+                                  request.at("arguments_redacted").get<bool>();
+            throw Error(redacted && !truncated
+                            ? "cannot whitelist request with redacted arguments"
+                            : "cannot whitelist request with truncated arguments");
+        }
         auto file = policy_dir_ / (corps_id_ + ".whitelist.json");
         auto guard = lock_file(policy_dir_ / (corps_id_ + ".policy.lock"), LOCK_EX);
         auto permanent = load_json(file);
@@ -187,10 +266,15 @@ Json ApprovalBroker::wait_for_decision(const Json& request, Log& log, const Pump
                 for (;;) {
                     auto input = read_frame(unit_channel_, child_input_);
                     if (input.empty()) break;
-                    auto decision = Json::parse(input);
+                    auto decision = Json::parse(input, nullptr, false);
                     if (decision.is_object() && decision.contains("approval_id") &&
-                        decision.at("approval_id").is_string())
-                        decisions_[decision.at("approval_id").get<std::string>()] = decision;
+                        decision.at("approval_id").is_string() &&
+                        decision.contains("allowed") && decision.at("allowed").is_boolean() &&
+                        (!decision.contains("reason") || decision.at("reason").is_string()) &&
+                        (!decision.contains("note") || decision.at("note").is_string())) {
+                        auto decision_id = decision.at("approval_id").get<std::string>();
+                        decisions_[std::move(decision_id)] = std::move(decision);
+                    }
                 }
                 if (decisions_.contains(id)) break;
                 pollfd fd{unit_channel_, POLLIN, 0};

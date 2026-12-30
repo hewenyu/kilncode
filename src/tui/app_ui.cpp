@@ -106,9 +106,17 @@ std::string route(const Json& spec) {
 
 void render_approval(const Json& req) {
     auto& out = SessionScreen::display();
+    const auto tool_name = req.value("tool_name", "");
+    const bool full_exec_args = (tool_name == "shell" || req.contains("plugin"));
+    const bool can_whitelist = req.value("allow_whitelist", true);
     auto reason = printable(clip(req.value("audit_reason", ""), 800));
-    auto args = printable(clip(dump(req.at("arguments"), 2), 1600));
+    auto raw_args = dump(req.at("arguments"), 2);
+    if (full_exec_args && raw_args.size() > 36000) raw_args = dump(req.at("arguments"));
+    auto args = printable(full_exec_args ? clip(raw_args, 36000) : clip(raw_args, 1600));
     auto task = printable(one_line(req.value("task", ""), 200));
+    const char* wl_disabled_hint = req.value("arguments_truncated", false)
+                                       ? "参数已截断，不可加入白名单"
+                                       : "参数已脱敏，不可加入白名单";
     if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
     auto term = std::getenv("TERM");
     if (isatty(STDERR_FILENO) && (!term || std::string_view(term) != "dumb")) {
@@ -121,10 +129,16 @@ void render_approval(const Json& req) {
                   << printable(req.value("approval_id", "")) << ")\n";
         if (!task.empty()) out << "任务: " << task << "\n";
         out << "原因: " << reason << "\n";
-        out << "工具: " << printable(req.value("tool_name", "")) << "\n" << args << "\n";
-        out << "1 放行一次 | 2 放行并加入白名单\n"
-               "3 拒绝，可在数字后补充原因\n";
-        out << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+        out << "工具: " << printable(tool_name) << "\n" << args << "\n";
+        if (can_whitelist) {
+            out << "1 放行一次 | 2 放行并加入白名单\n"
+                   "3 拒绝，可在数字后补充原因\n";
+            out << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+        } else {
+            out << "1 放行一次（" << wl_disabled_hint << "）\n"
+                   "3 拒绝，可在数字后补充原因\n";
+            out << "裁决 [1/3] 默认拒绝 › " << std::flush;
+        }
         return;
     }
     Elements body = {text(" 需要裁决  ·  " + printable(req.value("actor", ""))) | bold | color(accent),
@@ -133,13 +147,20 @@ void render_approval(const Json& req) {
     body.push_back(separator());
     body.push_back(paragraph(" " + reason));
     body.push_back(separator());
-    body.push_back(text(" " + printable(req.value("tool_name", ""))) | bold);
+    body.push_back(text(" " + printable(tool_name)) | bold);
     body.push_back(paragraph(args));
     body.push_back(separator());
-    body.push_back(text(" 1  放行一次     2  放行并加入白名单") | color(teal));
-    body.push_back(text(" 3  拒绝，可在数字后补充原因"));
-    draw_frame(vbox(std::move(body)) | borderRounded, out);
-    out << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+    if (can_whitelist) {
+        body.push_back(text(" 1  放行一次     2  放行并加入白名单") | color(teal));
+        body.push_back(text(" 3  拒绝，可在数字后补充原因"));
+        draw_frame(vbox(std::move(body)) | borderRounded, out);
+        out << "裁决 [1/2/3] 默认拒绝 › " << std::flush;
+    } else {
+        body.push_back(text(std::string(" 1  放行一次（") + wl_disabled_hint + "）") | color(teal));
+        body.push_back(text(" 3  拒绝，可在数字后补充原因"));
+        draw_frame(vbox(std::move(body)) | borderRounded, out);
+        out << "裁决 [1/3] 默认拒绝 › " << std::flush;
+    }
 }
 
 void leave_approval_screen() {
@@ -286,8 +307,13 @@ ApprovalConsoleHooks terminal_approval_hooks(bool headless) {
         if (raw_action == "y" || raw_action == "Y" || raw_action == "1" ||
             raw_action == "allow_once")
             action = "allow_once";
-        else if (raw_action == "2" || raw_action == "allow_and_whitelist")
+        else if (raw_action == "2" || raw_action == "allow_and_whitelist") {
+            if (!last_req->is_null() && !last_req->value("allow_whitelist", true)) {
+                SessionScreen::display() << "\r\033[2K不可加入白名单，请输入 1 或 3 › " << std::flush;
+                return false;
+            }
             action = "allow_and_whitelist";
+        }
         else if (raw_action == "n" || raw_action == "N" || raw_action == "3" ||
                  raw_action == "reject")
             action = "reject";

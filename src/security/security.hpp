@@ -58,7 +58,8 @@ class PermissionGate {
     PermissionGate(const Settings& cfg, const Harness& files, const Registry& plugins,
                    const std::string& corps_id, const std::string& actor,
                    ApprovalBroker& approvals, fs::path policy_dir = {});
-    bool whitelisted(const std::string& name, const Json& args) const;
+    bool whitelisted(const std::string& name, const Json& args,
+                     bool* via_shell_prefix = nullptr) const;
     Json authorize(const std::string& name, const Json& args, const std::string& task, Log& log,
                    const Pump& check, const std::function<void()>& on_audit,
                    const std::function<void()>& on_await,

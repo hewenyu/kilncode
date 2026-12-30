@@ -57,6 +57,24 @@ std::string tail_slice(std::string_view s, size_t limit) {
         ++start;
     return "[truncated]\n" + std::string(s.substr(start));
 }
+std::vector<std::string> split_shell_argv(std::string_view command) {
+    std::vector<std::string> argv;
+    size_t i = 0;
+    while (i < command.size()) {
+        while (i < command.size() &&
+               (command[i] == ' ' || command[i] == '\t' || command[i] == '\r' ||
+                command[i] == '\n' || command[i] == '\v' || command[i] == '\f'))
+            ++i;
+        if (i >= command.size()) break;
+        size_t start = i;
+        while (i < command.size() && command[i] != ' ' && command[i] != '\t' &&
+               command[i] != '\r' && command[i] != '\n' && command[i] != '\v' &&
+               command[i] != '\f')
+            ++i;
+        argv.emplace_back(command.substr(start, i - start));
+    }
+    return argv;
+}
 } // namespace
 
 Child::Child(const std::vector<std::string>& args, bool shell, int unit_channel,
@@ -311,10 +329,18 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
 
 Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
                      const std::function<std::string(std::string)>& clean,
-                     size_t redact_margin) {
+                     size_t redact_margin, bool direct_exec) {
     auto command = args.at("command").get<std::string>();
-    if (trim(command).empty()) throw Error("empty shell command");
-    Child proc({"/bin/sh", "-c", command}, true, unit_channel);
+    auto trimmed = trim(command);
+    if (trimmed.empty()) throw Error("empty shell command");
+    std::vector<std::string> argv;
+    if (direct_exec) {
+        argv = split_shell_argv(trimmed);
+        if (argv.empty()) throw Error("empty shell command");
+    } else {
+        argv = {"/bin/sh", "-c", command};
+    }
+    Child proc(argv, true, unit_channel);
     auto result =
         proc.communicate("", false, args.value("timeout_sec", 90), pump, clean, redact_margin);
     if (result.status == "ok") {
