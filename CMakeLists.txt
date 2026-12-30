@@ -125,7 +125,7 @@ add_executable(kilncode
     src/security/approval_broker.cpp src/security/permission_gate.cpp
     src/swarm/wave_scheduler.cpp src/swarm/wave_process.cpp
     src/swarm/swarm_board.cpp src/swarm/swarm_board_store.cpp src/swarm/swarm_board_cli.cpp
-    src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
+    src/plugin/registry.cpp src/tools/bootstrap_tools.cpp src/tools/prompt_builder.cpp
     src/tui/terminal.cpp src/tui/terminal_input.cpp src/tui/terminal_frame.cpp
     src/tui/screen.cpp src/tui/activity.cpp src/tui/dock.cpp src/tui/app_ui.cpp
     src/web/server.cpp src/web/overview_server.cpp)

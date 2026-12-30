@@ -131,6 +131,65 @@ std::string clip(std::string_view s, size_t limit) {
     return std::string(s.substr(0, limit)) + "\n[truncated]";
 }
 
+std::string clip_middle(std::string_view s, std::size_t max_bytes) {
+    if (s.size() <= max_bytes) return std::string(s);
+    if (max_bytes < 160) return clip(s, max_bytes);
+
+    auto make_marker = [](std::size_t omitted_bytes, std::size_t omitted_lines) {
+        return "\n... [truncated " + std::to_string(omitted_bytes) + " bytes / " +
+               std::to_string(omitted_lines) + " lines] ...\n";
+    };
+    const std::size_t max_marker_len = make_marker(s.size(), s.size()).size();
+    const std::size_t budget = max_bytes - max_marker_len;
+    const std::size_t head_cap = budget / 2;
+    const std::size_t tail_cap = budget - head_cap;
+    auto is_utf8_cont = [](char c) { return (static_cast<unsigned char>(c) & 0xc0) == 0x80; };
+
+    std::size_t head_end = head_cap;
+    while (head_end > 0 && is_utf8_cont(s[head_end]))
+        --head_end;
+    if (head_end > 0 && s[head_end - 1] == '\n') {
+        --head_end;
+    } else if (head_end > 0 && s[head_end] != '\n') {
+        const std::size_t window = std::min<std::size_t>(256, head_end / 4);
+        const std::size_t floor = head_end - window;
+        for (std::size_t i = head_end; i > floor; --i) {
+            if (s[i - 1] == '\n') {
+                head_end = i - 1;
+                break;
+            }
+        }
+    }
+
+    std::size_t tail_start = s.size() - tail_cap;
+    while (tail_start < s.size() && is_utf8_cont(s[tail_start]))
+        ++tail_start;
+    if (tail_start < s.size() && s[tail_start] == '\n') {
+        ++tail_start;
+    } else if (tail_start < s.size() && tail_start > 0 && s[tail_start - 1] != '\n') {
+        const std::size_t rem = s.size() - tail_start;
+        const std::size_t window = std::min<std::size_t>(256, rem / 4);
+        const std::size_t nl = s.find('\n', tail_start);
+        if (nl != std::string_view::npos && nl < tail_start + window) tail_start = nl + 1;
+    }
+
+    const std::string_view omitted = s.substr(head_end, tail_start - head_end);
+    const std::size_t omitted_bytes = omitted.size();
+    std::string_view line_span = omitted;
+    if (!line_span.empty() && line_span.front() == '\n') line_span.remove_prefix(1);
+    std::size_t omitted_lines =
+        static_cast<std::size_t>(std::count(line_span.begin(), line_span.end(), '\n'));
+    if (!line_span.empty() && line_span.back() != '\n') ++omitted_lines;
+
+    std::string marker = make_marker(omitted_bytes, omitted_lines);
+    std::string out;
+    out.reserve(head_end + marker.size() + (s.size() - tail_start));
+    out.append(s.data(), head_end);
+    out.append(marker);
+    out.append(s.data() + tail_start, s.size() - tail_start);
+    return out;
+}
+
 std::string redact(std::string text, std::string_view key) {
     if (key.size() < 4) return text;
     size_t pos = 0;

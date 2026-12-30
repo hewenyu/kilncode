@@ -117,10 +117,12 @@ Version Harness::snapshot(const std::string& path, bool text_only) const {
 Result Harness::read(const Json& args) {
     auto raw = args.at("path").get<std::string>();
     if (raw.find_first_of("\r\n") != raw.npos) throw Error("expected a relative file path");
-    auto rel_path = files_.checked(raw);
+    auto rel_path = files_.checked(raw, /*allow_skill_read=*/true);
     auto full = cfg_.paths.root / rel_path;
     struct stat st{};
     if (lstat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (is_workspace_skill_relpath(rel_path.generic_string()))
+            throw Error("expected a regular file");
         auto dir_fd = files_.open_dir(rel_path);
         int duped = fcntl(dir_fd.get(), F_DUPFD_CLOEXEC, 3);
         if (duped < 0) system_error("dup directory fd");

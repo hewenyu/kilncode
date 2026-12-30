@@ -78,7 +78,7 @@ class Harness {
     Harness(const Settings& cfg, std::string actor, std::string session = {});
     std::string instructions() const { return files_.instructions(); }
     std::string checked(const std::string& path) const;
-    fs::path checked_read_target(const Json& raw) const;
+    fs::path checked_read_target(const Json& raw, bool allow_skill_read = false) const;
     void forget_reads() {
         seen_pos_.clear();
         seen_order_.clear();

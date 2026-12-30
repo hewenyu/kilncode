@@ -1,6 +1,7 @@
 #pragma once
 
 #include <csignal>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <nlohmann/json.hpp>
@@ -76,6 +77,7 @@ void sync_parent(const fs::path& path);
 std::string trim(std::string_view text);
 std::string printable(std::string_view text);
 std::string clip(std::string_view text, size_t limit = output_limit);
+std::string clip_middle(std::string_view s, std::size_t max_bytes = output_limit);
 std::string redact(std::string text, std::string_view key);
 std::string dump(const Json& data, int indent = -1);
 void write_all(int fd, std::string_view data);

@@ -50,6 +50,30 @@ bool is_private_name(std::string_view name) {
            lower.starts_with(".kiln-write-");
 }
 
+bool is_workspace_skill_relpath(std::string_view rel) {
+    if (rel.empty() || rel.front() == '/' || rel.back() == '/' || rel.ends_with("/.") ||
+        rel.find('\0') != rel.npos || rel.find('\\') != rel.npos)
+        return false;
+    std::vector<std::string_view> parts;
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        auto slash = rel.find('/', pos);
+        auto seg = slash == rel.npos ? rel.substr(pos) : rel.substr(pos, slash - pos);
+        if (seg == "..") return false;
+        if (!seg.empty() && seg != ".") parts.push_back(seg);
+        if (slash == rel.npos) break;
+        pos = slash + 1;
+    }
+    if (parts.size() != 3 || parts[0] != ".kilncode" || parts[1] != "skills") return false;
+    const auto file = parts[2];
+    if (file.size() <= 3 || !file.ends_with(".md") || file.front() == '.' || is_private_name(file))
+        return false;
+    for (unsigned char c : file) {
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\') return false;
+    }
+    return true;
+}
+
 bool same_host_path(const fs::path& a, const fs::path& b) {
     auto na = a.lexically_normal();
     auto nb = b.lexically_normal();
@@ -113,14 +137,24 @@ Fd Files::open_dir(const fs::path& relative, bool create) const {
     return dir;
 }
 
-fs::path Files::checked(std::string_view name) const {
+fs::path Files::checked(std::string_view name, bool allow_skill_read) const {
     if (name.empty() || name.find('\0') != name.npos) throw Error("invalid path");
     fs::path path(name);
     if (path.is_absolute()) throw Error("use a relative path inside the workspace");
+    const bool skill_read = allow_skill_read && is_workspace_skill_relpath(name);
+    fs::path root_real;
+    if (skill_read) {
+        std::error_code ec;
+        root_real = fs::canonical(root_, ec);
+        if (ec) root_real = root_.lexically_normal();
+    }
     fs::path relative;
+    size_t depth = 0;
     for (const auto& part : path) {
         if (part == "." || part.empty()) continue;
-        if (part == ".." || is_private_name(part.string()))
+        const auto part_str = part.string();
+        const bool allow_kilncode_dir = skill_read && depth == 0 && part_str == ".kilncode";
+        if (part == ".." || (!allow_kilncode_dir && is_private_name(part_str)))
             throw Error("path is outside the allowed workspace");
         auto candidate = root_ / relative / part;
         auto st = fs::symlink_status(candidate);
@@ -130,13 +164,22 @@ fs::path Files::checked(std::string_view name) const {
             auto real = fs::canonical(candidate);
             if (same_host_path(real, home_))
                 throw Error("private directory or symbolic link is not allowed");
+            if (skill_read) {
+                auto under_root = real.lexically_relative(root_real);
+                if (under_root.empty() || under_root == "." || under_root.is_absolute() ||
+                    *under_root.begin() == "..")
+                    throw Error("path is outside the allowed workspace");
+            }
             relative /= real.filename();
         } else {
             if (same_host_path(candidate, home_))
                 throw Error("private directory or symbolic link is not allowed");
             relative /= part;
         }
+        ++depth;
     }
+    if (skill_read && !is_workspace_skill_relpath(relative.generic_string()))
+        throw Error("path is outside the allowed workspace");
     return relative.empty() ? fs::path(".") : relative;
 }
 
