@@ -90,19 +90,73 @@ struct Subscription {
     std::string input;
 };
 
+struct PeerBackoff {
+    Clock::time_point retry_after{};
+    int delay_ms = 250;
+};
+
+void seed_common_env_secrets(Settings& cfg) {
+    for (const char* env_var : {"KILNCODE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                                "ANTHROPIC_AUTH_TOKEN"}) {
+        if (cfg.secrets.contains(env_var) && !cfg.secrets[env_var].empty()) continue;
+        if (const char* raw = std::getenv(env_var); raw && *raw) cfg.secrets[env_var] = raw;
+    }
+    cfg.rebuild_secret_values();
+}
+
+void seed_trusted_workspace_secrets(Settings& cfg) {
+    if (!cfg.data.contains("trusted_workspaces") || !cfg.data["trusted_workspaces"].is_array())
+        return;
+    for (const auto& entry : cfg.data["trusted_workspaces"]) {
+        if (!entry.is_string()) continue;
+        fs::path ws_root(entry.get<std::string>());
+        if (!ws_root.is_absolute()) continue;
+        std::error_code ec;
+        if (!fs::is_directory(ws_root, ec) || ec) continue;
+        try {
+            Paths p;
+            p.home = cfg.paths.home;
+            p.root = fs::canonical(ws_root, ec);
+            if (ec) continue;
+            Settings ws_cfg(std::move(p));
+            for (const auto& [k, v] : ws_cfg.secrets) {
+                if (!v.empty() && (!cfg.secrets.contains(k) || cfg.secrets[k].empty()))
+                    cfg.secrets[k] = v;
+            }
+        } catch (const std::exception&) {
+        }
+    }
+}
+
 struct DiscoveryCache {
+    std::mutex scan_mu;
     std::mutex mu;
     Clock::time_point updated{};
     Json rows = Json::array();
 
     Json get(const Paths& paths, int ttl_ms = 500) {
-        std::lock_guard lock(mu);
-        auto now = Clock::now();
-        if (updated == Clock::time_point{} ||
-            now - updated >= std::chrono::milliseconds(ttl_ms)) {
-            rows = discover(paths);
-            updated = now;
+        {
+            std::lock_guard lock(mu);
+            auto now = Clock::now();
+            if (updated != Clock::time_point{} &&
+                now - updated < std::chrono::milliseconds(ttl_ms)) {
+                return rows;
+            }
         }
+        std::lock_guard scan_lock(scan_mu);
+        {
+            std::lock_guard lock(mu);
+            auto now = Clock::now();
+            if (updated != Clock::time_point{} &&
+                now - updated < std::chrono::milliseconds(ttl_ms)) {
+                return rows;
+            }
+        }
+        auto fresh = discover(paths);
+        auto now = Clock::now();
+        std::lock_guard lock(mu);
+        rows = std::move(fresh);
+        updated = now;
         return rows;
     }
 };
@@ -111,7 +165,7 @@ void write_bounded(int fd, std::string_view data, int timeout_ms = 500) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     size_t sent = 0;
     while (sent < data.size()) {
-        if (interrupted) throw Cancelled("interrupted");
+        if (interrupted || terminating) throw Cancelled("interrupted");
         auto n = ::write(fd, data.data() + sent, data.size() - sent);
         if (n > 0) {
             sent += static_cast<size_t>(n);
@@ -135,32 +189,48 @@ void write_bounded(int fd, std::string_view data, int timeout_ms = 500) {
     }
 }
 
-bool stream_events(const Paths& paths, DiscoveryCache& cache, httplib::DataSink& sink) {
+bool stream_events(const Settings& cfg, DiscoveryCache& cache, httplib::DataSink& sink) {
     std::map<std::string, Subscription> peers;
+    std::map<std::string, PeerBackoff> backoff;
     auto refresh = Clock::time_point{};
     auto heartbeat = Clock::time_point{};
     const auto end = Clock::now() + std::chrono::seconds(300);
     try {
         if (!sink.write(": connected\n\n", 13)) return false;
-        while (!interrupted && Clock::now() < end) {
-            if (Clock::now() >= refresh) {
+        while (!interrupted && !terminating && Clock::now() < end) {
+            const auto now = Clock::now();
+            if (now >= refresh) {
                 try {
-                    auto rows = cache.get(paths);
+                    auto rows = cache.get(cfg.paths);
+                    std::set<std::string> live_ids;
                     for (auto& row : rows) {
                         auto id = row.value("corps_id", "");
                         if (!row.at("online")) {
                             peers.erase(id);
+                            backoff.erase(id);
                             continue;
                         }
+                        live_ids.insert(id);
                         if (peers.contains(id)) continue;
+                        if (auto bo = backoff.find(id);
+                            bo != backoff.end() && Clock::now() < bo->second.retry_after)
+                            continue;
                         try {
-                            auto sock = connect_socket(row.at("socket").get<std::string>());
-                            write_bounded(sock.get(), "{\"op\":\"subscribe\"}\n");
+                            auto sock =
+                                connect_socket(row.at("socket").get<std::string>(), nullptr, 200);
+                            write_bounded(sock.get(), "{\"op\":\"subscribe\"}\n", 200);
                             peers.emplace(id, Subscription{std::move(sock), {}});
+                            backoff.erase(id);
                         } catch (const std::exception&) {
+                            if (interrupted || terminating) break;
+                            auto& b = backoff[id];
+                            b.retry_after = Clock::now() + std::chrono::milliseconds(b.delay_ms);
+                            b.delay_ms = std::min(b.delay_ms * 2, 5000);
                             continue;
                         }
                     }
+                    std::erase_if(peers, [&](const auto& kv) { return !live_ids.contains(kv.first); });
+                    std::erase_if(backoff, [&](const auto& kv) { return !live_ids.contains(kv.first); });
                 } catch (const std::exception&) {
                     // Keep SSE stream alive across transient discovery I/O errors.
                 }
@@ -173,6 +243,7 @@ bool stream_events(const Paths& paths, DiscoveryCache& cache, httplib::DataSink&
                         if (msg.empty()) break;
                         auto payload = Json::parse(msg);
                         payload["corps_id"] = it->first;
+                        cfg.scrub(payload);
                         auto out = "data: " + dump(payload) + "\n\n";
                         if (!sink.write(out.data(), out.size())) return false;
                     }
@@ -205,6 +276,8 @@ bool stream_events(const Paths& paths, DiscoveryCache& cache, httplib::DataSink&
 } // namespace
 
 int web(Settings cfg, Options options, const fs::path& program) {
+    seed_trusted_workspace_secrets(cfg);
+    seed_common_env_secrets(cfg);
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(32); };
     server.set_payload_max_length(128 * 1024);
@@ -260,9 +333,13 @@ int web(Settings cfg, Options options, const fs::path& program) {
     server.Get("/style.css", [](const Req&, Res& res) {
         res.set_content(assets::css, "text/css; charset=utf-8");
     });
+    auto scrubbed_reply = [&](Res& res, Json data, int status = 200) {
+        cfg.scrub(data);
+        reply(res, std::move(data), status);
+    };
     server.Get("/api/corps", [&](const Req&, Res& res) {
         try {
-            reply(res, {{"root", cfg.paths.root.string()}, {"corps", discover(cfg.paths)}});
+            scrubbed_reply(res, {{"root", cfg.paths.root.string()}, {"corps", discover(cfg.paths)}});
         } catch (const std::exception& e) {
             reply(res, {{"error", cfg.clean(e.what())}}, 409);
         }
@@ -283,7 +360,7 @@ int web(Settings cfg, Options options, const fs::path& program) {
         res.set_chunked_content_provider(
             "text/event-stream",
             [&, release](size_t, httplib::DataSink& sink) {
-                return stream_events(cfg.paths, sse_discovery_cache, sink);
+                return stream_events(cfg, sse_discovery_cache, sink);
             },
             [release](bool) { release(); });
     });
@@ -341,7 +418,7 @@ int web(Settings cfg, Options options, const fs::path& program) {
                         auto row = find_corps(cfg.paths, id);
                         if (row.value("online", false)) {
                             enqueue_reap(child_guard.release());
-                            reply(res, row);
+                            scrubbed_reply(res, std::move(row));
                             return;
                         }
                     } catch (const std::exception&) {
@@ -360,32 +437,37 @@ int web(Settings cfg, Options options, const fs::path& program) {
             if (name == "journal") {
                 auto p = Paths::from_space(cfg.paths.home, sock.parent_path().parent_path(),
                                            row.value("root", std::string{}));
-                reply(res, {{"changes", journal_view(p, id, 50)}});
+                scrubbed_reply(res, {{"changes", journal_view(p, id, 50)}});
                 return;
             }
             if (name == "board") {
                 auto entries = lines(sock.parent_path().parent_path() / "blackboard.jsonl");
                 if (entries.size() > 50) entries.erase(entries.begin(), entries.end() - 50);
-                reply(res, {{"entries", entries}});
+                scrubbed_reply(res, {{"entries", entries}});
                 return;
             }
             if (!row.at("online")) {
                 if (name == "tail_turns") {
                     auto path = sock.parent_path().parent_path() / "sessions" / (id + ".jsonl");
                     int limit = std::clamp(op.value("limit", 5), 1, 50);
-                    reply(res, {{"turns", tail_turns(lines(path, LineLock::Session), limit)}});
+                    scrubbed_reply(res, {{"turns", tail_turns(lines(path, LineLock::Session), limit)}});
                     return;
                 }
                 throw Error("corps offline");
             }
             if (name == "subscribe") throw Error("use /api/events");
+            static const std::set<std::string> kAllowedOps = {
+                "snapshot",      "tail_turns",       "changes",  "switch_model",
+                "set_reasoning", "resolve_approval", "send_msg", "control",
+            };
+            if (!kAllowedOps.contains(name)) throw Error("unsupported control operation: " + name);
             if (name == "send_msg") {
                 op["from"] = "operator";
                 op["sender_kind"] = "operator";
             }
             // The name can be reassigned between discovery and the socket call.
             op["target_session_id"] = row.value("session_id", "");
-            reply(res, rpc(sock, op));
+            scrubbed_reply(res, rpc(sock, op));
         } catch (const std::exception& e) {
             reply(res, {{"error", cfg.clean(e.what())}}, 409);
         }
@@ -417,34 +499,6 @@ int web(Settings cfg, Options options, const fs::path& program) {
 }
 
 namespace {
-struct OverviewRevision {
-    std::mutex mu;
-    std::string last_fingerprint;
-    uint64_t revision = 1;
-
-    uint64_t advance(const std::string& fingerprint) {
-        std::lock_guard lock(mu);
-        if (last_fingerprint.empty()) {
-            last_fingerprint = fingerprint;
-        } else if (fingerprint != last_fingerprint) {
-            last_fingerprint = fingerprint;
-            ++revision;
-        }
-        return revision;
-    }
-
-    uint64_t bump() {
-        std::lock_guard lock(mu);
-        ++revision;
-        return revision;
-    }
-
-    uint64_t current() {
-        std::lock_guard lock(mu);
-        return revision;
-    }
-};
-
 std::string overview_fingerprint(const Json& corps, const Json& swarms, size_t omitted) {
     // A repaired row may have the same revision and timestamp. Hash the records without
     // assuming field types or keeping the unsanitized contents in the revision tracker.
@@ -462,29 +516,68 @@ struct OverviewDiscoveryCache {
     struct Entry {
         Json corps = Json::array();
         Json swarms = Json::array();
+        size_t omitted = 0;
         uint64_t revision = 1;
+        int64_t generated_ms = 0;
     };
+    std::mutex scan_mu;
     std::mutex mu;
     Clock::time_point updated{};
+    std::string last_fingerprint;
+    uint64_t revision = 1;
+    uint64_t invalid_gen = 0;
     Entry cached;
 
-    Entry get(const Paths& paths, OverviewRevision& rev, int ttl_ms = 400) {
-        std::lock_guard lock(mu);
-        auto now = Clock::now();
-        if (updated == Clock::time_point{} ||
-            now - updated >= std::chrono::milliseconds(ttl_ms)) {
-            size_t omitted = 0;
-            cached.corps = discover(paths, true, /*reap=*/false, &omitted);
-            cached.swarms = discover_swarms(paths, true, /*reap=*/false, &omitted);
-            cached.revision = rev.advance(overview_fingerprint(cached.corps, cached.swarms, omitted));
-            updated = now;
+    Entry scan_or_get(int ttl_ms,
+                      const std::function<void(Json&, Json&, size_t&)>& do_discover) {
+        if (ttl_ms > 0) {
+            std::lock_guard lock(mu);
+            auto now = Clock::now();
+            if (updated != Clock::time_point{} &&
+                now - updated < std::chrono::milliseconds(ttl_ms)) {
+                return cached;
+            }
         }
+        std::lock_guard scan_lock(scan_mu);
+        uint64_t start_invalid = 0;
+        {
+            std::lock_guard lock(mu);
+            auto now = Clock::now();
+            if (ttl_ms > 0 && updated != Clock::time_point{} &&
+                now - updated < std::chrono::milliseconds(ttl_ms)) {
+                return cached;
+            }
+            start_invalid = invalid_gen;
+        }
+        Json corps = Json::array();
+        Json swarms = Json::array();
+        size_t omitted = 0;
+        do_discover(corps, swarms, omitted);
+        const auto fp = overview_fingerprint(corps, swarms, omitted);
+        const auto ts = now_ms();
+        const auto finished = Clock::now();
+
+        std::lock_guard lock(mu);
+        if (last_fingerprint.empty()) {
+            last_fingerprint = fp;
+        } else if (fp != last_fingerprint) {
+            last_fingerprint = fp;
+            ++revision;
+        }
+        cached = Entry{std::move(corps), std::move(swarms), omitted, revision, ts};
+        updated = (invalid_gen == start_invalid) ? finished : Clock::time_point{};
         return cached;
     }
 
     void invalidate() {
         std::lock_guard lock(mu);
+        ++invalid_gen;
         updated = Clock::time_point{};
+    }
+
+    uint64_t current_revision() {
+        std::lock_guard lock(mu);
+        return revision;
     }
 };
 
@@ -591,12 +684,16 @@ Json sanitize_corps_public(const Json& row, const Settings& cfg, size_t& active_
     return out;
 }
 
-Json build_overview_snapshot(const Settings& cfg, OverviewRevision& rev) {
+Json build_overview_snapshot(const Settings& cfg, OverviewDiscoveryCache& cache) {
     // Strict zero-disk-write discovery across all workspaces.
-    size_t omitted = 0;
-    auto corps_rows = discover(cfg.paths, true, /*reap=*/false, &omitted);
-    auto swarm_rows = discover_swarms(cfg.paths, true, /*reap=*/false, &omitted);
-    const auto revision = rev.advance(overview_fingerprint(corps_rows, swarm_rows, omitted));
+    auto snap = cache.scan_or_get(/*ttl_ms=*/0, [&](Json& corps_out, Json& swarms_out, size_t& omitted) {
+        corps_out = discover(cfg.paths, true, /*reap=*/false, &omitted);
+        swarms_out = discover_swarms(cfg.paths, true, /*reap=*/false, &omitted);
+    });
+    const auto& corps_rows = snap.corps;
+    const auto& swarm_rows = snap.swarms;
+    size_t omitted = snap.omitted;
+    const auto revision = snap.revision;
 
     // Count only rows that can be displayed. Compare original roots before redaction.
     Json corps = Json::array();
@@ -668,7 +765,7 @@ Json build_overview_snapshot(const Settings& cfg, OverviewRevision& rev) {
     }
     const size_t active_swarms = running_swarms + open_swarms;
 
-    Json out = {{"generated_ms", now_ms()},
+    Json out = {{"generated_ms", snap.generated_ms},
                 {"revision", revision},
                 {"summary",
                  {{"omitted_records", omitted},
@@ -694,15 +791,23 @@ Json build_overview_snapshot(const Settings& cfg, OverviewRevision& rev) {
     return out;
 }
 
-bool stream_overview_events(const Paths& paths, OverviewDiscoveryCache& cache, OverviewRevision& rev,
+bool stream_overview_events(const Paths& paths, OverviewDiscoveryCache& cache,
                             httplib::DataSink& sink) {
     std::map<std::string, Subscription> peers;
+    std::map<std::string, PeerBackoff> backoff;
     auto refresh_at = Clock::time_point{};
     auto heartbeat_at = Clock::time_point{};
     auto last_push_at = Clock::time_point{};
     uint64_t last_sent_rev = 0;
     bool pending_uds_push = false;
     const auto end = Clock::now() + std::chrono::seconds(300);
+
+    auto scan = [&](int ttl_ms) {
+        return cache.scan_or_get(ttl_ms, [&](Json& corps_out, Json& swarms_out, size_t& omitted) {
+            corps_out = discover(paths, true, /*reap=*/false, &omitted);
+            swarms_out = discover_swarms(paths, true, /*reap=*/false, &omitted);
+        });
+    };
 
     auto sync_peers = [&](const Json& rows, const char* prefix, const char* id_key) {
         std::set<std::string> live_keys;
@@ -714,11 +819,19 @@ bool stream_overview_events(const Paths& paths, OverviewDiscoveryCache& cache, O
             const std::string key = std::string(prefix) + id;
             live_keys.insert(key);
             if (peers.contains(key)) continue;
+            if (auto bo = backoff.find(key);
+                bo != backoff.end() && Clock::now() < bo->second.retry_after)
+                continue;
             try {
-                auto sock = connect_socket(sock_path);
-                write_bounded(sock.get(), "{\"op\":\"subscribe\"}\n");
+                auto sock = connect_socket(sock_path, nullptr, 200);
+                write_bounded(sock.get(), "{\"op\":\"subscribe\"}\n", 200);
                 peers.emplace(key, Subscription{std::move(sock), {}});
+                backoff.erase(key);
             } catch (const std::exception&) {
+                if (interrupted || terminating) break;
+                auto& b = backoff[key];
+                b.retry_after = Clock::now() + std::chrono::milliseconds(b.delay_ms);
+                b.delay_ms = std::min(b.delay_ms * 2, 5000);
                 continue;
             }
         }
@@ -728,26 +841,32 @@ bool stream_overview_events(const Paths& paths, OverviewDiscoveryCache& cache, O
             else
                 ++it;
         }
+        for (auto it = backoff.begin(); it != backoff.end();) {
+            if (it->first.starts_with(prefix) && !live_keys.contains(it->first))
+                it = backoff.erase(it);
+            else
+                ++it;
+        }
     };
 
     try {
         if (!sink.write(": connected\n\n", 13)) return false;
         try {
-            auto initial = cache.get(paths, rev, 400);
+            auto initial = scan(400);
             last_sent_rev = initial.revision;
             sync_peers(initial.corps, "corps:", "corps_id");
             sync_peers(initial.swarms, "swarm:", "session_id");
             refresh_at = Clock::now() + std::chrono::milliseconds(400);
         } catch (const std::exception&) {
-            last_sent_rev = rev.current();
+            last_sent_rev = cache.current_revision();
             refresh_at = Clock::now() + std::chrono::milliseconds(400);
         }
 
-        while (!interrupted && Clock::now() < end) {
+        while (!interrupted && !terminating && Clock::now() < end) {
             const auto now = Clock::now();
             if (now >= refresh_at) {
                 try {
-                    auto snap = cache.get(paths, rev, 400);
+                    auto snap = scan(400);
                     sync_peers(snap.corps, "corps:", "corps_id");
                     sync_peers(snap.swarms, "swarm:", "session_id");
                     if (snap.revision != last_sent_rev) {
@@ -792,11 +911,20 @@ bool stream_overview_events(const Paths& paths, OverviewDiscoveryCache& cache, O
                                      Clock::now() - last_push_at >= std::chrono::milliseconds(100))) {
                 pending_uds_push = false;
                 cache.invalidate();
-                const uint64_t next_rev = rev.bump();
-                last_sent_rev = next_rev;
+                uint64_t push_rev = last_sent_rev;
+                try {
+                    auto snap = scan(0);
+                    sync_peers(snap.corps, "corps:", "corps_id");
+                    sync_peers(snap.swarms, "swarm:", "session_id");
+                    push_rev = snap.revision;
+                    last_sent_rev = snap.revision;
+                    refresh_at = Clock::now() + std::chrono::milliseconds(400);
+                } catch (const std::exception&) {
+                    push_rev = cache.current_revision();
+                }
                 last_push_at = Clock::now();
                 Json payload = {{"type", "overview_update"},
-                                {"revision", next_rev},
+                                {"revision", push_rev},
                                 {"ts_ms", now_ms()}};
                 auto out = "data: " + dump(payload) + "\n\n";
                 if (!sink.write(out.data(), out.size())) return false;
@@ -827,13 +955,9 @@ bool stream_overview_events(const Paths& paths, OverviewDiscoveryCache& cache, O
 } // namespace
 
 int web_overview(Settings cfg, Options options) {
-    // Also scrub common env API keys even when launched without configured providers.
-    for (const char* env_var : {"KILNCODE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
-                                "ANTHROPIC_AUTH_TOKEN"}) {
-        if (cfg.secrets.contains(env_var)) continue;
-        if (const char* raw = std::getenv(env_var); raw && *raw) cfg.secrets[env_var] = raw;
-    }
-    cfg.rebuild_secret_values();
+    // Also scrub env secrets from trusted workspaces and common env API keys.
+    seed_trusted_workspace_secrets(cfg);
+    seed_common_env_secrets(cfg);
 
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(32); };
@@ -848,8 +972,7 @@ int web_overview(Settings cfg, Options options) {
     const auto address = host + ":" + std::to_string(port);
     const auto token = sha256(new_id() + new_id() + new_id() + new_id());
     std::atomic<int> active_sse{0};
-    OverviewRevision overview_rev;
-    OverviewDiscoveryCache sse_cache;
+    OverviewDiscoveryCache overview_cache;
 
     using Req = httplib::Request;
     using Res = httplib::Response;
@@ -895,7 +1018,7 @@ int web_overview(Settings cfg, Options options) {
     });
     server.Get("/api/overview", [&](const Req&, Res& res) {
         try {
-            reply(res, build_overview_snapshot(cfg, overview_rev));
+            reply(res, build_overview_snapshot(cfg, overview_cache));
         } catch (const std::exception& e) {
             reply(res, {{"error", cfg.clean(e.what())}}, 409);
         }
@@ -916,7 +1039,7 @@ int web_overview(Settings cfg, Options options) {
         res.set_chunked_content_provider(
             "text/event-stream",
             [&, release](size_t, httplib::DataSink& sink) {
-                return stream_overview_events(cfg.paths, sse_cache, overview_rev, sink);
+                return stream_overview_events(cfg.paths, overview_cache, sink);
             },
             [release](bool) { release(); });
     });

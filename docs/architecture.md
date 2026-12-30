@@ -140,7 +140,7 @@ ctest --test-dir build --output-on-failure --no-tests=error
 python3 tests/dashboard.py build/kilncode
 ```
 
-最后一项需要 Node.js、Playwright 和 Chromium。可用 `CHROMIUM_BIN` 指向系统 Chromium；macOS 未设置时会自动探测系统 Chrome / Chromium / Edge。测试不使用个人密钥。离线构建可通过 `FETCHCONTENT_SOURCE_DIR_FTXUI`、`FETCHCONTENT_SOURCE_DIR_HTTPLIB` 和 `FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON`（或 `-DJSON_INCLUDE_DIR=...`）提供与 [CMakeLists.txt](../CMakeLists.txt) 一致的源码目录。
+最后一项需要 Node.js、Playwright 和 Chromium。可用 `CHROMIUM_BIN` 指向系统 Chromium；macOS 未设置时会自动探测系统 Chrome / Chromium / Edge。测试不使用个人密钥。离线构建可通过 `FETCHCONTENT_SOURCE_DIR_FTXUI`、`FETCHCONTENT_SOURCE_DIR_HTTPLIB`、`FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON`（或 `-DJSON_INCLUDE_DIR=...`）和 `FETCHCONTENT_SOURCE_DIR_LIBYAML` 提供与 [CMakeLists.txt](../CMakeLists.txt) 一致的源码目录。
 
 | 套件 | 主要验证内容 |
 | --- | --- |

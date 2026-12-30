@@ -19,7 +19,7 @@ bool operator_message(const Json& message);
 std::string enqueue(const fs::path& run, const std::string& to, const Json& message);
 Json notify_peer(const Paths& paths, const std::string& to, const Json& message, const Pump& pump);
 Json rpc(const fs::path& path, const Json& request, int timeout = 2500, const Pump& pump = {});
-Fd connect_socket(const fs::path& path, bool* in_progress = nullptr);
+Fd connect_socket(const fs::path& path, bool* in_progress = nullptr, int timeout_ms = 2500);
 void nonblocking(int fd);
 FrameStatus read_frame_ex(int fd, std::string& bytes, std::string& out);
 std::string read_frame(int fd, std::string& bytes, bool* eof = nullptr);

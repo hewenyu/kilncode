@@ -199,6 +199,54 @@ async function authChannelAndHygiene(browser, target) {
       inFlight: 1, count: "3", matches: 1, cleared: true, visible: true,
       waves: true, omitted: true, stale: true,
     });
+
+    // F-68: An SSE overview_update arriving while a GET /api/overview is in flight
+    // must queue a follow-up refresh in .finally() instead of being dropped.
+    const queued = await authed.evaluate(async () => {
+      const base = lastData;
+      const baseRev = Number(base.revision || 0) + 200;
+      let releaseFirst;
+      let fetchCalls = 0;
+      window.fetch = async () => {
+        const n = ++fetchCalls;
+        if (n === 1) {
+          await new Promise(resolve => { releaseFirst = resolve; });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ...base,
+              revision: baseRev + 1,
+              generated_ms: base.generated_ms + 1000,
+              summary: {...base.summary, active_swarms: 4},
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...base,
+            revision: baseRev + 2,
+            generated_ms: base.generated_ms + 2000,
+            summary: {...base.summary, active_swarms: 9},
+          }),
+        };
+      };
+      const first = refresh();
+      // Simulate SSE overview_update push arriving mid-GET.
+      handleEvent({type: "overview_update", revision: baseRev + 2, ts_ms: Date.now()});
+      await new Promise(r => setTimeout(r, 180));
+      releaseFirst();
+      await first;
+      await new Promise(r => setTimeout(r, 50));
+      if (refreshPending) await refreshPending;
+      return {
+        fetchCalls,
+        activeSwarms: document.querySelector("#count-active-swarms").textContent,
+      };
+    });
+    assert.deepEqual(queued, {fetchCalls: 2, activeSwarms: "9"});
   } finally {
     await ctx.close();
   }

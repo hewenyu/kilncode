@@ -416,6 +416,64 @@ class Overview(CLI):
         self.assertEqual(before_disk, tree_fingerprint(self.home),
                          "overview discovery/SSE with reap=false must perform strictly zero disk writes")
 
+    def test_uds_update_advances_revision_once_without_double_increment(self):
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+        self.window("rev-corps")
+        _, addr, tok = self.start_overview()
+
+        stream = self.req(addr, tok, "GET", "/api/overview/events", stream=True)
+        self.assertEqual(stream.readline(), b": connected\n")
+        _, initial = self.req(addr, tok, "GET", "/api/overview")
+        rev0 = initial["revision"]
+
+        self.rpc("rev-corps", "control", action="pause")
+        ev = None
+        for _ in range(120):
+            line = stream.readline()
+            if line.startswith(b"data: "):
+                parsed = json.loads(line[6:].decode("utf-8"))
+                if parsed.get("type") == "overview_update":
+                    ev = parsed
+                    break
+        self.assertIsNotNone(ev, "expected SSE overview_update after pause")
+        self.assertGreater(ev["revision"], rev0)
+
+        # Follow-up GETs with unchanged state must keep the exact same revision (no bump double-increment).
+        _, after1 = self.req(addr, tok, "GET", "/api/overview")
+        _, after2 = self.req(addr, tok, "GET", "/api/overview")
+        self.assertEqual(after1["revision"], ev["revision"])
+        self.assertEqual(after2["revision"], ev["revision"])
+        self.assertEqual(after1["corps"][0]["status"], "paused")
+
+    def test_trusted_workspace_custom_env_secret_is_redacted(self):
+        trusted_repo = self.base / "trusted-secret-repo"
+        trusted_repo.mkdir()
+        (trusted_repo / ".kilncode").mkdir()
+        custom_secret = "sk-trusted-ws-secret-445566"
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["trusted_workspaces"] = [str(trusted_repo.resolve())]
+        self.config(cfg)
+        (trusted_repo / ".kilncode" / "config.yaml").write_text(
+            "profiles:\n"
+            "  trusted_custom:\n"
+            "    protocol: openai_responses\n"
+            "    model: custom-m\n"
+            f"    base_url: {self.env['KILNCODE_BASE_URL']}\n"
+            "    api_key_env: CUSTOM_TRUSTED_OVERVIEW_KEY\n",
+            encoding="utf-8",
+        )
+        self.cli("board", "open", "--repo", str(trusted_repo), "--name", "secret-board",
+                 "--task", "secret payload " + custom_secret, "--json")
+
+        _, addr, tok = self.start_overview(
+            cwd=self.root,
+            extra_env={"CUSTOM_TRUSTED_OVERVIEW_KEY": custom_secret},
+        )
+        _, data = self.req(addr, tok, "GET", "/api/overview")
+        raw = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn(custom_secret, raw)
+        self.assertIn("[REDACTED]", raw)
+
 
 if __name__ == "__main__":
     unittest.main()

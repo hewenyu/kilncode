@@ -140,6 +140,7 @@ let lastRevision = -1;
 let lastGeneratedMs = 0;
 let lastRenderedSig = "";
 let refreshPending = null;
+let refreshQueued = false;
 let lastReceived = 0;
 let filterMode = "all";
 let activeOnly = false;
@@ -202,6 +203,7 @@ function stopAuth(fromBroadcast = false) {
     clearTimeout(refreshDebounceTimer);
     refreshDebounceTimer = null;
   }
+  refreshQueued = false;
   updateConnectionBadge();
   showBanner("连接凭据已失效，请重新打开终端中显示的完整只读总览地址。");
   if (!fromBroadcast && sseChannel && token && tokenHash) {
@@ -214,7 +216,7 @@ function scheduleRefresh(delay = 120) {
   clearTimeout(refreshDebounceTimer);
   refreshDebounceTimer = setTimeout(() => {
     refreshDebounceTimer = null;
-    refresh();
+    refresh(true);
   }, delay);
 }
 
@@ -865,8 +867,12 @@ async function fetchOverview() {
   return json;
 }
 
-function refresh() {
-  if (authFailed || refreshPending) return refreshPending;
+function refresh(queue = false) {
+  if (authFailed) return null;
+  if (refreshPending) {
+    if (queue) refreshQueued = true;
+    return refreshPending;
+  }
   const before = lastData;
   refreshPending = fetchOverview().then(raw => {
     if (!authFailed) applyOverview(raw);
@@ -877,6 +883,10 @@ function refresh() {
     showBanner(err.message || "无法连接本机只读总览服务");
   }).finally(() => {
     refreshPending = null;
+    if (refreshQueued && !authFailed) {
+      refreshQueued = false;
+      refresh();
+    }
   });
   return refreshPending;
 }
@@ -969,7 +979,7 @@ document.addEventListener("click", (ev) => {
   const btn = ev.target.closest("button");
   if (!btn) return;
   if (btn.dataset.action === "refresh") {
-    refresh();
+    refresh(true);
     return;
   }
   if (btn.dataset.filter) {

@@ -204,10 +204,13 @@ struct Stream {
     void process_line(std::string_view line) {
         if (line.empty()) {
             dispatch();
+        } else if (line.starts_with(':')) {
+            last_data_at = SteadyClock::now();
         } else if (line.starts_with("event:")) {
             line.remove_prefix(6);
             if (line.starts_with(' ')) line.remove_prefix(1);
             event_type = std::string(line);
+            last_data_at = SteadyClock::now();
         } else if (line.starts_with("data:")) {
             line.remove_prefix(5);
             if (line.starts_with(' ')) line.remove_prefix(1);
@@ -361,8 +364,9 @@ struct Headers {
     }
 };
 
-void drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc,
-                 const std::function<bool()>& stalled = {}) {
+bool drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc,
+                 const std::function<bool()>& stalled = {},
+                 const std::function<bool()>& done = {}) {
     std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi(curl_multi_init(),
                                                                 curl_multi_cleanup);
     if (!multi || curl_multi_add_handle(multi.get(), curl) != CURLM_OK)
@@ -375,9 +379,11 @@ void drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc
     int running = 1;
     while (running && !interrupted) {
         if (pump) pump();
+        if (done && done()) return true;
         if (stalled && stalled()) throw TransportError("SSE stream stalled without data events");
         if (curl_multi_perform(multi.get(), &running) != CURLM_OK)
             throw TransportError("curl multi transfer failed");
+        if (running && done && done()) return true;
         if (running && curl_multi_poll(multi.get(), nullptr, 0, 60, nullptr) != CURLM_OK)
             throw TransportError("curl multi poll failed");
     }
@@ -386,6 +392,7 @@ void drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc
     auto msg = curl_multi_info_read(multi.get(), &remaining);
     if (!msg || msg->msg != CURLMSG_DONE) throw TransportError("missing HTTP completion");
     out_rc = msg->data.result;
+    return false;
 }
 } // namespace
 
@@ -461,7 +468,8 @@ Json http_get_json(const std::string& url,
 }
 
 void post(const TransportOptions& config, const Json& body,
-          const std::function<void(const Json&, const std::string&)>& receive) {
+          const std::function<void(const Json&, const std::string&)>& receive,
+          const std::function<bool()>& done) {
     ensure_curl_init();
     auto url = endpoint(config);
     auto has_bad_secret_char = [](std::string_view s) {
@@ -503,9 +511,10 @@ void post(const TransportOptions& config, const Json& body,
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
     CURLcode rc = CURLE_OK;
-    drive_multi(curl, config.pump, rc, [&] {
-        return SteadyClock::now() - stream.last_data_at > std::chrono::seconds(180);
-    });
+    const bool stopped_early = drive_multi(
+        curl, config.pump, rc,
+        [&] { return SteadyClock::now() - stream.last_data_at > std::chrono::seconds(180); },
+        done);
     if (stream.failure) {
         try {
             std::rethrow_exception(stream.failure);
@@ -529,7 +538,7 @@ void post(const TransportOptions& config, const Json& body,
     try {
         if (stream.plain) {
             receive(Json::parse(stream.buffer), "");
-        } else {
+        } else if (!stopped_early) {
             stream.flush_eof();
         }
     } catch (const Json::exception&) {

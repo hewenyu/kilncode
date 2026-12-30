@@ -685,6 +685,160 @@ class Protocols(CLI):
         self.config(cfg_prov)
         self.assertIn("invalid auth.provider", self.cli("models", code=1).stderr)
 
+    def test_sse_keepalive_comments_and_unclosed_terminal_stream_stops_cleanly(self):
+        import http.server, threading, time
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        seen_paths = []
+
+        class HangingSseHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                seen_paths.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+
+                def send_chunk(data: bytes):
+                    self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                    self.wfile.flush()
+
+                if self.path.endswith("/messages"):
+                    frames = [
+                        b": keepalive\n\n",
+                        b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}\n\n',
+                        b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+                        b": ping\n\n",
+                        b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anthropic-done"}}\n\n',
+                        b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+                        b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+                        b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+                    ]
+                else:
+                    frames = [
+                        b": keepalive\n\n",
+                        b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello "}\n\n',
+                        b": ping\n\n",
+                        b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hello world"}]}],"usage":{"input_tokens":4,"output_tokens":2}}}\n\n',
+                    ]
+                try:
+                    for frame in frames:
+                        send_chunk(frame)
+                    # Hold the stream open without sending the final 0-length chunk or EOF.
+                    release.wait(10.0)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HangingSseHandler)
+        t = threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(release.set)
+
+        cfg = profiles(f"http://127.0.0.1:{srv.server_port}")
+        self.config(cfg)
+
+        t0 = time.monotonic()
+        res_resp = self.cli("run", "--name", "hang_resp", "--commander", "fast", "hi")
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertEqual(res_resp.stdout, "hello world\n")
+        self.assertEqual(seen_paths, ["/v1/responses"])
+
+        t1 = time.monotonic()
+        res_anth = self.cli("run", "--name", "hang_anth", "--commander", "budget", "hi")
+        self.assertLess(time.monotonic() - t1, 5.0)
+        self.assertEqual(res_anth.stdout, "anthropic-done\n")
+        self.assertEqual(seen_paths, ["/v1/responses", "/v1/messages"])
+
+    def test_responses_terminal_output_completes_function_call_without_arguments_done(self):
+        # 1. Missing arguments.done / output_item.done completes cleanly when response.completed
+        #    carries the completed function_call item with arguments.
+        added = {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                     "name": "edit_file", "arguments": "", "status": "in_progress"},
+        }
+        delta = {
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "delta": '{"path":"term.txt","new_str":"from-terminal"}',
+        }
+        completed_with_call = {
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "edit_file",
+                    "arguments": '{"path":"term.txt","new_str":"from-terminal"}',
+                    "status": "completed",
+                }],
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            },
+        }
+        self.sequence(stream(added, delta, completed_with_call), answer(text="done-term"))
+        res = self.cli("run", "--name", "f14_ok", "write")
+        self.assertEqual(res.stdout, "done-term\n")
+        self.assertEqual((self.root / "term.txt").read_text(), "from-terminal")
+        self.assertEqual(sum(e["type"] == "upstream_retry" for e in self.events("f14_ok")), 0)
+
+        # 2. Terminal output with empty arguments or incomplete status still retries.
+        delta2 = {
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "delta": '{"path":"term2.txt","new_str":"after-retry"}',
+        }
+        completed_with_call2 = {
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "edit_file",
+                    "arguments": '{"path":"term2.txt","new_str":"after-retry"}',
+                    "status": "completed",
+                }],
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            },
+        }
+        completed_incomplete = {
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "edit_file",
+                    "arguments": "",
+                    "status": "completed",
+                }],
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            },
+        }
+        self.sequence(
+            stream(added, delta2, completed_incomplete),
+            stream(added, delta2, completed_with_call2),
+            answer(text="retried-ok"),
+        )
+        res2 = self.cli("run", "--name", "f14_retry", "write again")
+        self.assertEqual(res2.stdout, "retried-ok\n")
+        self.assertEqual((self.root / "term2.txt").read_text(), "after-retry")
+        self.assertEqual(sum(e["type"] == "upstream_retry" for e in self.events("f14_retry")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
