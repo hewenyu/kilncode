@@ -136,7 +136,7 @@ class Window:
             return head.decode(errors="replace")
 
     def send(self, line):
-        os.write(self.master, (line + "\n").encode())
+        os.write(self.master, (line + "\r").encode())
 
     def exit(self):
         if self.p.poll() is None:

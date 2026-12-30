@@ -72,8 +72,8 @@ class Activity(CLI):
         try:
             self.wait(lambda: len(self.api.requests) >= 4)
             frames = w.expect("等待 1 人", 3)
-            self.assertIn("正在思考", frames)
-            self.assertIn("负责 cases.py", frames)
+            self.assertIn("● main", frames)
+            self.assertIn("check tests", frames)
             self.assertNotIn("执行模型  ", frames)
 
             os.write(w.master, b"\024")

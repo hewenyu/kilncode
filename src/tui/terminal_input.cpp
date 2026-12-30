@@ -117,6 +117,18 @@ size_t following(std::string_view s, size_t pos) {
     return pos;
 }
 
+size_t word_prev(const std::string& s, size_t pos) {
+    while (pos > 0 && std::isspace(static_cast<unsigned char>(s[pos - 1]))) pos = previous(s, pos);
+    while (pos > 0 && !std::isspace(static_cast<unsigned char>(s[pos - 1]))) pos = previous(s, pos);
+    return pos;
+}
+
+size_t word_next(const std::string& s, size_t pos) {
+    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) pos = following(s, pos);
+    while (pos < s.size() && !std::isspace(static_cast<unsigned char>(s[pos]))) pos = following(s, pos);
+    return pos;
+}
+
 std::string lower(std::string text) {
     for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
@@ -154,7 +166,9 @@ std::string read_device_key() {
         key += ch;
         if (u != 27) continue;
         if (key.size() == 2) {
-            if (ch == '\r' || ch == '\n') break;
+            if (ch == '\r' || ch == '\n' || ch == 'b' || ch == 'B' || ch == 'f' || ch == 'F' ||
+                ch == 'd' || ch == 'D' || ch == '\177' || ch == '\b')
+                break;
             if (ch != '[' && ch != 'O') {
                 pending_byte = static_cast<unsigned char>(ch);
                 return "\033";
@@ -406,7 +420,7 @@ int Mentions::draw(std::vector<std::string>& rows, int available, int cols) cons
         --available;
     }
     int active = menu.rows(rows, std::max(1, available - 1), cols);
-    if (available > 1) rows.push_back("Enter/Tab 插入 · ↑↓ 选择 · ←→ 分类 · Esc 收起");
+    if (available > 1) rows.push_back("Enter/Tab 插入 · ↑↓ 选择 · Shift+Tab 分类 · Esc 收起");
     return active;
 }
 

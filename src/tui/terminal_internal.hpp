@@ -34,6 +34,8 @@ class RawInput {
 
 size_t previous(const std::string& s, size_t pos);
 size_t following(std::string_view s, size_t pos);
+size_t word_prev(const std::string& s, size_t pos);
+size_t word_next(const std::string& s, size_t pos);
 std::string footer(std::string text, int cols, const std::string& action);
 
 // Repaint only the rows belonging to this prompt. Leave transcript scrollback

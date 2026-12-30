@@ -1,5 +1,6 @@
 #pragma once
 #include "core/common.hpp"
+#include "core/telemetry.hpp"
 #include <memory>
 #include <deque>
 
@@ -53,6 +54,8 @@ class Terminal {
     void remember(Draft&& draft, const std::string& prompt);
     std::function<std::string()> status_;
     std::function<bool()> needs_key_;
+    std::function<TelemetrySnapshot()> telemetry_;
+    std::function<std::string()> mode_toggle_;
     std::vector<MenuItem> commands_;
 
   public:
@@ -81,6 +84,10 @@ class Terminal {
     bool take_queued(std::string& prompt);
     void set_status(std::function<std::string()> status) { status_ = std::move(status); }
     void set_onboarding(std::function<bool()> needs_key) { needs_key_ = std::move(needs_key); }
+    void set_telemetry(std::function<TelemetrySnapshot()> telemetry) {
+        telemetry_ = std::move(telemetry);
+    }
+    void set_mode_toggle(std::function<std::string()> toggle) { mode_toggle_ = std::move(toggle); }
     void set_commands(std::vector<MenuItem> commands) { commands_ = std::move(commands); }
     void clear_screen(const std::string& notice);
     void refresh_screen();

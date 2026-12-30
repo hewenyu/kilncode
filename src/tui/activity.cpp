@@ -1,66 +1,26 @@
 #include "tui/screen.hpp"
 #include "tui/app_ui.hpp"
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <sstream>
 
 namespace kilncode {
 namespace {
-std::string seconds(int64_t ms) {
-    auto s = std::max<int64_t>(0, ms / 1000);
-    return (s >= 60 ? std::to_string(s / 60) + "m " : "") + std::to_string(s % 60) + "s";
-}
-
 bool settled(const Json& row) {
     const auto& state = row.at("status");
     return state == "done" || state == "error" || state == "not_started" ||
            state == "interrupted" || state == "missing";
 }
 
-std::string member_line(const Json& row, int cols) {
-    const auto name = line(row.value("name", ""), std::clamp(cols / 5, 6, 18));
-    auto text = unit_phase(row) + "  " + name;
-    std::string time;
-    if (row.contains("started_ms"))
-        time = seconds(row.value("finished_ms", now_ms()) - row.at("started_ms").get<int64_t>());
-    std::string action, target;
-    if (!row.at("files").empty()) target = row.at("files").front();
-    std::string fixed = target.empty() ? line(row.value("task", ""), 28)
-                                       : "负责 " + line(target, 28);
-    if (row.at("files").size() > 1) fixed += " 等 " + std::to_string(row.at("files").size()) + " 项";
-    if (settled(row)) {
-        if (!row.at("changes").empty()) {
-            action = "已改";
-            target = row.at("changes").front();
-        } else if (row.at("status") == "error") target = row.value("summary", "");
-    } else {
-        target.clear();
-        auto tool = row.value("tool", "");
-        if (!tool.empty()) {
-            action = tool == "read_file" ? "读取" : tool == "edit_file" ? "编辑" :
-                     tool == "shell" ? "命令" : tool;
-            if (tool == "read_file" || tool == "edit_file") target = row.value("path", target);
-        } else if (row.at("status") == "thinking") {
-            action = "思考";
-            if (row.contains("recent_tools")) {
-                auto last = row.at("recent_tools").back().value("name", "");
-                if (last == "read_file" || last == "edit_file") {
-                    action += last == "read_file" ? " · 上次读取" : " · 上次编辑";
-                    target = row.value("path", target);
-                }
-            }
-        }
+std::vector<std::string> non_empty_lines(const std::string& text) {
+    std::vector<std::string> out;
+    std::istringstream input(text);
+    for (std::string part; std::getline(input, part);) {
+        auto cleaned = printable(part);
+        if (!trim(cleaned).empty()) out.push_back(std::move(cleaned));
     }
-    if (!settled(row)) {
-        action = fixed + (action.empty() ? "" : "  ·  " + action);
-    } else if (target.empty()) target = row.value("task", "");
-    text += std::string(std::max(2, std::min(28, cols / 3) - cells(text)), ' ') + action;
-    if (!target.empty()) text += (action.empty() ? "" : " ") + one_line(target, 300);
-    if (!time.empty() && cols >= 36) {
-        text = line(text, cols - cells(time) - 2);
-        text += std::string(std::max(1, cols - cells(text) - cells(time)), ' ') + time;
-    }
-    return line(text, cols);
+    return out;
 }
 } // namespace
 
@@ -69,6 +29,7 @@ void SessionScreen::begin_turn() {
     events_.clear();
     action_.clear();
     read_count_ = detail_top_ = 0;
+    dock_focus_ = -1;
 }
 
 void SessionScreen::end_turn() {
@@ -89,37 +50,27 @@ std::string SessionScreen::phase() const {
     return "正在思考";
 }
 
+void SessionScreen::record_thinking(int64_t ms) {
+    if (ms <= 0) return;
+    std::string dur = ms >= 1000 ? format_elapsed(ms) : "<1s";
+    if (events_.size() == 64) events_.pop_front();
+    events_.push_back("· 思考 " + dur);
+    read_count_ = 0;
+    std::cerr << "  · 思考 " << dur << " (ctrl+o 展开)\n";
+    dirty_ = true;
+}
+
 std::vector<std::string> SessionScreen::progress(const TerminalSize& size) const {
-    const auto& units = meta_.at("active_units");
-    std::vector<std::string> rows;
     const auto elapsed = elapsed_ms();
     if (elapsed < 0) return {"  ·  正在处理…"};
-    std::string status = "正在执行";
-    if (!units.empty()) {
-        auto waiting = std::count_if(units.begin(), units.end(), [](const auto& u) { return !settled(u); });
-        status = waiting ? "等待 " + std::to_string(waiting) + " 人" : "汇总结果";
-        // Keep a member's row stable until the entire wave settles. Reserve space
-        // for the transcript even on a short terminal.
-        int room = std::max(0, size.rows - 4);
-        if (room > int(units.size())) {
-            rows.push_back("第 " + std::to_string(meta_.value("wave", 0)) + " 波 · 计划 " +
-                           std::to_string(units.size()) + " 项  ·  " + unit_route(units.front()));
-            --room;
-        }
-        const bool compact = int(units.size()) > room;
-        for (const auto& unit : units) {
-            if (room <= 0) break;
-            if (compact && waiting && settled(unit)) continue;
-            rows.push_back(member_line(unit, size.cols));
-            --room;
-        }
-    } else if (!action_.empty() && size.rows > 3) {
-        rows.push_back("› " + action_);
-    } else if (action_.empty()) status = phase();
-    auto hint = " · Esc 中止";
-    auto text = "◷ " + status + " · " + seconds(elapsed) + hint;
-    if (cells(text) + 16 <= size.cols) text += " · Ctrl+T 详情";
-    rows.push_back(text);
+    const auto snap = telemetry();
+    std::vector<std::string> rows;
+    rows.push_back(pulse_line(size.cols, snap, false));
+    int dock_budget = std::clamp(size.rows - 3, 0, 8);
+    if (dock_budget >= 2) {
+        for (auto& r : dock_rows(size.cols, dock_budget, snap)) rows.push_back(std::move(r));
+    }
+    rows.push_back(mode_strip(size.cols, snap, false, false));
     return rows;
 }
 
@@ -137,7 +88,7 @@ void SessionScreen::finish_tool(const std::string& name, const std::string& targ
     auto info = one_line(name) + (target.empty() ? "" : "  " + one_line(target, 1024));
     auto timing = "  ·  " + std::to_string(duration) + " ms";
     auto outcome = ok ? "✓ " : status == "denied" ? "◇ 拒绝 " : "× ";
-    std::string error, output;
+    std::string output;
     if (name == "shell" || !ok) {
         auto first = body.find('\n');
         auto head = body.substr(0, first);
@@ -147,10 +98,6 @@ void SessionScreen::finish_tool(const std::string& name, const std::string& targ
         }
         output = printable(clip(code ? std::string_view(body).substr(first == body.npos ? body.size() : first + 1)
                                      : std::string_view(body), 4096));
-        if (!ok) {
-            auto first_line = trim(output);
-            error = line(first_line.substr(0, first_line.find('\n')), TerminalSize{}.cols - 6);
-        }
     }
     const bool wave = name == "spawn_unit" && !meta_.at("last_units").empty() &&
                       (ok || Json::parse(body, nullptr, false).contains("reports"));
@@ -178,9 +125,21 @@ void SessionScreen::finish_tool(const std::string& name, const std::string& targ
     } else {
         read_count_ = 0;
         if (!wave) {
-            std::cerr << "  " << outcome << line(info, std::max(18, TerminalSize{}.cols - cells(timing) - 4))
+            const int cols = TerminalSize{}.cols;
+            std::cerr << "  " << outcome << line(info, std::max(18, cols - cells(timing) - 4))
                       << timing << "\n";
-            if (!error.empty()) std::cerr << "    ↳ " << error << "\n";
+            if (!output.empty()) {
+                auto preview_lines = non_empty_lines(output);
+                const size_t shown = std::min<size_t>(preview_lines.size(), 3);
+                for (size_t i = 0; i < shown; ++i) {
+                    std::cerr << (i == 0 ? "    └ " : "      ")
+                              << line(preview_lines[i], std::max(16, cols - 6)) << "\n";
+                }
+                if (preview_lines.size() > shown) {
+                    std::cerr << "      … +" << (preview_lines.size() - shown)
+                              << " 行 (ctrl+o 展开)\n";
+                }
+            }
         }
     }
     dirty_ = true;
@@ -221,8 +180,16 @@ std::vector<std::string> SessionScreen::detail_rows(int cols) const {
     for (const auto* key : {"last_units", "active_units"}) {
         const auto& units = meta_.at(key);
         for (const auto& u : units) {
-            add("第 " + std::to_string(u.value("wave_index", 0)) + " 波  ·  " + unit_phase(u) +
-                "  " + u.value("name", "") + "  ·  " + unit_route(u));
+            std::string head = "第 " + std::to_string(u.value("wave_index", 0)) + " 波  ·  " +
+                               unit_phase(u) + "  " + u.value("name", "") + "  ·  " + unit_route(u);
+            int64_t tok = u.value("output_tokens", int64_t{0});
+            if (tok <= 0) tok = u.value("context_tokens", int64_t{0});
+            if (tok > 0) head += "  ·  ↓ " + format_tokens(tok) + " tokens";
+            double rate = u.value("tok_s", -1.0);
+            if (rate >= 0.5) head += "  ·  ~" + std::to_string(std::llround(rate)) + " tok/s";
+            int cpct = u.value("cache_pct", -1);
+            if (cpct >= 0) head += "  ·  缓存 " + std::to_string(cpct) + "%";
+            add(head);
             brief(u, "任务", "task");
             for (const auto& path : u.value("files", Json::array())) add("  范围  " + path.get<std::string>());
             if (u.contains("recent_tools")) {
