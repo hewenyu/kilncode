@@ -64,7 +64,6 @@ const tone = s => (["halted","interrupted","error"].includes(s) ? "error"
   : s === "idle" ? "idle" : ["offline","not_started","assigned"].includes(s) ? "" : "running");
 const status = c => !c.online && c.status !== "halted" ? "offline" : c.status;
 const chip = s => `<span class="state ${tone(s)}"><i class="dot"></i>${esc(labels[s] ?? s)}</span>`;
-const btn = (act, glyph, text, cls = "") => `<button data-action="${act}" class="btn ${cls}">${icon(glyph,15)}${text}</button>`;
 let root, corps = [], selected, scope = "all", section = "tail_turns", refreshSeq = 0;
 let frameId, feedKey, lastLogKey = "", activeDialog, activeToast, lastLog = null, lastFeed = "";
 let pollTimer = null, refreshDebounceTimer = null, authFailed = false, reviewCursor = 0;
@@ -177,7 +176,7 @@ function overview() {
         <span class="row"><span class="glyph">${icon("commander",20)}</span>
         <strong class="clip">${esc(c.corps_id)}</strong>${chip(status(c))}</span>
         <p>${esc(c.task || "等待第一条任务")}</p>
-        <span class="foot"><code>${esc(c.routing.commander.model || c.routing.commander.profile)}</code><span>活跃 ${runningCount(c)} · 改动 ${c.changes.length}</span></span>
+        <span class="foot"><code>${esc(c.routing?.commander?.model || c.routing?.commander?.profile || "尚未配置模型")}</code><span>活跃 ${runningCount(c)} · 改动 ${c.changes.length}</span></span>
       </button>`).join("")}</div>`;
   }
   setHTML($("#view"), out);
@@ -250,12 +249,12 @@ function waveMembers(c) {
 function graph(c) {
   const units = waveMembers(c);
   const n = units.length, cols = Math.min(n, 3);
-  const m = c.routing.commander;
+  const m = c.routing?.commander;
   const state = status(c);
   const leader = `<button class="node lead" data-action="inspect">
     <span class="glyph">${icon("commander",22)}</span>
     <span class="ntext"><b>${esc(c.corps_id)}</b>
-    <small>指挥官 · ${esc(m.model || m.profile)}${m.reasoning_level ? " / "+esc(m.reasoning_level):""}</small></span>
+    <small>指挥官 · ${esc(m?.model || m?.profile || "尚未配置模型")}${m?.reasoning_level ? " / "+esc(m.reasoning_level):""}</small></span>
     <i class="dot ${tone(state)}"></i></button>`;
   const children = n ? `<div class="children ${n > 3 ? "multi" : ""}" style="--count:${cols};--inset:calc(${50/cols}% - ${6-6/cols}px)">
     ${units.map((u,i) => `<button class="node ${tone(u.status)}" data-unit="${i}" title="${esc(u.task)}">
@@ -273,15 +272,21 @@ function graph(c) {
 function renderRoutes(c) {
   for (const role of ["commander","executor"]) {
     const title = role === "commander" ? "指挥官" : "执行者";
-    const route = c.routing[role], choices = c.candidates[role];
+    const route = c.routing?.[role], choices = c.candidates?.[role] || [];
+    const routeEl = $("#"+role);
+    if (!route) {
+      routeEl._routeSig = JSON.stringify({online: c.online, configured: false});
+      setHTML(routeEl, `<div class="row"><label>${title}</label><small>未配置</small></div>
+        <div class="model clip" title="尚未配置模型">尚未配置模型</div>`);
+      continue;
+    }
     const profile = choices.find(p => p.profile === route.profile);
-    const levels = profile?.levels ?? route.available_levels;
+    const levels = profile?.levels ?? route.available_levels ?? [];
     const authTag = route.auth_kind === "sprite_connector" ? "Sprite"
       : route.auth_kind === "none" ? "Local"
       : (route.auth_source || "Key");
     const option = (value, label, chosen) =>
       `<option value="${esc(value)}" ${chosen?"selected":""}>${esc(label)}</option>`;
-    const routeEl = $("#"+role);
     const routeSig = JSON.stringify({
       online: c.online,
       profile: route.profile,
@@ -306,8 +311,8 @@ function renderRoutes(c) {
         </div><div class="model clip" title="${esc(route.model)}">${esc(route.model)}</div>`);
     }
   }
-  const {used,limit,compact_ratio} = c.context;
-  const ratio = Math.round(used/limit*1000)/10 || 0, threshold = Math.round(compact_ratio*100);
+  const {used = 0, limit = 0, compact_ratio = 0.8} = c.context || {};
+  const ratio = limit > 0 ? (Math.round(used/limit*1000)/10 || 0) : 0, threshold = Math.round(compact_ratio*100);
   setHTML($("#ctx-box"), `<div class="heading"><h2>${icon("meter",18)}上下文用量</h2><code>${ratio}%</code></div>
     <div class="meter"><div class="value"><b>${fmt(used)}</b> / ${fmt(limit)} tokens</div>
     <div class="track" role="meter" aria-label="上下文用量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(ratio,100)}">
@@ -588,9 +593,9 @@ function inspect(c, index) {
   if (!c) return;
   const u = index != null ? waveMembers(c)[index] : c;
   if (!u) return;
-  const m = u.routing?.commander || u;
+  const m = index != null ? u : (u.routing?.commander || {});
   const state = u === c ? status(c) : u.status;
-  detail(u.actor || u.corps_id, `${chip(state)} <code>${esc(m.model || m.profile)} / ${esc(m.reasoning_level || "无档位")}</code>
+  detail(u.actor || u.corps_id, `${chip(state)} <code>${esc(m.model || m.profile || "尚未配置模型")} / ${esc(m.reasoning_level || "无档位")}</code>
     ${u.route_source === "user_executor" ? `<span class="label">第 ${fmt(u.wave_index)} 波 · 用户选择的执行模型</span><p>${esc(u.provider)}</p>` : ""}
     <span class="label">任务</span><p>${esc(u.task || "尚未接到任务")}</p>
     <span class="label">${u === c?"项目路径":"文件分配"}</span><p>${esc(u.root || u.files?.join("、") || "无指定路径")}</p>

@@ -206,6 +206,63 @@ async function authChannelAndStateHygiene(browser) {
       prunedDrafts: true,
       prunedDismissed: true,
     });
+
+    // F-29: Unconfigured online corps (routing: {}, candidates: {commander:[], executor:[]})
+    // must render "尚未配置模型" in detail, graph, inspect, and overview views without TypeError.
+    const unconfigured = await authed.evaluate(async () => {
+      const base = current();
+      const emptyCorps = {
+        ...base,
+        corps_id: "unconf-corps",
+        session_id: "unconf-session-1",
+        online: true,
+        status: "idle",
+        routing: {},
+        candidates: {commander: [], executor: []},
+        active_units: [],
+        last_units: [],
+        pending_approvals: [],
+        changes: [],
+        territory: [],
+      };
+      const origFetch = window.fetch;
+      window.fetch = (url, init) => {
+        if (url === "/api/corps") {
+          return Promise.resolve(new Response(JSON.stringify({root: emptyCorps.root, corps: [emptyCorps]})));
+        }
+        if (url.startsWith("/api/corps/")) {
+          return Promise.resolve(new Response(JSON.stringify({turns: []})));
+        }
+        return origFetch(url, init);
+      };
+      selected = "unconf-corps";
+      await refresh(true);
+      const liveText = document.querySelector("#live").textContent;
+      const topoText = document.querySelector("#topology").textContent;
+      const cmdText = document.querySelector("#commander").textContent;
+      const execText = document.querySelector("#executor").textContent;
+      inspect(current());
+      const detailText = document.querySelector("#detail").textContent;
+      document.querySelector("#detail").close();
+      select(null);
+      const overviewText = document.querySelector("#view").textContent;
+      return {
+        liveText,
+        topoHasPlaceholder: topoText.includes("尚未配置模型"),
+        cmdHasPlaceholder: cmdText.includes("尚未配置模型"),
+        execHasPlaceholder: execText.includes("尚未配置模型"),
+        detailHasPlaceholder: detailText.includes("尚未配置模型"),
+        overviewHasPlaceholder: overviewText.includes("尚未配置模型"),
+      };
+    });
+    assert.deepEqual(unconfigured, {
+      liveText: "已连接",
+      topoHasPlaceholder: true,
+      cmdHasPlaceholder: true,
+      execHasPlaceholder: true,
+      detailHasPlaceholder: true,
+      overviewHasPlaceholder: true,
+    });
   } finally {
     await ctx.close();
   }

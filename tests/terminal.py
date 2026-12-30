@@ -983,6 +983,25 @@ class Terminal(CLI):
         self.w.expect("成功")
         self.assertEqual(self.tasks(), ["draft restored"])
 
+    def test_over_512k_utf8_partial_line_truncates_on_char_boundary(self):
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["profiles"]["pair"]["context_limit"] = 2000000
+        self.config(cfg)
+        self.w.exit()
+        # Use a wide/tall PTY so all ~176 wrapped rows of the 512 KiB line fit on one screen,
+        # exposing byte 0 of the truncated line immediately.
+        w = Window(self.env, self.root, "utf8", dimensions=(200, 2000))
+        self.addCleanup(w.exit)
+        self.w = w
+        w.expect("Ctrl+C ×2 退出", timeout=4)
+        # 174763 * 3 + 4 = 524293 bytes -> drop = 5 (5 % 3 == 2), landing on UTF-8 continuation 0xAD.
+        self.sequence(answer(text="中" * 174763 + "DONE"))
+        w.send("one")
+        frame = w.expect("DONE", timeout=8)
+        self.assertIn("│ 中中中", frame)
+        self.assertNotIn("│ ?中", frame)
+        self.assertNotIn("?中", frame)
+
 
 if __name__ == "__main__":
     unittest.main()
