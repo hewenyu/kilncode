@@ -1,6 +1,7 @@
 #pragma once
 #include "core/auth_spec.hpp"
 #include "core/common.hpp"
+#include "core/telemetry.hpp"
 #include <map>
 
 namespace kilncode {
@@ -15,7 +16,8 @@ std::vector<std::string> discover_models(const std::string& url, const std::stri
                                          ProtocolKind protocol = ProtocolKind::OpenAIResponses,
                                          std::string_view key_env = {});
 Json request_body(const Events& events, size_t request_index);
-Json complete(const TransportOptions& config, const Json& body, const TextSink& output);
+Json complete(const TransportOptions& config, const Json& body, const TextSink& output,
+              const ProgressSink& progress = {});
 void post(const TransportOptions& config, const Json& body,
           const std::function<void(const Json&, const std::string&)>& receive,
           const std::function<bool()>& done = {});
@@ -25,5 +27,6 @@ Json http_get_json(const std::string& url,
                    const std::function<void()>& pump);
 Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json& body,
                     const std::function<void()>& pump, const TextSink& delta,
-                    const std::function<void(const Json&)>& on_retry);
+                    const std::function<void(const Json&)>& on_retry,
+                    const ProgressSink& progress = {});
 } // namespace kilncode

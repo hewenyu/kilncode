@@ -4,6 +4,7 @@
 #include "tui/delivery.hpp"
 #include "tui/screen.hpp"
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <poll.h>
 
@@ -138,6 +139,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     if (paused_) throw Error("paused; use /resume first");
     if (user.size() > 128 * 1024) throw Error("task exceeds 128 KiB");
     busy_ = true;
+    telemetry_.reset_turn();
     outcome_ = WaveOutcome::Required;
     opt_.swarm = swarm;
     std::map<std::string, std::string> blocked;
@@ -277,6 +279,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         if (log_->compact(false, true) && !unit_.active())
             std::cerr << "  上下文已压缩，原始记录保留。\n";
         meta_["tool"] = "";
+        telemetry_.reset_attempt();
         transition(CorpsState::Thinking);
         // A live model switch is for the next inference. Keep this response on its actual route.
         auto used = cfg_.active(role_);
@@ -328,11 +331,98 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             waiting.flush();
             log_->append("upstream_retry", data, nullptr, &used);
             ++attempt;
+            telemetry_.reset_attempt();
             if (output) std::cerr << "\n  本次输出未完成，以上草稿已作废。";
             output = false;
             if (!unit_.active())
                 std::cerr << "\n  " << used.name << " · " << data.at("attempt") << "/"
                           << cfg_.attempts << "  " << one_line(data.value("reason", "")) << "\n";
+        };
+        auto on_progress = [&](const StreamProgress& p) {
+            const auto now = Clock::now();
+            auto update_rate = [&] {
+                if (!telemetry_.has_delta) return;
+                double elapsed =
+                    std::chrono::duration<double>(now - telemetry_.first_delta_at).count();
+                if (elapsed < 0.05) return;
+                double out_tok = static_cast<double>(
+                    telemetry_.step_output_exact >= 0 ? telemetry_.step_output_exact
+                                                      : telemetry_.step_output_est);
+                double rate = std::round((out_tok / elapsed) * 10.0) / 10.0;
+                if (std::isfinite(rate) && rate >= 0.0) telemetry_.tok_s = rate;
+            };
+            if (p.kind == StreamProgress::Kind::Phase) {
+                bool changed =
+                    telemetry_.phase != p.phase || telemetry_.tool_name != p.tool_name;
+                telemetry_.phase = p.phase;
+                telemetry_.tool_name = p.tool_name;
+                if (p.phase != StreamPhase::Retrying) {
+                    telemetry_.retry_attempt = 0;
+                    telemetry_.retry_max = 0;
+                    telemetry_.retry_sec = 0;
+                    telemetry_.retry_reason.clear();
+                }
+                if (unit_.active() && changed) refresh(true);
+            } else if (p.kind == StreamProgress::Kind::Delta) {
+                if (!telemetry_.has_delta) {
+                    telemetry_.has_delta = true;
+                    telemetry_.first_delta_at = now;
+                }
+                int64_t est = p.delta_tokens_est > 0
+                                  ? static_cast<int64_t>(p.delta_tokens_est)
+                                  : static_cast<int64_t>((p.delta_bytes + 3) / 4);
+                telemetry_.step_output_est += est;
+                update_rate();
+                if (unit_.active() &&
+                    now - telemetry_.last_unit_emit >= std::chrono::seconds(1))
+                    refresh(true);
+            } else if (p.kind == StreamProgress::Kind::Usage) {
+                bool updated = false;
+                if (p.input_tokens > 0) {
+                    telemetry_.live_input_tokens = p.input_tokens;
+                    if (p.cached_tokens >= 0 && p.cached_tokens <= p.input_tokens) {
+                        int pct = static_cast<int>(
+                            (p.cached_tokens * 100 + p.input_tokens / 2) / p.input_tokens);
+                        telemetry_.cache_pct = std::clamp(pct, 0, 100);
+                        if (interactive_) {
+                            cache_profile_ = used.name;
+                            cache_rate_ = std::to_string(telemetry_.cache_pct) + "%";
+                        }
+                    }
+                    if (!unit_.active()) {
+                        meta_["context"] = {{"used", static_cast<uint64_t>(p.input_tokens)},
+                                            {"resident_events", log_->events().size()},
+                                            {"limit", used.context_limit},
+                                            {"compact_ratio", used.compact_ratio}};
+                    }
+                    updated = true;
+                }
+                if (p.output_tokens >= 0) {
+                    telemetry_.step_output_exact = p.output_tokens;
+                    update_rate();
+                    updated = true;
+                }
+                if (updated) {
+                    if (unit_.active())
+                        refresh(true);
+                    else if (auto* screen = SessionScreen::current())
+                        screen->refresh();
+                }
+            } else if (p.kind == StreamProgress::Kind::RetryWait) {
+                bool phase_changed = telemetry_.phase != StreamPhase::Retrying;
+                telemetry_.phase = StreamPhase::Retrying;
+                telemetry_.retry_attempt = p.attempt;
+                telemetry_.retry_max = p.max_attempts;
+                int sec = p.remaining_ms > 0 ? (p.remaining_ms + 999) / 1000 : 0;
+                bool sec_changed = sec != telemetry_.retry_sec;
+                telemetry_.retry_sec = sec;
+                telemetry_.retry_reason = one_line(cfg_.clean(p.reason), 120);
+                if (unit_.active() &&
+                    (phase_changed ||
+                     (sec_changed &&
+                      now - telemetry_.last_unit_emit >= std::chrono::seconds(1))))
+                    refresh(true);
+            }
         };
         auto pump = [&] {
             waiting.poll();
@@ -340,37 +430,59 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         };
         Json reply;
         try {
-            reply = exchange_model(cfg_, used, body, pump, delta, retry);
+            reply = exchange_model(cfg_, used, body, pump, delta, retry, on_progress);
         } catch (const AuthenticationError& e) {
             if (interactive_ && !step && !continuing && !inbound) throw RejectedInput(e.what());
             throw;
         }
         before_commit();
         waiting.finish();
+        {
+            const auto& raw_usage = reply.at("usage");
+            int64_t step_out = raw_usage.contains("output_tokens") &&
+                                       raw_usage.at("output_tokens").is_number_integer()
+                                   ? std::max<int64_t>(0, raw_usage.at("output_tokens").get<int64_t>())
+                                   : (telemetry_.step_output_exact >= 0 ? telemetry_.step_output_exact
+                                                                        : telemetry_.step_output_est);
+            telemetry_.live_output_tokens += step_out;
+            telemetry_.step_output_est = 0;
+            telemetry_.step_output_exact = -1;
+            telemetry_.retry_sec = 0;
+        }
         auto msg = reply.value("text", "");
         auto& calls = reply.at("calls");
+        const bool truncated = reply.value("truncated", false);
         const bool swarm_ok =
             !opt_.swarm || outcome_ == WaveOutcome::Succeeded || outcome_ == WaveOutcome::Verified;
         const bool swarm_rejected = calls.empty() && !swarm_ok;
-        log_->append("assistant_output",
-                     {{"text", msg},
-                      {"usage", reply.at("usage")},
-                      {"final", calls.empty() && !swarm_rejected}},
+        Json out_payload = {{"text", msg},
+                            {"usage", reply.at("usage")},
+                            {"final", calls.empty() && !swarm_rejected}};
+        if (truncated) {
+            out_payload["truncated"] = true;
+            out_payload["stop_reason"] = reply.value("stop_reason", "max_output_tokens");
+        }
+        log_->append("assistant_output", std::move(out_payload),
                      reply.value("provider_opaque", Json(nullptr)), &used);
         response = log_->seq();
-        if (interactive_) {
-            cache_profile_ = used.name;
-            cache_rate_.clear();
-            // Use the journal's normalized totals. Messages counts cache reads
-            // separately, while Responses includes them in input_tokens.
+        {
             const auto& usage = log_->events().back().at("token_usage");
             const auto total = usage.at("input").get<int64_t>();
             const auto hits = usage.at("cached").get<int64_t>();
             const auto& raw = reply.at("usage");
             if (total > 0 && hits <= total && raw.contains("input_tokens") &&
-                raw.contains("cache_read_input_tokens") && raw["cache_read_input_tokens"] >= 0)
-                cache_rate_ = std::to_string((hits * 100 + total / 2) / total) + "%";
+                raw.contains("cache_read_input_tokens") && raw["cache_read_input_tokens"] >= 0) {
+                telemetry_.cache_pct = static_cast<int>((hits * 100 + total / 2) / total);
+                if (interactive_) {
+                    cache_profile_ = used.name;
+                    cache_rate_ = std::to_string(telemetry_.cache_pct) + "%";
+                }
+            } else if (interactive_) {
+                cache_profile_ = used.name;
+                cache_rate_.clear();
+            }
         }
+        if (unit_.active()) refresh(true);
         if (calls.empty()) {
             if (swarm_rejected)
                 throw Error(outcome_ == WaveOutcome::Incomplete ? "incomplete wave; verify missing reports"
@@ -378,9 +490,12 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             // A pipe cannot retract failed attempts or intermediate tool progress.
             if (!live && !unit_.active() && !opt_.headless)
                 std::cout << printable(msg) << "\n" << std::flush;
+            if (truncated && !unit_.active() && !opt_.headless)
+                std::cerr << "\n  输出已达单次上限，可继续发送“继续”衔接。\n";
             meta_["summary"] = clip(msg, 2400);
             meta_["last_error"] = "";
             meta_["tool"] = "";
+            telemetry_.live_input_tokens = -1;
             if (log_->compact(false) && !unit_.active())
                 std::cerr << "  上下文已压缩，原始记录保留。\n";
             reply_pending(msg);
@@ -389,9 +504,12 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             if (interactive_) std::cerr << delivery.render(cfg_, changes_, cache_rate_);
             Json risks = Json::array();
             for (auto& [key, risk] : blocked) risks.push_back(risk);
-            return {{"actor", actor_},     {"ok", blocked.empty()}, {"summary", clip(msg, 4000)},
-                    {"changes", changes_}, {"risks", risks},         {"turn_id", turn_id_},
-                    {"session", actor_}};
+            Json turn_result = {{"actor", actor_},     {"ok", blocked.empty()},
+                                {"summary", clip(msg, 4000)}, {"changes", changes_},
+                                {"risks", risks},      {"turn_id", turn_id_},
+                                {"session", actor_}};
+            if (truncated) turn_result["truncated"] = true;
+            return turn_result;
         }
         const auto spawns = std::count_if(calls.begin(), calls.end(), [](const Json& call) {
             return call.at("name") == "spawn_unit";
@@ -559,6 +677,7 @@ int Corps::run() {
         // A detached interactive session serves the current turn only.
         if (terminating || stop_ || (terminal_ && !interactive_)) break;
         turn_started_ = false;
+        bool inbound_turn = false;
         try {
             interrupted = 0;
             std::string input;
@@ -587,6 +706,7 @@ int Corps::run() {
                 pulse();
                 if (terminal_ && (paused_ || !inbox_.empty())) terminal_->pause_queue();
                 if (cfg_.configured() && !paused_ && !inbox_.empty()) {
+                    inbound_turn = true;
                     receive(true);
                     if (!interactive_ && !opt_.headless && inbox_.empty()) break;
                     continue;
@@ -647,6 +767,24 @@ int Corps::run() {
             if (!interactive_ && !opt_.headless) break;
             if (interactive_) std::cerr << "\n";
         } catch (const Halted& e) {
+            if (interactive_ && !opt_.headless && !inbound_turn) {
+                if (terminal_) terminal_->pause_queue();
+                auto reason = cfg_.clean(e.what());
+                close_pending(actor_);
+                approvals_.clear_console();
+                meta_["last_error"] = clip(reason, 600);
+                meta_["tool"] = "";
+                try {
+                    if (turn_started_) log_->repair();
+                    log_->append("corps_halted", {{"reason", reason}, {"attempts", cfg_.attempts}});
+                    transition(CorpsState::Halted);
+                } catch (...) {
+                }
+                std::cerr << "\n\033[1;31m  连续 " << cfg_.attempts << " 次请求失败已暂停  "
+                          << printable(reason) << "\033[0m\n"
+                          << "  可重新发送、切换 /model 或输入 /quit 退出\n";
+                continue;
+            }
             screen.leave();
             halt(cfg_.clean(e.what()));
             code = 3;

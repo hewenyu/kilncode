@@ -97,12 +97,14 @@ bool parse_nonneg_double(std::string_view sv, double& out) {
     return true;
 }
 
-struct RetryAfterHeader {
-    int retry_after_ms = 0;
+struct ResponseHeaders {
+    std::optional<int> retry_after_ms;
+    bool has_retry_after_ms_header = false;
+    bool cf_mitigated = false;
     static size_t write(char* ptr, size_t size, size_t count, void* userdata) noexcept {
         size_t bytes = size * count;
         try {
-            auto& self = *static_cast<RetryAfterHeader*>(userdata);
+            auto& self = *static_cast<ResponseHeaders*>(userdata);
             std::string_view line(ptr, bytes);
             auto colon = line.find(':');
             if (colon == std::string_view::npos) return bytes;
@@ -111,29 +113,42 @@ struct RetryAfterHeader {
             if (name == "retry-after-ms") {
                 double ms_val = 0.0;
                 if (parse_nonneg_double(val, ms_val)) {
-                    self.retry_after_ms = static_cast<int>(std::clamp(std::ceil(ms_val), 0.0, 120000.0));
+                    self.retry_after_ms =
+                        static_cast<int>(std::clamp(std::ceil(ms_val), 0.0, 300000.0));
+                    self.has_retry_after_ms_header = true;
                 }
-            } else if (name == "retry-after") {
+            } else if (name == "retry-after" && !self.has_retry_after_ms_header) {
                 double secs = 0.0;
                 if (parse_nonneg_double(val, secs)) {
-                    double ms = std::clamp(secs * 1000.0, 0.0, 120000.0);
+                    double ms = std::clamp(secs * 1000.0, 0.0, 300000.0);
                     self.retry_after_ms = static_cast<int>(std::ceil(ms));
                 } else if (!val.empty()) {
                     time_t target = curl_getdate(val.c_str(), nullptr);
                     if (target != static_cast<time_t>(-1)) {
                         double diff = std::difftime(target, std::time(nullptr));
-                        if (diff > 0.0) {
-                            double ms = std::clamp(diff * 1000.0, 0.0, 120000.0);
-                            self.retry_after_ms = static_cast<int>(std::ceil(ms));
-                        }
+                        double ms = diff > 0.0 ? std::clamp(diff * 1000.0, 0.0, 300000.0) : 0.0;
+                        self.retry_after_ms = static_cast<int>(std::ceil(ms));
                     }
                 }
+            } else if (name == "cf-mitigated" && !val.empty()) {
+                self.cf_mitigated = true;
             }
         } catch (...) {
         }
         return bytes;
     }
 };
+
+bool is_rate_limited_403(const ResponseHeaders& hdrs, std::string_view body) {
+    if (hdrs.retry_after_ms.has_value() || hdrs.cf_mitigated) return true;
+    const auto low = lower_ascii(body);
+    for (std::string_view marker :
+         {"rate_limit", "rate limit", "too many requests", "too_many_requests", "throttl",
+          "concurrency limit"}) {
+        if (low.find(marker) != std::string::npos) return true;
+    }
+    return false;
+}
 
 struct Stream {
     CURL* curl;
@@ -149,6 +164,7 @@ struct Stream {
     bool bom_checked = false;
     bool has_data = false;
     SteadyClock::time_point last_data_at = SteadyClock::now();
+    SteadyClock::time_point last_content_at = SteadyClock::now();
 
     void dispatch() {
         const bool had = has_data;
@@ -158,8 +174,13 @@ struct Stream {
         data.clear();
         has_data = false;
         if (!had || ev_data.empty() || ev_data == "[DONE]") return;
-        last_data_at = SteadyClock::now();
+        const auto now = SteadyClock::now();
+        last_data_at = now;
         auto parsed = Json::parse(ev_data);
+        const bool is_ping =
+            ev_type == "ping" || (parsed.is_object() && parsed.contains("type") &&
+                                  parsed.at("type").is_string() && parsed.at("type") == "ping");
+        if (!is_ping) last_content_at = now;
         receive(parsed, ev_type);
     }
 
@@ -191,7 +212,9 @@ struct Stream {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
         if (status < 200 || status >= 300) return;
         if (plain) {
-            last_data_at = SteadyClock::now();
+            const auto now = SteadyClock::now();
+            last_data_at = now;
+            last_content_at = now;
             return;
         }
         if (!bom_checked) {
@@ -214,7 +237,9 @@ struct Stream {
             }
             if (buffer[first] == '{') {
                 plain = true;
-                last_data_at = SteadyClock::now();
+                const auto now = SteadyClock::now();
+                last_data_at = now;
+                last_content_at = now;
                 return;
             }
             sse_started = true;
@@ -374,7 +399,7 @@ Json http_get_json(const std::string& url,
     for (const auto& [name, val] : extra_headers)
         headers.add(name + ": " + val);
     RawBuffer buf;
-    RetryAfterHeader retry_after;
+    ResponseHeaders retry_after;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     auto* curl = handle.get();
     if (!curl) throw Error("curl initialization failed");
@@ -386,7 +411,7 @@ Json http_get_json(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, RawBuffer::write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, RetryAfterHeader::write);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, ResponseHeaders::write);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &retry_after);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
@@ -434,7 +459,7 @@ void post(const TransportOptions& config, const Json& body,
         headers.add(name + ": " + val);
     auto payload = dump(body);
     Stream stream{nullptr, receive, {}, {}, {}, {}};
-    RetryAfterHeader retry_after;
+    ResponseHeaders retry_after;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     auto* curl = handle.get();
     if (!curl) throw Error("curl initialization failed");
@@ -452,14 +477,18 @@ void post(const TransportOptions& config, const Json& body,
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, Stream::write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &stream);
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, RetryAfterHeader::write);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, ResponseHeaders::write);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &retry_after);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
     CURLcode rc = CURLE_OK;
     const bool stopped_early = drive_multi(
         curl, config.pump, rc,
-        [&] { return SteadyClock::now() - stream.last_data_at > std::chrono::seconds(180); },
+        [&] {
+            const auto now = SteadyClock::now();
+            return (now - stream.last_data_at > std::chrono::seconds(180)) ||
+                   (now - stream.last_content_at > std::chrono::seconds(600));
+        },
         done);
     if (stream.failure) {
         try {
@@ -477,7 +506,12 @@ void post(const TransportOptions& config, const Json& body,
     if (status < 200 || status >= 300) {
         auto detail = redact_many(std::move(stream.buffer), config.api_key, config.secret_values);
         auto message = "HTTP " + std::to_string(status) + " " + clip(trim(detail), 480);
-        if (status == 401 || status == 403) throw AuthenticationError(message);
+        if (status == 401) throw AuthenticationError(message);
+        if (status == 403) {
+            if (is_rate_limited_403(retry_after, detail))
+                throw TransportError(message, retry_after.retry_after_ms);
+            throw AuthenticationError(message);
+        }
         if (is_retryable_status(status)) throw TransportError(message, retry_after.retry_after_ms);
         throw Error(message);
     }

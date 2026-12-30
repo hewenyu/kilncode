@@ -4,7 +4,7 @@
 
 ## 请求和事件
 
-`src/core` 解析工作区、模型配置、显式角色（`RoleKind`）和每个角色的选择。`src/protocol` 提供可扩展认证注册表（`auth.{hpp,cpp}`）与 libcurl multi HTTPS/JSON/SSE 传输，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障（断流、超时、HTTP 408/429 及不含 501/505 的 5xx）最多有五次尝试。自动发现成功后同一次尝试内即可提交模型请求，因此可能累计六个 HTTP 请求（例如[发现三次、生成三次](../tests/protocols.py)），默认指数退避基准为 1、2、4、8 秒并施加 ±20% 随机抖动（封顶于 `max_delay_ms`，默认 16 秒）；若上游返回 `Retry-After`（秒数或 HTTP 日期）或 `retry-after-ms`，优先按其等待并受 `max_delay_ms` 封顶。认证和参数错误直接返回。自动发现和模型调用共享重试次数。管道只输出已确认的最终答复；CLI 退出码中 `0` 为成功、`1` 为一般错误、`3` 为五次尝试耗尽后停机、`130` 为中断。交互终端提示失败尝试的草稿作废，网页按重试事件清除草稿。指挥官微内核按职责委托给 `ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks`；交互斜杠命令分发（`Corps::command`）归入 `src/corps/control.cpp`，`src/tui/app_ui.cpp` 渲染欢迎区、状态和审批界面。
+`src/core` 解析工作区、模型配置、显式角色（`RoleKind`）和每个角色的选择。`src/protocol` 提供可扩展认证注册表（`auth.{hpp,cpp}`）与 libcurl multi HTTPS/JSON/SSE 传输，在网络等待期间轮询控制接口。两种协议解码成相同的文本、用量和工具调用。收到完整结束标志后才执行工具。可重试故障（断流、超时、HTTP 408/429 及不含 501/505 的 5xx）最多有五次尝试。自动发现成功后同一次尝试内即可提交模型请求，因此可能累计六个 HTTP 请求（例如[发现三次、生成三次](../tests/protocols.py)），默认指数退避基准为 1、2、4、8 秒并施加 ±20% 随机抖动（封顶于 `max_delay_ms`，默认 16 秒）；若上游返回 `Retry-After`（秒数或 HTTP 日期）、`retry-after-ms` 或 SSE 限流重置时间，优先按其等待并单独受 `retry_after_max_ms`（默认 120 秒，范围 `0..300000`）封顶，且保留 `Retry-After: 0` 立即重试。HTTP `403` 默认按认证错误处理，但若携带 `Retry-After`、`cf-mitigated` 或显式限流/节流正文标记，则归类为可重试传输故障。流式阶段持续通过 Layer 0 `StreamProgress`（`src/core/telemetry.hpp`）上报阶段切换、首包及终帧用量、增量字节速率与重试倒计时，并由 L2 执行者节流写入 `unit_state` 心跳。当输出达到单次上限（`max_tokens` / `max_output_tokens`）且无截断工具调用、已有非空正文时，保留部分答复并标记 `truncated=true` 提示继续；截断的工具调用或空正文仍拒绝执行。认证和参数错误直接返回。自动发现和模型调用共享重试次数。管道只输出已确认的最终答复；非交互或无头 CLI 退出码中 `0` 为成功、`1` 为一般错误、`3` 为五次尝试耗尽后停机、`130` 为中断；交互终端在五次尝试耗尽时记录 `corps_halted` 并停留在会话提示符供重发、切换 `/model` 或 `/quit`。交互终端提示失败尝试的草稿作废，网页按重试事件清除草稿。指挥官微内核按职责委托给 `ApprovalBroker`、`PermissionGate`、`ToolDispatcher`、`WaveScheduler` 和 `ApprovalConsoleHooks`；交互斜杠命令分发（`Corps::command`）归入 `src/corps/control.cpp`，`src/tui/app_ui.cpp` 渲染欢迎区、状态和审批界面。
 
 交互输入的首次模型请求若因 HTTP 401 或 403 被拒绝，`turn_error` 用 `input_rejected` 标记该输入。原始请求仍能按当时的事件前缀重放。之后的请求、压缩摘要和上下文估算均排除该输入。已经获得过模型响应的工具轮次、续接任务和投递的协作任务保留原目标。
 
@@ -156,6 +156,7 @@ python3 tests/dashboard.py build/kilncode
 | `sessions` | 会话中断、回执、收件钩子、待发消息和首次启动失败 |
 | `wave_recovery` | 波次重建、并发取消、插件输出和任务风险 |
 | `protocols` | 断流、自动发现、历史重建、审核预算和用量统计 |
+| `protocols_telemetry` | 实时流式遥测、`Retry-After: 0`/长窗口封顶、数字 SSE 错误码、403 限流区分、`max_tokens` 部分保留与交互停机恢复 |
 | `contracts` | 跨模块依赖、发布与文档约束 |
 | `providers` | 新增 API 提供商、配置写入、协议与错误保留 |
 | `catalog` | 目录增量、手填模型、临时密钥、并发修改、窄屏确认和项目候选限制 |
