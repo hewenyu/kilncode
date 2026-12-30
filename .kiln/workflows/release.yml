@@ -94,6 +94,12 @@ jobs:
             echo "error: darwin/amd64 release binary links non-system libraries" >&2
             exit 1
           fi
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            ./dist/amd64/kilncode --version | grep -qx "kilncode ${ver}"
+            python3 tests/cli_args.py dist/amd64/kilncode -v
+          else
+            echo "note: Rosetta unavailable on darwin/arm64 runner; skipping x86_64 smoke"
+          fi
     outputs:
       arm64: dist/arm64/kilncode
       amd64: dist/amd64/kilncode
