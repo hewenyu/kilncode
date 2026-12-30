@@ -116,11 +116,11 @@ add_executable(kilncode
     src/core/config.cpp src/core/model_context.cpp src/core/providers.cpp src/core/effort.cpp src/core/workspace.cpp
     src/ipc/uds.cpp
     src/event/jsonl_store.cpp src/event/compactor.cpp src/event/session_query.cpp
-    src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/adapters_request.cpp
+    src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/responses_decoder.cpp src/protocol/adapters_request.cpp
     src/protocol/discovery.cpp src/protocol/http_sse_client.cpp src/protocol/retry_policy.cpp
     src/harness/files.cpp src/harness/file_harness.cpp src/harness/file_scanner.cpp src/harness/shell_runner.cpp
     src/ops/history.cpp src/ops/forge.cpp
-    src/corps/commander.cpp src/corps/turn_steering.cpp src/corps/session_lifecycle.cpp src/corps/control.cpp src/corps/setup_wizard.cpp src/corps/setup_helpers.cpp
+    src/corps/commander.cpp src/corps/tool_batch.cpp src/corps/turn_steering.cpp src/corps/session_lifecycle.cpp src/corps/control.cpp src/corps/setup_wizard.cpp src/corps/setup_helpers.cpp
     src/corps/worker_entry.cpp src/corps/blackboard.cpp
     src/security/approval_broker.cpp src/security/permission_gate.cpp
     src/swarm/wave_scheduler.cpp src/swarm/wave_process.cpp

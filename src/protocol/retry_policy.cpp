@@ -18,10 +18,12 @@ int jittered_delay(int base_ms, int max_ms) {
 }
 
 void wait_with_countdown(int wait_ms, int attempt, int max_attempts, const std::string& reason,
-                         const Pump& pump, const ProgressSink& progress) {
+                         const Pump& pump, const ProgressSink& progress,
+                         const std::function<bool()>& should_preempt = {}) {
     if (wait_ms <= 0) {
         if (pump) pump();
         if (interrupted) throw Cancelled("interrupted");
+        if (should_preempt && should_preempt()) throw SteeringPreempted("steering preempted");
         return;
     }
     const auto until = Clock::now() + std::chrono::milliseconds(wait_ms);
@@ -30,6 +32,7 @@ void wait_with_countdown(int wait_ms, int attempt, int max_attempts, const std::
     for (;;) {
         if (pump) pump();
         if (interrupted) throw Cancelled("interrupted");
+        if (should_preempt && should_preempt()) throw SteeringPreempted("steering preempted");
         const auto now = Clock::now();
         if (now >= until) break;
         const int left_ms = static_cast<int>(
@@ -56,10 +59,13 @@ void wait_with_countdown(int wait_ms, int attempt, int max_attempts, const std::
 Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json& body,
                     const Pump& pump, const TextSink& delta,
                     const std::function<void(const Json&)>& on_retry,
-                    const ProgressSink& progress) {
+                    const ProgressSink& progress,
+                    const std::function<bool()>& should_preempt) {
     std::optional<TransportOptions> io;
     int delay = std::min(cfg.base_delay, cfg.max_delay);
     for (int attempt = 1;; ++attempt) {
+        if (interrupted) throw Cancelled("interrupted");
+        if (should_preempt && should_preempt()) throw SteeringPreempted("steering preempted");
         if (progress) {
             StreamProgress ev;
             ev.kind = StreamProgress::Kind::Phase;
@@ -88,12 +94,13 @@ Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json
         try {
             // Discovery uses the same retry budget. Reuse a resolved endpoint for later POSTs.
             if (!io) io = wire_transport(cfg, profile, pump);
-            auto reply = complete(*io, body, stream, progress);
+            auto reply = complete(*io, body, stream, progress, should_preempt);
             cfg.scrub(reply);
             if (!pending.empty()) delta(pending);
             return reply;
         } catch (const TransportError& e) {
             if (interrupted) throw Cancelled("interrupted");
+            if (should_preempt && should_preempt()) throw SteeringPreempted("steering preempted");
             auto reason = cfg.clean(e.what());
             const int wait_ms =
                 attempt >= cfg.attempts
@@ -109,7 +116,8 @@ Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json
             if (attempt >= cfg.attempts)
                 throw Halted(std::to_string(cfg.attempts) + " attempts failed on " + profile.name +
                              ": " + reason);
-            wait_with_countdown(wait_ms, attempt, cfg.attempts, reason, pump, progress);
+            wait_with_countdown(wait_ms, attempt, cfg.attempts, reason, pump, progress,
+                                should_preempt);
             delay = std::min(cfg.max_delay, delay * 2);
         }
     }

@@ -86,12 +86,30 @@ Json request_body(const Events& events, size_t request_index) {
                             messages.push_back(item);
                     }
             }
+            if (type == "assistant" && !anthropic) {
+                auto commentary = str_or(event, "commentary");
+                if (!trim(commentary).empty()) {
+                    messages.push_back(
+                        {{"type", "message"},
+                         {"role", "assistant"},
+                         {"phase", "commentary"},
+                         {"content",
+                          Json::array({{{"type", "output_text"}, {"text", commentary}}})}});
+                }
+            }
             auto text = event.at("text").get<std::string>();
             if (!trim(text).empty()) {
-                if (anthropic)
+                if (anthropic) {
                     block(type, {{"type", "text"}, {"text", text}});
-                else
+                } else if (type == "assistant" && !str_or(event, "phase").empty()) {
+                    messages.push_back(
+                        {{"type", "message"},
+                         {"role", "assistant"},
+                         {"phase", str_or(event, "phase")},
+                         {"content", Json::array({{{"type", "output_text"}, {"text", text}}})}});
+                } else {
                     messages.push_back({{"role", type}, {"content", text}});
+                }
             }
             if (type == "user") continue;
             for (const auto& call : event.at("calls")) {
@@ -176,7 +194,17 @@ Json request_body(const Events& events, size_t request_index) {
         }
     }
     Json body{{"model", req.at("model")}, {"stream", true}};
-    if (!tools.empty()) body["tools"] = tools;
+    if (!tools.empty()) {
+        body["tools"] = tools;
+        if (!anthropic) {
+            body["tool_choice"] = "auto";
+            body["parallel_tool_calls"] = true;
+        }
+    }
+    if (!anthropic) {
+        if (auto cache_key = str_or(req, "prompt_cache_key"); !cache_key.empty())
+            body["prompt_cache_key"] = std::move(cache_key);
+    }
     body[anthropic ? "system" : "instructions"] = header.at("instructions").get<std::string>();
     body[anthropic ? "messages" : "input"] = std::move(messages);
     auto max_key = anthropic ? "max_tokens" : "max_output_tokens";

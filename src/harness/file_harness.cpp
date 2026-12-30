@@ -299,6 +299,7 @@ void Harness::remember_seen(const std::string& path, Version v) {
         v.stored = false;
         std::string().swap(v.text);
     }
+    std::lock_guard<std::mutex> lock(seen_mu_);
     auto pos = seen_pos_.find(path);
     if (pos != seen_pos_.end()) {
         seen_order_.erase(pos->second);
@@ -332,6 +333,7 @@ void Harness::remember_seen(const std::string& path, Version v) {
 }
 
 void Harness::forget_seen(const std::string& path) {
+    std::lock_guard<std::mutex> lock(seen_mu_);
     auto pos = seen_pos_.find(path);
     if (pos != seen_pos_.end()) {
         seen_order_.erase(pos->second);
@@ -341,6 +343,14 @@ void Harness::forget_seen(const std::string& path) {
         seen_text_bytes_ -= it->second.text.size();
         seen_.erase(it);
     }
+}
+
+void Harness::commit_read(ReadCommit commit) {
+    if (commit.path.empty()) return;
+    if (commit.version)
+        remember_seen(commit.path, std::move(*commit.version));
+    else
+        forget_seen(commit.path);
 }
 
 std::string Harness::checked(const std::string& path) const {
@@ -483,10 +493,14 @@ Result Harness::edit(const Json& args) {
     {
         auto guard = lock_file(cfg_.paths.run / "leases" / (sha256(path) + ".lock"), LOCK_EX, pump);
         auto before = snapshot(path, true);
-        auto it = seen_.find(path);
-        if (it != seen_.end() && !it->second.same(before))
-            throw Error(conflict(path, it->second, before));
-        if (before.present() && it == seen_.end())
+        std::optional<Version> seen_before;
+        {
+            std::lock_guard<std::mutex> lock(seen_mu_);
+            if (auto it = seen_.find(path); it != seen_.end()) seen_before = it->second;
+        }
+        if (seen_before && !seen_before->same(before))
+            throw Error(conflict(path, *seen_before, before));
+        if (before.present() && !seen_before)
             throw Error("read_file required before editing " + path);
         if (args.value("delete", false)) {
             if (!before.present()) throw Error("file not found: " + path);

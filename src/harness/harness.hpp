@@ -3,6 +3,8 @@
 #include "harness/files.hpp"
 #include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sys/stat.h>
 
 namespace kilncode {
@@ -53,6 +55,7 @@ class Harness {
     const Settings& cfg_;
     Files files_;
     std::string actor_;
+    mutable std::mutex seen_mu_;
     Changes seen_;
     std::list<std::string> seen_order_;
     std::map<std::string, std::list<std::string>::iterator> seen_pos_;
@@ -71,6 +74,10 @@ class Harness {
                    uint64_t rolled_back_turn = 0, const std::string& rolled_back_owner = {});
 
   public:
+    struct ReadCommit {
+        std::string path;
+        std::optional<Version> version;
+    };
     std::string session_id;
     uint64_t turn_id = 0;
     Pump pump;
@@ -80,12 +87,14 @@ class Harness {
     std::string checked(const std::string& path) const;
     fs::path checked_read_target(const Json& raw, bool allow_skill_read = false) const;
     void forget_reads() {
+        std::lock_guard<std::mutex> lock(seen_mu_);
         seen_pos_.clear();
         seen_order_.clear();
         seen_.clear();
         seen_text_bytes_ = 0;
     }
-    Result read(const Json& args);
+    Result read(const Json& args, ReadCommit* deferred_commit = nullptr);
+    void commit_read(ReadCommit commit);
     Result edit(const Json& args);
     Result track(const std::string& name, const std::function<Result()>& invoke);
     Result rollback(const std::string& owner, uint64_t turn = 0);

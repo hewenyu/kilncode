@@ -27,7 +27,8 @@ namespace {
 Json response_levels() {
     Json levels = Json::array({Json{{"id", "auto"}, {"wire", Json::object()}}});
     for (auto id : {"low", "medium", "high"})
-        levels.push_back({{"id", id}, {"wire", {{"reasoning", {{"effort", id}}}}}});
+        levels.push_back(
+            {{"id", id}, {"wire", {{"reasoning", {{"effort", id}, {"summary", "auto"}}}}}});
     return {{"default", "auto"}, {"levels", std::move(levels)}};
 }
 
@@ -140,8 +141,10 @@ void Settings::expand_providers(Json& layer) {
                 throw Error("provider protocol must be responses or messages");
             profile["base_url"] = url;
             profile["protocol"] = protocol == "messages" ? "anthropic_messages" : "openai_responses";
-            if (protocol == "responses" && !profile.contains("reasoning"))
-                profile["reasoning"] = response_levels();
+            if (protocol == "responses") {
+                if (!profile.contains("reasoning")) profile["reasoning"] = response_levels();
+                if (!profile.contains("max_output_tokens")) profile["max_output_tokens"] = 32768;
+            }
             if (source.contains("api_key_env")) profile["api_key_env"] = source.at("api_key_env");
         }
         if (source.contains("require_key") && !source.at("require_key").is_boolean())

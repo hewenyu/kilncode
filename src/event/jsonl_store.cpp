@@ -57,6 +57,13 @@ Json read_lines_from_fd(int fd, const fs::path& path, uint64_t end, uint64_t& fr
     }
     return rows;
 }
+void track_session_id(std::string& session_id, const Json& event) {
+    if (event.at("type") != "session_meta") return;
+    const auto& p = event.at("payload");
+    if (!p.is_object() || !p.contains("session_id") || !p.at("session_id").is_string()) return;
+    const auto& sid = p.at("session_id").get_ref<const std::string&>();
+    if (!sid.empty()) session_id = sid;
+}
 } // namespace
 
 Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& path, bool resume,
@@ -81,6 +88,7 @@ Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& pa
         for (auto& row : events_) {
             if (row.at("seq") != ++n || row.at("corps_id") != corps_)
                 throw Error("inconsistent canonical event sequence");
+            track_session_id(session_id_, row);
             account(row);
         }
         if (size > offset) preserve_line_tail(fd_.get(), path, static_cast<off_t>(offset));
@@ -99,6 +107,14 @@ Log::~Log() {
 void Log::append(std::string type, Json payload, Json opaque, const ModelProfile* used) {
     if (poisoned_) throw Error("session log is poisoned after a failed rewind");
     auto model = used ? *used : cfg_.active(role_);
+    if (type == "assistant_output" && payload.is_object()) {
+        for (const char* opt_key : {"phase", "commentary"}) {
+            if (payload.contains(opt_key) &&
+                (!payload.at(opt_key).is_string() ||
+                 payload.at(opt_key).get_ref<const std::string&>().empty()))
+                payload.erase(opt_key);
+        }
+    }
     cfg_.scrub(payload);
     if (opaque.is_array()) {
         // Drop thinking blocks modified by redaction so stale cryptographic signatures never cause
@@ -164,6 +180,7 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
     }
     index_turn(turn_offsets_, row, committed_offset_ - bytes.size());
     events_.push_back(std::move(row));
+    track_session_id(session_id_, events_.back());
     account(events_.back());
     if (type == "compaction") discard_compacted();
     if (publish) publish(events_.back());
@@ -401,7 +418,8 @@ void Log::setup(const std::string& instructions, const Json& tools) {
     append("session_meta", std::move(setup));
 }
 
-static Json project_request(const Json& events, size_t index, size_t start, const Json& header);
+static Json project_request(const Json& events, size_t index, size_t start, const Json& header,
+                            const std::string& session_id);
 
 Json Log::request() {
     auto m = cfg_.active(role_);
@@ -413,27 +431,36 @@ Json Log::request() {
     payload["context_limit"] = m.context_limit;
     payload["compact_ratio"] = m.compact_ratio;
     append("model_request", std::move(payload));
-    return project_request(events_, events_.size() - 1, 0, setup_);
+    return project_request(events_, events_.size() - 1, 0, setup_, session_id_);
 }
 
 Json compile_request(const Json& events, size_t index) {
     size_t start = 0, setup = 0;
     bool found_setup = false;
+    std::string session_id;
     for (size_t pos = index; pos-- > 0;) {
         const auto& event = events.at(pos);
         if (!start && event.at("type") == "compaction") start = pos;
-        if (!found_setup && event.at("type") == "session_meta" &&
-            event.at("payload").value("kind", "") == "setup") {
-            setup = pos;
-            found_setup = true;
+        if (event.at("type") == "session_meta") {
+            const auto& p = event.at("payload");
+            if (!found_setup && p.value("kind", "") == "setup") {
+                setup = pos;
+                found_setup = true;
+            }
+            if (session_id.empty() && p.is_object() && p.contains("session_id") &&
+                p.at("session_id").is_string()) {
+                const auto& sid = p.at("session_id").get_ref<const std::string&>();
+                if (!sid.empty()) session_id = sid;
+            }
         }
-        if (found_setup && start) break;
+        if (found_setup && start && !session_id.empty()) break;
     }
     if (!found_setup) throw Error("session log missing setup metadata before model request");
-    return project_request(events, index, start, events.at(setup).at("payload"));
+    return project_request(events, index, start, events.at(setup).at("payload"), session_id);
 }
 
-static Json project_request(const Json& events, size_t index, size_t start, const Json& header) {
+static Json project_request(const Json& events, size_t index, size_t start, const Json& header,
+                            const std::string& session_id) {
     const auto& request = events.at(index);
     const auto origin = request.at("protocol_origin").get<std::string>();
     const auto req_profile = request.value("profile", std::string{});
@@ -506,10 +533,17 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
                 if (!has_call) continue;
             }
             last = projected.size();
-            projected.push_back({{"type", "assistant"},
-                                 {"text", p.value("text", "")},
-                                 {"calls", Json::array()},
-                                 {"protocol_origin", event.at("protocol_origin")}});
+            Json assistant = {{"type", "assistant"},
+                              {"text", p.value("text", "")},
+                              {"calls", Json::array()},
+                              {"protocol_origin", event.at("protocol_origin")}};
+            if (p.contains("phase") && p.at("phase").is_string() &&
+                !p.at("phase").get_ref<const std::string&>().empty())
+                assistant["phase"] = p.at("phase");
+            if (p.contains("commentary") && p.at("commentary").is_string() &&
+                !p.at("commentary").get_ref<const std::string&>().empty())
+                assistant["commentary"] = p.at("commentary");
+            projected.push_back(std::move(assistant));
             bool same_profile = req_profile.empty() || event.value("profile", "") == req_profile;
             bool same_model = req_model.empty() || event.value("model", "") == req_model;
             if (event.contains("provider_opaque") && event.at("protocol_origin") == origin &&
@@ -551,6 +585,7 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
                      {"from", 1},
                      {"extra", request.at("payload").value("extra", Json::object())},
                      {"wire", req_wire}};
+    if (!session_id.empty()) req_item["prompt_cache_key"] = session_id;
     if (request.at("payload").contains("max_output_tokens"))
         req_item["max_output_tokens"] = request.at("payload").at("max_output_tokens");
     projected.push_back(std::move(req_item));
