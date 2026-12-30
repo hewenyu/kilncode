@@ -2,7 +2,7 @@
 #include "event/log.hpp"
 #include "harness/harness.hpp"
 #include "ipc/uds.hpp"
-#include "plugin/registry.hpp"
+#include "ops/forge.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -21,66 +21,6 @@ void print(const Json& data, bool json) {
     else
         for (auto& item : data)
             std::cout << dump(item) << "\n";
-}
-void write_new(const fs::path& file, const std::string& data, mode_t mode) {
-    Fd fd(open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode));
-    if (!fd) system_error("create " + file.string());
-    write_all(fd.get(), data);
-}
-void forge(const Settings& cfg, const std::string& name, const Json& candidate) {
-    if (!identifier(name) || reserved_tool(name)) throw Error("invalid or reserved plugin name");
-    auto code = candidate.at("command").get<std::string>();
-    if (code.find("[REDACTED]") != code.npos) throw Error("cannot forge a redacted command");
-    auto root = cfg.paths.home / "plugins";
-    if (!fs::exists(root)) private_dir(root);
-    auto dest = root / name;
-    {
-        std::error_code ec;
-        auto st = fs::symlink_status(dest, ec);
-        if (!ec && st.type() != fs::file_type::not_found)
-            throw Error("plugin already exists: " + name);
-    }
-    auto dir = root / (".forge-" + new_id());
-    private_dir(dir);
-    struct TempGuard {
-        fs::path path;
-        bool committed = false;
-        ~TempGuard() {
-            if (!committed) {
-                std::error_code ec;
-                fs::remove_all(path, ec);
-            }
-        }
-    } guard{dir, false};
-    std::string script = "#!/usr/bin/env python3\nimport json, subprocess, sys\n"
-                         "json.load(sys.stdin)\ncommand = " +
-                         dump(code) +
-                         "\n"
-                         "p = subprocess.run(['/bin/sh', '-c', command], stdin=subprocess.DEVNULL, "
-                         "stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n"
-                         "print(json.dumps({'exit':p.returncode,'output':p.stdout[:24576].decode("
-                         "errors='replace')}))\n"
-                         "sys.exit(0 if p.returncode == 0 else 1)\n";
-    Json plugin = {
-        {"name", name},
-        {"kind", "tool"},
-        {"exec", "./run.py"},
-        {"mode", "oneshot"},
-        {"description", "Replay reviewed workflow: " + one_line(code, 100)},
-        {"input_schema",
-         {{"type", "object"}, {"properties", Json::object()}, {"additionalProperties", false}}},
-        {"harness", {{"lease", lease_for(code)}, {"mutates_files", true}, {"timeout_sec", 120}}}};
-    write_new(dir / "run.py", script, 0700);
-    write_new(dir / "plugin.json", dump(plugin, 2) + "\n", 0600);
-    {
-        std::error_code ec;
-        auto st = fs::symlink_status(dest, ec);
-        if (!ec && st.type() != fs::file_type::not_found)
-            throw Error("plugin already exists: " + name);
-    }
-    fs::rename(dir, dest);
-    guard.committed = true;
-    std::cout << "已生成 " << dest << "，尚未执行。检查脚本后使用 /reload 加载。\n";
 }
 std::string field(const Json& row, const char* key) {
     return row.contains(key) && row.at(key).is_string() ? row.at(key).get<std::string>() : "";
@@ -347,6 +287,11 @@ int history(const Settings& cfg, const Options& opt, const std::function<bool()>
     const auto& cmd = opt.command;
     const auto& args = opt.args;
     auto id = args.empty() ? std::string{} : args.front();
+    if (cmd == "skills") {
+        if (!args.empty()) throw Error("skills takes no positional arguments");
+        list_workspace_skills(cfg, opt.json);
+        return 0;
+    }
     if (cmd == "clean") {
         auto removed = clean(cfg, opt, confirm_clean);
         if (!opt.clean_all && removed.empty()) throw Error("unknown corps: " + id);
@@ -431,7 +376,8 @@ int history(const Settings& cfg, const Options& opt, const std::function<bool()>
                 std::cout << field(file, "actor") << "  " << field(file, "file") << "\n";
         return 0;
     }
-    Json usage = Json::object(), tools = Json::object(), groups = Json::object();
+    Json usage = Json::object(), tools = Json::object();
+    CandidateCollector collector;
     for (auto& file : files) {
         auto events = lines(field(file, "file"), LineLock::Session);
         auto actor = field(file, "actor");
@@ -443,6 +389,10 @@ int history(const Settings& cfg, const Options& opt, const std::function<bool()>
             auto& p = e.at("payload");
             if (type == "user_input") prompt = field(p, "text");
             if (type == "model_request") ++step;
+            if (type == "context_note" && p.value("source", "") == "user_steering") {
+                collector.observe_steering(field(p, "text"));
+                continue;
+            }
             bool audit = type == "audit_decision" && p.value("source", "") == "model" &&
                          p.contains("usage") && !p.at("usage").empty();
             if (type == "assistant_output" || audit) {
@@ -478,13 +428,10 @@ int history(const Settings& cfg, const Options& opt, const std::function<bool()>
             calls.erase(call);
             if (code.empty()) continue;
             auto key_id = sha256(code).substr(0, 16);
-            if (name == "shell") {
-                if (!groups.contains(key_id))
-                    groups[key_id] = {
-                        {"hash", key_id}, {"command", code}, {"example", actor}, {"step", step}};
-                count(groups[key_id], "count");
-                count(groups[key_id], status);
-            }
+            if (name == "shell")
+                collector.observe_shell(code, status, actor, step, prompt);
+            else if (name == "edit_file")
+                collector.observe_script(path, code, status, actor, step, prompt);
             if (cmd != "scripts" ||
                 (!id.empty() && code.find(id) == code.npos && path.find(id) == path.npos &&
                  actor.find(id) == actor.npos && prompt.find(id) == prompt.npos))
@@ -501,25 +448,39 @@ int history(const Settings& cfg, const Options& opt, const std::function<bool()>
         }
     }
     if (cmd == "scripts") return 0;
+    auto bundle = collector.finalize();
     if (cmd == "forge") {
-        if (args.size() != 2 || !groups.contains(id))
-            throw Error("use kilncode forge <command hash> <plugin name>");
-        if (groups.at(id).value("ok", 0) < 1) throw Error("no successful execution to forge");
-        forge(cfg, args[1], groups.at(id));
+        bool as_skill = false;
+        std::string target_hash, target_name;
+        if (args.size() == 3 && args[0] == "--skill") {
+            as_skill = true;
+            target_hash = args[1];
+            target_name = args[2];
+        } else if (args.size() == 2 && args[0] != "--skill") {
+            target_hash = args[0];
+            target_name = args[1];
+        } else {
+            throw Error("use kilncode forge [--skill] <command hash> <name>");
+        }
+        if (!bundle.forgeable.contains(target_hash))
+            throw Error(as_skill ? "use kilncode forge --skill <command hash> <skill name>"
+                                 : "use kilncode forge <command hash> <plugin name>");
+        const auto& cand = bundle.forgeable.at(target_hash);
+        if (cand.value("ok", 0) < 1) throw Error("no successful execution to forge");
+        if (as_skill)
+            forge_skill(cfg, target_name, cand);
+        else
+            forge_plugin(cfg, target_name, cand);
         return 0;
     }
-    Json candidates = Json::array();
-    for (auto& row : groups)
-        if (row.value("count", 0) > 1) candidates.push_back(row);
-    std::sort(candidates.begin(), candidates.end(),
-              [](const auto& a, const auto& b) { return a.at("count") > b.at("count"); });
     if (cmd == "candidates")
-        print(candidates, opt.json);
+        print(bundle.all_candidates, opt.json);
     else if (cmd == "stats")
         print({{"sessions", files.size()},
                {"profiles", usage},
                {"tools", tools},
-               {"repeated_shell", candidates}},
+               {"repeated_shell", bundle.repeated_shell},
+               {"repeated_steering", bundle.repeated_steering}},
               true);
     else
         throw Error("unknown history command");
