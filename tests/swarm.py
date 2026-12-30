@@ -39,11 +39,14 @@ class Swarm(CLI):
                           {"task": "inspect", "files": [], "profile": "other", "reasoning_level": "high"}]})),
                       answer(text="checked"), answer(text="complete"))
         w = self.window("fresh")
-        for text, expected in [("", "Base URL"), (url, "输入 API 密钥"), ("mock-discovery-key", "选择模型"),
-                               ("lead", "选择推理强度"), ("high", "3/5 执行模型"), ("单独选择", "选择模型"),
-                               ("worker", "选择推理强度"), ("low", "256K"), ("256K", "80%"),
-                               ("80%", "上下文窗口"), ("128K", "80%"),
-                               ("80%", "确认提供商"), ("", "已保存")]:
+        for text, expected in [("", "选择服务预设"), ("自定义服务 (OpenAI", "Base URL"),
+                               (url, "输入 API 密钥"), ("mock-discovery-key", "选择模型"),
+                               ("lead", "选择推理强度"), ("high", "确认提供商"),
+                               ("单独配置执行模型", "选择模型"), ("worker", "选择推理强度"),
+                               ("low", "确认提供商"), ("调整上下文窗口", "256K"),
+                               ("256K", "80%"), ("80%", "上下文窗口"),
+                               ("128K", "80%"), ("80%", "确认提供商"),
+                               ("", "已保存")]:
             w.send(text)
             w.expect(expected)
         self.assertEqual(self.rpc("fresh")["routing"]["executor"]["model"], "worker")

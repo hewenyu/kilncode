@@ -36,6 +36,7 @@ let sseOnline = false;
 let httpOnline = false;
 let pollTimer = null;
 let refreshDebounceTimer = null;
+let lastCopiedText = "";
 
 const expandedSwarms = new Set();
 const sseChannel = typeof BroadcastChannel !== "undefined"
@@ -171,9 +172,13 @@ function render(force = false) {
     $("#swarms-section-count").textContent = fmt(sortedSwarms.length);
     const grid = $("#swarms-grid");
     const empty = $("#swarms-empty");
-    const frag = document.createDocumentFragment();
-    for (const s of sortedSwarms) frag.appendChild(buildSwarmCard(s, data.coexistingRoots, expandedSwarms));
-    grid.replaceChildren(frag);
+    reconcileCards(
+      grid,
+      sortedSwarms,
+      (s) => "swarm:" + String(s.session_id || s.name || ""),
+      (s) => JSON.stringify([s, Boolean(isSwarmActive(s) && s.root && data.coexistingRoots.has(s.root))]),
+      (s) => buildSwarmCard(s, data.coexistingRoots, expandedSwarms)
+    );
     empty.hidden = sortedSwarms.length > 0;
     if (sortedSwarms.length === 0) {
       empty.textContent = q || activeOnly ? "当前筛选条件下没有匹配的纯蜂群看板。" : "暂无公开纯蜂群看板。";
@@ -195,9 +200,13 @@ function render(force = false) {
     $("#corps-section-count").textContent = fmt(sortedCorps.length);
     const grid = $("#corps-grid");
     const empty = $("#corps-empty");
-    const frag = document.createDocumentFragment();
-    for (const c of sortedCorps) frag.appendChild(buildCorpsCard(c, data.summary, data.coexistingRoots));
-    grid.replaceChildren(frag);
+    reconcileCards(
+      grid,
+      sortedCorps,
+      (c) => "corps:" + String(c.corps_id || "") + ":" + String(c.session_id || ""),
+      (c) => JSON.stringify([c, isCorpsMulti(c, data.summary), Boolean(c.online && c.root && data.coexistingRoots.has(c.root))]),
+      (c) => buildCorpsCard(c, data.summary, data.coexistingRoots)
+    );
     empty.hidden = sortedCorps.length > 0;
     if (sortedCorps.length === 0) {
       empty.textContent = q || activeOnly || filterMode === "multi-corps"
@@ -355,9 +364,28 @@ function subscribe() {
   }
 }
 
+function copyTextToClipboard(text, btn) {
+  lastCopiedText = String(text || "");
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(lastCopiedText).catch(() => {});
+  }
+  const labelNode = btn.querySelector(".copy-label");
+  if (labelNode) labelNode.textContent = "已复制";
+  btn.classList.add("copied");
+  clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    if (labelNode) labelNode.textContent = btn.dataset.defaultLabel || "复制 ID";
+    btn.classList.remove("copied");
+  }, 1500);
+}
+
 document.addEventListener("click", (ev) => {
   const btn = ev.target.closest("button");
   if (!btn) return;
+  if (btn.dataset.action === "copy-id" || btn.dataset.action === "copy-cmd") {
+    copyTextToClipboard(btn.dataset.copyText || "", btn);
+    return;
+  }
   if (btn.dataset.action === "refresh") {
     refresh(true);
     return;

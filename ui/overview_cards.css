@@ -489,3 +489,45 @@
   .card-title-block { flex: none; }
   .card-badges { justify-content: flex-start; }
 }
+
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--sub);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.copy-btn:hover {
+  border-color: #bcc6d4;
+  color: var(--ink);
+  background: #f6f8fb;
+}
+
+.copy-btn.copied {
+  border-color: var(--emerald);
+  color: var(--emerald);
+  background: var(--emerald-soft);
+}
+
+@media (prefers-color-scheme: dark) {
+  .tag { background: #222938; color: #c4cedc; }
+  .tag.repo { background: #222b3b; color: #dce4f0; }
+  .tag.perm-full { background: #2a2245; color: #c4b5fd; }
+  .tag.model { color: #c4cedc; }
+  .readonly-alert.waiting { color: #f6be6b; border-color: #5a421e; }
+  .readonly-alert.error { border-color: #5c282b; }
+  .unit-card { background: #1c2230; }
+  .reports-details { background: #1c2230; }
+  .reports-details summary { color: #d5dce7; }
+  .report-item.failed { background: #271a1e; }
+  .file-chip { background: #232c3d; color: #c8d4e5; }
+  .risk-box { border-color: #5c282b; }
+  .copy-btn:hover { border-color: #4a5772; background: #232a38; }
+}

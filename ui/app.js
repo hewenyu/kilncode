@@ -68,7 +68,7 @@ let root, corps = [], selected, scope = "all", section = "tail_turns", refreshSe
 let frameId, feedKey, lastLogKey = "", activeDialog, activeToast, lastLog = null, lastFeed = "";
 let pollTimer = null, refreshDebounceTimer = null, authFailed = false, reviewCursor = 0;
 const sseChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("kiln-events:" + location.host) : null;
-const dismissed = new Set(), events = new Map(), deltas = new Map(), drafts = new Map(), busyActions = new Map();
+const dismissed = new Set(), openDiffs = new Set(), events = new Map(), deltas = new Map(), drafts = new Map(), busyActions = new Map();
 const sessionKey = c => JSON.stringify([c.corps_id, c.session_id]);
 const current = () => corps.find(r => r.corps_id === selected);
 const visible = () => corps.filter(c => scope === "all" || c.root === root);
@@ -335,8 +335,11 @@ function drawFeed(c, log) {
       <div class="task">${esc(t.full_task || t.task)}</div><p>${esc(t.full_text || t.summary || (t.seq===c.turn_id?labels[status(c)]:"无文本结果"))}</p>
       </article>`).join("");
   } else if (section === "journal") {
-    html += (log.changes||[]).slice().reverse().map(ch =>
-      `<details><summary><strong>${esc(ch.path)}</strong>${esc(ch.actor)} · ${esc(ch.via)}</summary><pre>${diff(ch.patch)}</pre></details>`).join("");
+    const sk = sessionKey(c);
+    html += (log.changes||[]).slice().reverse().map((ch, idx) => {
+      const dk = sk + ":" + (ch.seq != null ? String(ch.seq) : [ch.path, ch.actor, ch.via, idx].join(":"));
+      return `<details data-diff-key="${esc(dk)}"${openDiffs.has(dk) ? " open" : ""}><summary><strong>${esc(ch.path)}</strong>${esc(ch.actor)} · ${esc(ch.via)}</summary><pre>${diff(ch.patch)}</pre></details>`;
+    }).join("");
   } else if (section === "board") {
     html += (log.entries||[]).slice().reverse().map(e => `<article><div class="row"><strong>@${esc(e.actor)}</strong>
       <time>${stamp(e.ts_ms)}</time></div><p>${esc(e.content)}</p></article>`).join("");
@@ -346,6 +349,12 @@ function drawFeed(c, log) {
   }
   const empty = {tail_turns:"还没有任务记录",journal:"暂无文件变更",board:"本项目的战情板暂无消息",events:"保持连接后，这里会显示新的工具调用与兵团事件"};
   const panel = $(".feed");
+  if (section === "journal") {
+    panel.querySelectorAll("details[data-diff-key]").forEach(d => {
+      if (d.open) openDiffs.add(d.dataset.diffKey);
+      else openDiffs.delete(d.dataset.diffKey);
+    });
+  }
   if (lastFeed !== html+section) {
     lastFeed = html+section;
     panel.innerHTML = html || `<p class="empty">${empty[section]}</p>`;
@@ -473,6 +482,13 @@ async function refresh(force = false) {
     for (const k of deltas.keys()) if (!liveIds.has(k)) deltas.delete(k);
     const liveSessions = new Set(corps.map(sessionKey));
     for (const k of drafts.keys()) if (!liveSessions.has(k)) drafts.delete(k);
+    for (const dk of openDiffs) {
+      let alive = false;
+      for (const sk of liveSessions) {
+        if (dk.startsWith(sk + ":")) { alive = true; break; }
+      }
+      if (!alive) openDiffs.delete(dk);
+    }
     for (const a of dismissed) if (!liveApprovals.has(a)) dismissed.delete(a);
     if (selected === undefined || (selected !== null && !current())) {
       const first = corps.find(c => c.online && c.root === root) || corps[0];
@@ -673,6 +689,13 @@ document.addEventListener("click", async ev => {
 });
 
 $("#decision").addEventListener("cancel", ev => {ev.preventDefault();later();});
+document.addEventListener("toggle", ev => {
+  const d = ev.target;
+  if (d && d.matches && d.matches("details[data-diff-key]")) {
+    if (d.open) openDiffs.add(d.dataset.diffKey);
+    else openDiffs.delete(d.dataset.diffKey);
+  }
+}, true);
 $("#filter").addEventListener("input", renderList);
 document.addEventListener("input", ev => {
   if (ev.target.closest("#composer"))

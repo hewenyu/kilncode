@@ -103,6 +103,7 @@ class TerminalExit(CLI):
         os.write(win.master, b"\014")
         win.send("/clear")
         output += win.expect("已开始新对话")
+        output += win.expect("plain ›")
         win.send("exit")
         output += win.expect("kilncode resume plain")
         self.assertEqual(win.p.wait(timeout=3), 0)

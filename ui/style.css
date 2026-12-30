@@ -252,3 +252,39 @@ dialog code { background:#f2f4f7; border-radius:4px; padding:3px 6px }
   .controls .btn { padding:5px 11px }
   .tabs button { font-size:12.5px }
 }
+@media(prefers-color-scheme:dark) {
+  :root {
+    --ink:#e7ecf3; --sub:#9ca7b8; --line:#2a3140; --base:#0f131a; --muted:#7b8698;
+    --coal:#141922; --orange:#f58552; --warm:#342218; --green:#3cd09a; --red:#f87171;
+  }
+  header,.card,dialog { background:#171c26 }
+  .icon:hover { background:#ffffff12; color:var(--ink) }
+  .title p,.feed article p,.feed summary,dialog p { color:#a9b4c4 }
+  .btn { background:#1e2432; border-color:#30394b; color:#dce4f0 }
+  .btn:not(:disabled):hover { background:#273041; border-color:#44516b }
+  .btn.primary { background:#f2733d; border-color:#f2733d; color:#11151d }
+  .btn.primary:hover { background:#ff8855 }
+  .btn.danger:hover { background:#351c20; border-color:#693036 }
+  .state { --paint:#aeb9c8; --tint:#232a38 }
+  .running { --paint:#48db9f; --mark:#24c78c; --tint:#133128 }
+  .waiting { --paint:#f7b85e; --mark:#f6a43c; --tint:#332615 }
+  .error { --paint:#f87171; --mark:#ee6663; --tint:#341a1d }
+  .idle { --paint:#7ab6f7; --mark:#6d9edc; --tint:#16263b }
+  .map { border-color:var(--line); background:radial-gradient(#2a3345 .85px,transparent 1px) 0 0/15px 15px,#121721 }
+  .node { background:#1b2230; border-color:#313b4e }
+  .glyph { background:#242e40; color:#a8b8cf }
+  .lead .glyph,.tile .glyph { background:#382217; color:#ff9e6d }
+  .children .node.running .glyph { background:#133128; color:#48db9f }
+  .route+.route,.tabs,.feed article+article,.feed details+details,.tile .foot { border-color:#262d3c }
+  select,textarea { background:#121721; border-color:#30394b; color:var(--ink) }
+  select:disabled { background:#1a202d; color:#7c8799 }
+  .track { background:#252c3b }
+  .track:after { background:repeating-linear-gradient(90deg,transparent 0,transparent calc(5% - 2px),#171c26 calc(5% - 2px),#171c26 5%) }
+  pre { background:#121721; color:#d5dde8; border-color:#2b3344 }
+  pre .add { color:#4ade80 }
+  pre .del { color:#f87171 }
+  pre .hunk { color:#7ab6f7 }
+  dialog code { background:#232b3a }
+  #notice { background:#283142; color:#eef2f8 }
+  .onboarding .glyph { background:#382217; color:#ff9e6d }
+}

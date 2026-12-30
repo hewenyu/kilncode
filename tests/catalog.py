@@ -6,6 +6,10 @@ from support import CLI, KEY, Window, answer, call
 
 
 def new_model_limits(win, window="", ratio=""):
+    frame = win.expect("确认添加") + win.expect("Esc 返回")
+    if not window and not ratio:
+        return frame
+    win.send("调整上下文窗口")
     win.expect("上下文窗口")
     win.send(window)
     win.expect("自动压缩比例")
@@ -36,9 +40,11 @@ roles:
         self.file.write_text('providers: {custom: {base_url: "https://example.com"}}')
         win = Window(self.env, self.root, "first", dimensions=(10, 36))
         self.addCleanup(win.exit)
-        for prompt, value in [("Enter 开始配置", ""), ("Base URL", self.env["KILNCODE_BASE_URL"]),
+        for prompt, value in [("Enter 开始配置", ""), ("选择服务预设", "自定义服务 (OpenAI"),
+                              ("Base URL", self.env["KILNCODE_BASE_URL"]),
                               ("输入 API 密钥", KEY), ("选择模型", "model-1"), ("选择推理强度", "high"),
-                              ("执行模型", ""), ("上下文窗口", "256K"), ("自动压缩比例", "80%")]:
+                              ("确认提供商", "调整上下文窗口"), ("上下文窗口", "256K"),
+                              ("自动压缩比例", "80%")]:
             win.expect(prompt)
             win.send(value)
         self.assertIn("256K · 压缩阈值 80%（约 204.8K）", win.expect("确认提供商"))
@@ -82,16 +88,15 @@ roles:
         win.expect("发现 2 个新模型")
         win.send("model-2")
         new_model_limits(win, "1M", "90%")
-        for label in ("自动压缩比例", "上下文窗口", "发现 2 个新模型"):
-            os.write(win.master, b"\033")
-            win.expect(label)
+        os.write(win.master, b"\033")
+        win.expect("发现 2 个新模型")
         self.assertEqual(before, self.file.read_bytes())
         win.expect("筛选  model-2")
         os.write(win.master, b"\025")
         self.add_model(win, "model-3")
         self.assertNotIn("model-2", self.file.read_text())
         saved = json.loads(self.cli("models", "--model", "model-3").stdout)["routing"]["commander"]
-        self.assertEqual((saved["context_limit"], saved["compact_ratio"]), (128000, 0.8))
+        self.assertEqual((saved["context_limit"], saved["compact_ratio"]), (200000, 0.8))
         win.send("刷新")
         win.expect("发现 1 个新模型")
         self.add_model(win, "model-2", "512K", "90%")
@@ -183,7 +188,7 @@ roles:
                               ("输入 API 密钥", temporary), ("密钥保存方式", "仅本次"),
                               ("本次会话已设置", "/provider"), ("选择 API 提供商", "lab"),
                               ("选择模型", "刷新"), ("发现 2 个新模型", "model-2"),
-                              ("上下文窗口", ""), ("自动压缩比例", ""), ("确认添加", ""),
+                              ("确认添加", ""),
                               ("已添加 1 个模型", "model-2"), ("选择推理强度", "low"),
                               ("仅本次会话", ""), ("temp ›", "hello")]:
             self.assertNotIn(temporary, win.expect(prompt))
@@ -318,6 +323,19 @@ roles:
         self.assertEqual(len(json.loads(self.cli("models", cwd=self.base).stdout)
                              ["candidates"]["executor"]), 2)
 
+    def test_add_and_switch_immediately_applies_new_model(self):
+        win = self.models()
+        win.send("刷新")
+        win.expect("发现 2 个新模型")
+        win.send("model-2")
+        frame = win.expect("确认添加") + win.expect("Esc 返回")
+        self.assertIn("200K · 压缩阈值 80%", frame)
+        win.send("添加并立即切换")
+        win.expect("已添加并切换 主力模型 model-2")
+        win.expect("library ›")
+        self.assertEqual(self.rpc("library")["routing"]["commander"]["model"], "model-2")
+        self.assertEqual(self.rpc("library")["routing"]["commander"]["context_limit"], 200000)
+
 
 class LargeCatalog(CLI):
     def large_catalog(self, cols, command="/model"):
@@ -339,9 +357,10 @@ profiles:
         self.addCleanup(lambda: os.write(win.master, b"\003") if win.p.poll() is None else None)
         win.expect("输入任务")
         win.send(command)
-        win.expect("选择角色" if command == "/model" else "选择 API 提供商")
-        win.expect("Esc 返回")
-        win.send("")
+        if command != "/model":
+            win.expect("选择 API 提供商")
+            win.expect("Esc 返回")
+            win.send("")
         first = win.expect("Esc 返回")
         self.assertIn("选择模型", first)
         return win, ids, first
@@ -383,9 +402,8 @@ profiles:
         self.assertIn("private-fast", frame)
         self.assertIn("512K", frame)
         self.assertIn("90%", frame)
-        for label in ("自动压缩比例", "上下文窗口", "选择模型"):
-            os.write(win.master, b"\033")
-            win.expect(label)
+        os.write(win.master, b"\033")
+        win.expect("选择模型")
         self.assertNotIn(candidate, (self.home / "config.yaml").read_text())
         self.assertFalse(self.api.requests)
 
