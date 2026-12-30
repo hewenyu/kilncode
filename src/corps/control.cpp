@@ -352,10 +352,10 @@ void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used
     };
     auto append_utf8_capped = [](std::string& dst, std::string_view src, size_t max_bytes) {
         if (src.empty() || dst.size() >= max_bytes) return;
-        size_t room = max_bytes - dst.size();
-        if (src.size() > room)
-            while (room > 0 && (static_cast<unsigned char>(src[room]) & 0xc0) == 0x80) --room;
-        dst.append(src.data(), room);
+        size_t take = std::min(src.size(), max_bytes - dst.size());
+        if (take < src.size())
+            while (take > 0 && (static_cast<unsigned char>(src[take]) & 0xc0) == 0x80) --take;
+        dst.append(src.data(), take);
     };
     auto update_rate = [&] {
         if (!telemetry_.has_delta) return;
