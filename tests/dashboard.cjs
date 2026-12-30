@@ -268,6 +268,96 @@ async function authChannelAndStateHygiene(browser) {
   }
 }
 
+async function approvalCardAndUnitStateLive(browser) {
+  const page = await browser.newPage({viewport: {width: 1280, height: 900}});
+  await page.addInitScript(() => {
+    const request = window.fetch;
+    window.fetch = (url, init) => url === "/api/events" ? new Promise(() => {}) : request(url, init);
+    window.setInterval = () => 0;
+  });
+  await page.goto(process.env.DASHBOARD_URL);
+  await page.waitForSelector("#title .state");
+  const result = await page.evaluate(() => {
+    const base = current();
+    const id = base.corps_id;
+    const unit = {
+      name: "worker-a",
+      actor: id + "/wave-01/worker-a",
+      status: "thinking",
+      started: true,
+      task: "update foo",
+      model: "mock-model",
+      files: ["src/foo.cpp"],
+    };
+    const editApproval = {
+      approval_id: "ap_edit_danger",
+      actor: id,
+      tool_name: "edit_file",
+      audit_reason: "dangerous edit requires review",
+      allow_whitelist: false,
+      arguments: {
+        path: "src/foo.cpp",
+        delete: true,
+        replace_all: true,
+        old_str: "old line 1\nold line 2",
+        new_str: "new line 1\nnew line 2",
+      },
+    };
+    corps = [{...base, online: true, status: "awaiting_approval", active_units: [unit],
+      pending_approvals: [editApproval]}];
+    selected = id;
+    dismissed.clear();
+    render(true);
+    const d = document.querySelector("#decision");
+    const delLines = [...d.querySelectorAll(".edit-diff .diff-del")].map(el => el.textContent);
+    const addLines = [...d.querySelectorAll(".edit-diff .diff-add")].map(el => el.textContent);
+    const hasDeleteBadge = Boolean(d.querySelector(".badge.danger")?.textContent.includes("删除文件"));
+    const hasReplaceBadge = Boolean(d.querySelector(".badge.warning")?.textContent.includes("整文件替换"));
+    const wlBtn = d.querySelector('[data-verdict="allow_and_whitelist"]');
+    const wlDisabled = Boolean(wlBtn && wlBtn.disabled && wlBtn.dataset.locked === "1");
+    d.close();
+
+    // Positive control: allow_whitelist omitted keeps whitelist button enabled.
+    const {allow_whitelist: _, ...defaultApproval} = editApproval;
+    corps = [{...base, online: true, status: "awaiting_approval", active_units: [unit],
+      pending_approvals: [{...defaultApproval, approval_id: "ap_edit_ok"}]}];
+    approvals(true);
+    const wlEnabledWhenAllowed = !d.querySelector('[data-verdict="allow_and_whitelist"]').disabled;
+    d.close();
+
+    // Live unit_state updates #topology without full snapshot refresh.
+    corps = [{...base, online: true, status: "thinking", active_units: [unit], pending_approvals: []}];
+    render(true);
+    event({type: "unit_state", corps_id: id, actor: unit.actor, status: "tool_running",
+      phase: "tool", tool: "edit_file", path: "src/foo.cpp", output_tokens: 420, tok_s: 35, cache_pct: 80});
+    const liveTool = document.querySelector("#topology .unit-live")?.textContent || "";
+    event({type: "unit_state", corps_id: id, actor: unit.actor, phase: "retrying", retry_sec: 5});
+    const retryEl = document.querySelector("#topology .unit-live.retry");
+    const liveRetry = retryEl ? retryEl.textContent : "";
+    // Unknown actor must be ignored safely.
+    event({type: "unit_state", corps_id: id, actor: "nonexistent/worker", status: "error", tool: "bad"});
+    const stillRetry = document.querySelector("#topology .unit-live.retry")?.textContent || "";
+    event({type: "unit_state", corps_id: id, actor: unit.actor, status: "done", retry_sec: 0});
+    const clearedOnDone = !document.querySelector("#topology .unit-live");
+    return {delLines, addLines, hasDeleteBadge, hasReplaceBadge, wlDisabled, wlEnabledWhenAllowed,
+      liveTool, liveRetry, stillRetry, clearedOnDone};
+  });
+  await page.close();
+  assert.deepEqual(result.delLines, ["- old line 1", "- old line 2"]);
+  assert.deepEqual(result.addLines, ["+ new line 1", "+ new line 2"]);
+  assert.equal(result.hasDeleteBadge, true);
+  assert.equal(result.hasReplaceBadge, true);
+  assert.equal(result.wlDisabled, true);
+  assert.equal(result.wlEnabledWhenAllowed, true);
+  assert.match(result.liveTool, /edit_file · src\/foo\.cpp/);
+  assert.match(result.liveTool, /↓420/);
+  assert.match(result.liveTool, /~35 tok\/s/);
+  assert.match(result.liveTool, /缓存 80%/);
+  assert.match(result.liveRetry, /重试倒计时 5s/);
+  assert.equal(result.stillRetry, result.liveRetry);
+  assert.equal(result.clearedOnDone, true);
+}
+
 async function run() {
   const errors = [];
   const browser = await chromium.launch({
@@ -277,6 +367,7 @@ async function run() {
   try {
     await streamOrdering(browser);
     await authChannelAndStateHygiene(browser);
+    await approvalCardAndUnitStateLive(browser);
     const page = await browser.newPage({viewport: {width: 1450, height: 960}});
     page.setDefaultTimeout(5000);
     page.on("pageerror", error => errors.push(error.message));
