@@ -60,9 +60,12 @@ void bind_key(Json& profile, const std::string& slot) {
     profile["api_key_env"] = slot;
     if (profile.contains("auth")) {
         auto& auth = profile.at("auth");
+        if (!auth.is_object()) throw Error("profile auth must be an object");
         auth["kind"] = "api_key";
         auth.erase("api_key_envs");
-        if (auth.value("scheme", "") == "none") auth.erase("scheme");
+        if (auth.contains("scheme") && auth.at("scheme").is_string() &&
+            auth.at("scheme").get<std::string>() == "none")
+            auth.erase("scheme");
     }
 }
 
@@ -96,16 +99,25 @@ void set_default(Json& roles, const std::string& role, const std::string& id, co
 } // namespace
 
 std::vector<std::string> discover_models(const std::string& url, const std::string& key,
-                                         const Pump& tick, std::map<std::string, uint32_t>& advertised) {
+                                         const Pump& tick, std::map<std::string, uint32_t>& advertised,
+                                         ProtocolKind protocol, std::string_view key_env) {
     advertised.clear();
     validate_base_url(url);
-    auto path = api_key_endpoint(url, ProtocolKind::OpenAIResponses, {});
+    auto path = api_key_endpoint(url, protocol, {});
     path.replace(path.rfind('/'), std::string::npos, "/models");
     std::vector<std::pair<std::string, std::string>> headers;
     if (!key.empty()) {
         validate_provider_key(key);
-        headers.emplace_back("Authorization", "Bearer " + key);
+        const bool bearer = protocol == ProtocolKind::OpenAIResponses ||
+                            key_env.ends_with("_AUTH_TOKEN") ||
+                            key_env.ends_with("_BEARER_TOKEN");
+        if (bearer)
+            headers.emplace_back("Authorization", "Bearer " + key);
+        else
+            headers.emplace_back("x-api-key", key);
     }
+    if (protocol == ProtocolKind::AnthropicMessages)
+        headers.emplace_back("anthropic-version", "2023-06-01");
     const auto reply = http_get_json(path, headers, false, {key}, tick);
     const auto& items = reply.contains("data") ? reply.at("data") :
                         reply.contains("models") ? reply.at("models") : reply;
@@ -134,25 +146,44 @@ std::vector<std::string> discover_models(const std::string& url, const std::stri
 }
 
 void Settings::expand_providers(Json& layer) {
-    Json providers = layer.value("providers", Json::object());
+    if (!layer.is_object()) throw Error("configuration must be a mapping");
+    Json providers = layer.contains("providers") ? layer.at("providers") : Json::object();
     if (!providers.is_object()) throw Error("providers must be a mapping");
     for (const auto& [name, provider] : providers.items()) {
         if (!identifier(name) || !provider.is_object()) throw Error("invalid provider definition");
+        for (const auto& [k, v] : provider.items()) {
+            (void)v;
+            if (k != "base_url" && k != "protocol" && k != "api_key" && k != "api_key_env" &&
+                k != "require_key")
+                throw Error("unknown key '" + k + "' under providers." + name);
+        }
         custom_providers.insert(name);
     }
     layer.erase("providers");
     if (!layer.contains("profiles") || !layer["profiles"].is_object()) return;
     for (auto& [id, profile] : layer.at("profiles").items()) {
         if (!profile.is_object()) continue;
-        auto name = profile.value("provider", "");
+        if (profile.contains("provider") && !profile.at("provider").is_string())
+            throw Error(id + ": provider must be a string");
+        auto name = profile.contains("provider") ? profile.at("provider").get<std::string>()
+                                                 : std::string{};
         const bool custom = providers.contains(name);
         auto& source = custom ? providers.at(name) : profile;
         if (custom) {
-            if (!source.is_object() || profile.contains("base_url") || profile.contains("api_key"))
-                throw Error("configure base_url and api_key once under providers." + name);
-            const auto url = source.value("base_url", "");
+            if (!source.is_object() || profile.contains("base_url") || profile.contains("api_key") ||
+                profile.contains("protocol") || profile.contains("api_key_env"))
+                throw Error("configure base_url, protocol, api_key and api_key_env once under providers." +
+                            name);
+            if (source.contains("base_url") && !source.at("base_url").is_string())
+                throw Error("providers." + name + ".base_url must be a string");
+            const auto url = source.contains("base_url") ? source.at("base_url").get<std::string>()
+                                                         : std::string{};
             validate_base_url(url);
-            const auto protocol = source.value("protocol", "responses");
+            if (source.contains("protocol") && !source.at("protocol").is_string())
+                throw Error("providers." + name + ".protocol must be a string");
+            const auto protocol = source.contains("protocol")
+                                      ? source.at("protocol").get<std::string>()
+                                      : std::string("responses");
             if (protocol != "responses" && protocol != "messages")
                 throw Error("provider protocol must be responses or messages");
             profile["base_url"] = url;
@@ -161,11 +192,21 @@ void Settings::expand_providers(Json& layer) {
                 profile["reasoning"] = response_levels();
             if (source.contains("api_key_env")) profile["api_key_env"] = source.at("api_key_env");
         }
-        if (source.contains("api_key") || source.value("require_key", false)) {
+        if (source.contains("require_key") && !source.at("require_key").is_boolean())
+            throw Error("require_key must be a boolean");
+        if (source.contains("api_key") && !source.at("api_key").is_string())
+            throw Error("api_key must be a string");
+        if (source.contains("api_key") ||
+            (source.contains("require_key") && source.at("require_key").get<bool>())) {
             if (source.contains("api_key_env")) throw Error("choose api_key or api_key_env");
-            const auto key = source.value("api_key", "");
+            const auto key =
+                source.contains("api_key") ? source.at("api_key").get<std::string>() : std::string{};
             if (!key.empty()) validate_provider_key(key);
-            const auto slot = key_slot(id, profile.value("base_url", ""));
+            if (profile.contains("base_url") && !profile.at("base_url").is_string())
+                throw Error(id + ": base_url must be a string");
+            const auto base = profile.contains("base_url") ? profile.at("base_url").get<std::string>()
+                                                           : std::string{};
+            const auto slot = key_slot(id, base);
             secrets[slot] = key;
             key_sources_[id] = key.empty() ? "未设置" : "config.yaml";
             profile.erase("api_key");
@@ -205,6 +246,10 @@ std::string Settings::save_provider(const ProviderSetup& setup, const ModelProfi
         for (const auto& [id, m] : global.profiles)
             if (m.provider == name && m.model == setup.model)
                 throw Error("模型列表已在其他会话更新，请重新打开配置。");
+        if (!file.yaml.contains("providers") || !file.yaml.at("providers").is_object() ||
+            !file.yaml.at("providers").contains(name) ||
+            !file.yaml.at("providers").at(name).is_object())
+            throw Error("提供商已变更，请重新打开配置。");
         provider = file.yaml.at("providers").at(name);
         // A session key follows models from the same confirmed service. Leave
         // the saved key (or environment variable) in the user file untouched.
@@ -375,11 +420,19 @@ Json Settings::worker_route(const std::string& name) const {
 }
 
 void Settings::restore_worker_route(const std::string& name, const Json& route) {
+    if (!route.is_object() || !route.contains("target") || !route.at("target").is_string())
+        throw Error("invalid worker route");
     auto it = profiles.find(name);
-    if (it == profiles.end() || route.at("target") != it->second.target_id())
+    if (it == profiles.end() || route.at("target").get<std::string>() != it->second.target_id())
         throw Error("执行模型配置已变更，请重新打开会话。");
     auto& m = it->second;
-    const auto limit = route.at("context_limit").get<uint32_t>();
+    if (!route.contains("context_limit") || !route.at("context_limit").is_number_integer())
+        throw Error("invalid worker route context_limit");
+    const auto raw_limit = route.at("context_limit").get<int64_t>();
+    if (raw_limit < 64 || raw_limit > 16000000) throw Error("上下文窗口或压缩比例超出范围。");
+    if (!route.contains("compact_ratio") || !route.at("compact_ratio").is_number())
+        throw Error("invalid worker route compact_ratio");
+    const auto limit = static_cast<uint32_t>(raw_limit);
     const auto ratio = route.at("compact_ratio").get<double>();
     validate_window(limit, ratio);
     m.context_limit = limit;
@@ -387,6 +440,8 @@ void Settings::restore_worker_route(const std::string& name, const Json& route) 
 
     // The existing secrets frame carries the key. A freshly loaded environment-based
     // or anonymous profile still needs its in-memory binding to that slot restored.
+    if (!route.contains("session_key") || !route.at("session_key").is_boolean())
+        throw Error("invalid worker route session_key");
     if (route.at("session_key").get<bool>()) {
         const auto slot = key_slot(name, m.base_url);
         if (!secrets.contains(slot) || secrets.at(slot).empty()) throw Error("缺少本次会话密钥。");

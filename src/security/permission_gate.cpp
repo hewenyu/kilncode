@@ -316,9 +316,17 @@ PermissionGate::PermissionGate(const Settings& cfg, const Harness& files, const 
       policy_dir_(policy_dir.empty() ? cfg.paths.run : std::move(policy_dir)) {}
 
 bool PermissionGate::whitelisted(const std::string& name, const Json& args,
-                                 bool* via_shell_prefix) const {
+                                 bool* via_shell_prefix,
+                                 std::string* checked_fingerprint) const {
     if (via_shell_prefix) *via_shell_prefix = false;
+    if (checked_fingerprint) checked_fingerprint->clear();
     const auto& rules = cfg_.data.at("corps_defaults").at("whitelist");
+    const bool is_plugin = plugins_.find_any(name) != nullptr;
+    std::string plugin_fp;
+    auto ensure_fp = [&]() -> const std::string& {
+        if (is_plugin && plugin_fp.empty()) plugin_fp = plugins_.fingerprint(name);
+        return plugin_fp;
+    };
     auto permanent = load_json(policy_dir_ / (corps_id_ + ".whitelist.json"));
     if (!permanent.empty()) {
         bool has_tool = false;
@@ -330,8 +338,10 @@ bool PermissionGate::whitelisted(const std::string& name, const Json& args,
             }
         }
         if (has_tool &&
-            permanent.contains(approvals_.whitelist_hash(name, args, plugins_.fingerprint(name))))
+            permanent.contains(approvals_.whitelist_hash(name, args, ensure_fp()))) {
+            if (checked_fingerprint && !plugin_fp.empty()) *checked_fingerprint = plugin_fp;
             return true;
+        }
     }
     if (name == "shell") {
         if (!args.is_object() || !args.contains("command") || !args.at("command").is_string())
@@ -344,14 +354,18 @@ bool PermissionGate::whitelisted(const std::string& name, const Json& args,
             }
         return false;
     }
-    if (plugins_.find_any(name) && !plugins_.global(name)) return false;
+    if (is_plugin && !plugins_.global(name)) return false;
     if (!contains(rules.at("allowed_tools"), name)) {
         auto* plugin = plugins_.find(name);
         if (!plugin ||
             !plugin->value("harness", Json::object()).value("default_whitelisted", false))
             return false;
     }
-    if (!args.is_object() || !args.contains("path")) return true;
+    auto allow_with_fp = [&]() {
+        if (checked_fingerprint && is_plugin) *checked_fingerprint = ensure_fp();
+        return true;
+    };
+    if (!args.is_object() || !args.contains("path")) return allow_with_fp();
     if (!args.at("path").is_string()) return false;
     std::string path;
     try {
@@ -362,7 +376,7 @@ bool PermissionGate::whitelisted(const std::string& name, const Json& args,
     }
     for (const auto& item : rules.at("allowed_paths")) {
         auto glob = normalize_glob(item.get<std::string>());
-        if (match_path_glob(glob, path)) return true;
+        if (match_path_glob(glob, path)) return allow_with_fp();
     }
     return false;
 }
@@ -373,11 +387,13 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
                                const std::function<void()>& on_restore) {
     if (cfg_.permission == PermissionMode::Full) return {{"allowed", true}, {"source", "full"}};
     bool direct_exec = false;
-    if (whitelisted(name, args, &direct_exec)) {
+    std::string wl_fp;
+    if (whitelisted(name, args, &direct_exec, &wl_fp)) {
         log.append("audit_decision",
                    {{"tool_name", name}, {"decision", "allow"}, {"source", "whitelist"}});
         Json out = {{"allowed", true}, {"source", "whitelist"}};
         if (direct_exec) out["direct_exec"] = true;
+        if (!wl_fp.empty()) out["fingerprint"] = std::move(wl_fp);
         return out;
     }
     const bool is_shell = (name == "shell");
@@ -482,6 +498,8 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
         if (request.contains("fingerprint") &&
             request.at("fingerprint") != plugins_.fingerprint(name))
             return {{"allowed", false}, {"reason", "plugin changed while awaiting authorization"}};
+        if (decision.value("allowed", false) && !fingerprint.empty())
+            decision["fingerprint"] = std::move(fingerprint);
         return decision;
     } catch (const Cancelled&) {
         throw;

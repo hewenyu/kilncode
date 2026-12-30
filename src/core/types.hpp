@@ -86,7 +86,9 @@ struct ProviderSetup {
 bool valid_provider_model(const std::string& id);
 void validate_provider_key(const std::string& key);
 std::vector<std::string> discover_models(const std::string& url, const std::string& key,
-                                         const Pump& tick, std::map<std::string, uint32_t>& advertised);
+                                         const Pump& tick, std::map<std::string, uint32_t>& advertised,
+                                         ProtocolKind protocol = ProtocolKind::OpenAIResponses,
+                                         std::string_view key_env = {});
 struct Settings {
     Paths paths;
     Json data;
