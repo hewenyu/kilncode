@@ -157,6 +157,12 @@ jobs:
             echo "error: x86_64 kilncode must not link non-system libraries on macOS" >&2
             exit 1
           fi
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            ./build-x64/kilncode --version
+            python3 tests/cli_args.py build-x64/kilncode -v
+          else
+            echo "note: Rosetta unavailable on darwin/arm64 runner; skipping x86_64 smoke"
+          fi
           rm -rf build-x64
       - name: Exercise the embedded dashboard in Chrome
         run: |
