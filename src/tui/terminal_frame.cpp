@@ -411,11 +411,35 @@ Terminal::Request::~Request() { finish(); }
 void Terminal::Request::poll() {
     if (!frame_) return;
     auto now = Frame::Clock::now();
+    auto* screen = SessionScreen::current();
+    const bool color = frame_->panel.color;
     bool due = now >= frame_->repaint;
-    if (!due && !tui_detail::g_resized && !tui_detail::g_resumed && !tui_detail::readable(0)) return;
-    if (due) frame_->repaint = now + std::chrono::milliseconds(frame_->panel.color ? 120 : 1000);
+    bool pulse_due = screen && screen->pulse_dirty() && now >= frame_->pulse_repaint;
+    bool stream_due = screen && screen->changed() && !screen->details_open() &&
+                      now >= frame_->stream_repaint;
+    bool input_or_sig = tui_detail::g_resized || tui_detail::g_resumed || tui_detail::readable(0);
+    if (!due && !pulse_due && !stream_due && !input_or_sig) return;
+
+    // Fast body-only streaming flush keeps the live composer input row untouched.
+    if (stream_due && !due && !pulse_due && !input_or_sig && screen->editing() && !frame_->tasks) {
+        frame_->stream_repaint = now + std::chrono::milliseconds(color ? 33 : 250);
+        screen->refresh(true);
+        return;
+    }
+
+    if (due) frame_->repaint = now + std::chrono::milliseconds(color ? 120 : 1000);
+    if (screen && (pulse_due || due)) {
+        screen->clear_pulse_dirty();
+        frame_->pulse_repaint = now + std::chrono::milliseconds(color ? 50 : 250);
+    }
+    if (stream_due) frame_->stream_repaint = now + std::chrono::milliseconds(color ? 33 : 250);
+
     std::string unused;
     auto input = owner_->edit(*frame_, unused, {});
+    if (screen && screen->pulse_dirty()) {
+        screen->clear_pulse_dirty();
+        frame_->pulse_repaint = Frame::Clock::now() + std::chrono::milliseconds(color ? 50 : 250);
+    }
     if (input == Input::Pending) return;
     if (input == Input::Background || input == Input::QuitTask) {
         // Restore job control and flush visible text before handing off the TTY.
@@ -431,6 +455,7 @@ void Terminal::Request::poll() {
                 frame_ = std::make_unique<Frame>();
                 frame_->running = true;
                 frame_->started = started;
+                if (owner_->route_) frame_->route = owner_->route_();
             }
             return;
         }
@@ -444,10 +469,22 @@ void Terminal::Request::poll() {
 // repainted above the editor, so partial chunks never overwrite a draft.
 void Terminal::Request::append(std::string_view text) {
     if (!frame_ || text.empty()) return;
-    if (SessionScreen::current()) {
-        if (!frame_->streaming) std::cout << "  • ";
+    if (auto* screen = SessionScreen::current()) {
+        const bool first_chunk = !frame_->streaming;
+        if (first_chunk) std::cout << "  • ";
         std::cout << printable(text);
         frame_->streaming = true;
+        const auto now = Frame::Clock::now();
+        const auto interval = std::chrono::milliseconds(frame_->panel.color ? 33 : 250);
+        if (first_chunk) {
+            // Paint the first visible chunk immediately (0ms lag).
+            screen->mark_pulse_dirty();
+            frame_->stream_repaint = now + interval;
+            if (screen->editing() && !screen->details_open()) screen->refresh(true);
+        } else if (now >= frame_->stream_repaint) {
+            frame_->stream_repaint = now + interval;
+            if (screen->editing() && !screen->details_open()) screen->refresh(true);
+        }
         return;
     }
     if (!frame_->streaming) frame_->partial = "  • ";
@@ -473,6 +510,22 @@ void Terminal::Request::flush() {
     frame_->partial.clear();
     frame_->streaming = false;
     frame_->repaint = {};
+    frame_->stream_repaint = {};
+    frame_->pulse_repaint = {};
+}
+
+void Terminal::Request::retract() {
+    if (!frame_) return;
+    frame_->panel.clear();
+    if (frame_->streaming) {
+        if (auto* screen = SessionScreen::current()) screen->discard_partial();
+    }
+    frame_->partial.clear();
+    frame_->streaming = false;
+    frame_->repaint = {};
+    frame_->stream_repaint = {};
+    frame_->pulse_repaint = {};
+    frame_.reset();
 }
 
 void Terminal::Request::finish() {

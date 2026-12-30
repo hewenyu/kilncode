@@ -484,17 +484,40 @@ void Terminal::remember(Draft&& draft, const std::string& prompt) {
     position_ = history_.size();
 }
 
-bool Terminal::take_queued(std::string& prompt) {
-    if (!has_queued() || queue_paused_) return false;
+bool Terminal::has_pending_steer() const {
+    if (queue_paused_ || queued_.empty()) return false;
+    const bool any_steer = std::any_of(queued_.begin(), queued_.end(), [](const QueuedItem& item) {
+        return item.kind == QueueKind::Steer;
+    });
+    if (!any_steer) return false;
+    return route_ && route_() == queue_route_;
+}
+
+std::optional<std::string> Terminal::take_queued(bool steer_only, bool echo_prompt) {
+    if (!has_queued() || queue_paused_) return std::nullopt;
     if (!route_ || route_() != queue_route_) {
         pause_queue();
-        return false;
+        return std::nullopt;
     }
-    auto& next = queued_.front();
-    prompt = trim(next.expand(false));
-    std::cerr << prefix_ << " › " << printable(next.expand(true)) << "\n";
-    remember(std::move(next), prompt);
-    queued_.pop_front();
+    auto it = queued_.begin();
+    if (steer_only) {
+        it = std::find_if(queued_.begin(), queued_.end(), [](const QueuedItem& item) {
+            return item.kind == QueueKind::Steer;
+        });
+        if (it == queued_.end()) return std::nullopt;
+    }
+    auto item = std::move(*it);
+    queued_.erase(it);
+    auto prompt = trim(item.draft.expand(false));
+    if (echo_prompt) std::cerr << prefix_ << " › " << printable(item.draft.expand(true)) << "\n";
+    remember(std::move(item.draft), prompt);
+    return prompt;
+}
+
+bool Terminal::take_queued(std::string& prompt, bool steer_only, bool echo_prompt) {
+    auto taken = take_queued(steer_only, echo_prompt);
+    if (!taken) return false;
+    prompt = std::move(*taken);
     return true;
 }
 

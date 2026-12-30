@@ -44,6 +44,7 @@ class Corps : public WaveHost, public ToolHost {
     std::set<std::string> changes_;
     TurnDelivery delivery_;
     std::deque<MailItem> inbox_;
+    std::deque<std::string> rpc_steers_;
     std::set<std::pair<std::string, std::string>> inline_replies_;
     uint64_t board_cursor_ = 0, mail_cursor_ = 0, mail_read_ = 0;
     uint64_t turn_id_ = 0, wave_ = 0;
@@ -61,7 +62,8 @@ class Corps : public WaveHost, public ToolHost {
     std::string toggle_permission_mode();
 
     void shell_output(std::string_view chunk) override;
-    bool consume_steering(bool before_tools);
+    bool has_pending_steer() const;
+    bool consume_steering(bool before_tools, bool stream_preempt = false);
     void skip_remaining_calls_for_steering(
         const Json& calls, size_t from_index, const ModelProfile& used,
         const std::function<void(const std::string&, const Json&, const std::string&,

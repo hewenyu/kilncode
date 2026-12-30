@@ -171,14 +171,16 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     struct Done {
         bool& value;
         LiveTelemetry& telemetry;
+        std::deque<std::string>& rpc_steers;
         ~Done() {
             value = false;
             telemetry.active = false;
             telemetry.compacting = false;
             telemetry.in_thinking = false;
+            rpc_steers.clear();
             if (auto* view = SessionScreen::current()) view->end_turn();
         }
-    } done{busy_, telemetry_};
+    } done{busy_, telemetry_, rpc_steers_};
     user = cfg_.clean(trim(user));
     const bool resume_halted = halted_turn_ && !continuing &&
                                (user == "继续" || user == "continue" || user == "Continue" ||
@@ -232,6 +234,8 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             check();
             receive(false);
         }
+    int preempt_count = 0;
+    constexpr int kMaxPreemptsPerTurn = 16;
     for (int step = 0; step < opt_.steps; ++step) {
         check();
         sync_board();
@@ -252,6 +256,9 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         }
         meta_["tool"] = "";
         telemetry_.reset_attempt();
+        if (!unit_.active()) {
+            if (auto* screen = SessionScreen::current()) screen->record_reasoning_tokens(0);
+        }
         transition(CorpsState::Thinking);
         // A live model switch is for the next inference. Keep this response on its actual route.
         auto used = cfg_.active(role_);
@@ -305,6 +312,9 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             log_->append("upstream_retry", data, nullptr, &used);
             ++attempt;
             telemetry_.reset_attempt();
+            if (!unit_.active()) {
+                if (auto* screen = SessionScreen::current()) screen->record_reasoning_tokens(0);
+            }
             attempt_wall_start_ms = now_ms();
             telemetry_.timing.request_sent_ms = attempt_wall_start_ms;
             if (output) std::cerr << "\n  本次输出未完成，以上草稿已作废。";
@@ -318,11 +328,28 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             waiting.poll();
             check();
         };
+        auto should_preempt = [&] {
+            return preempt_count < kMaxPreemptsPerTurn && has_pending_steer();
+        };
         Json reply;
         try {
             attempt_wall_start_ms = now_ms();
             telemetry_.timing.request_sent_ms = attempt_wall_start_ms;
-            reply = exchange_model(cfg_, used, body, pump, delta, retry, on_progress);
+            reply = exchange_model(cfg_, used, body, pump, delta, retry, on_progress,
+                                   should_preempt);
+        } catch (const SteeringPreempted&) {
+            waiting.retract();
+            telemetry_.reset_attempt();
+            if (!unit_.active()) {
+                if (auto* screen = SessionScreen::current()) screen->record_reasoning_tokens(0);
+            }
+            const bool injected = consume_steering(true, /*stream_preempt=*/true);
+            if (!unit_.active()) {
+                if (auto* screen = SessionScreen::current()) screen->refresh(true);
+            }
+            ++preempt_count;
+            if (injected && preempt_count <= kMaxPreemptsPerTurn) --step;
+            continue;
         } catch (const AuthenticationError& e) {
             if (interactive_ && !step && !continuing && !inbound) throw RejectedInput(e.what());
             throw;
@@ -400,6 +427,11 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             if (swarm_rejected)
                 throw Error(outcome_ == WaveOutcome::Incomplete ? "incomplete wave; verify missing reports"
                                              : "swarm did not complete a successful wave");
+            if (!unit_.active() && !rpc_steers_.empty() && preempt_count < kMaxPreemptsPerTurn &&
+                consume_steering(true, /*stream_preempt=*/true)) {
+                ++preempt_count;
+                continue;
+            }
             // A pipe cannot retract failed attempts or intermediate tool progress.
             if (!live && !unit_.active() && !opt_.headless) {
                 if (!trim(commentary).empty())

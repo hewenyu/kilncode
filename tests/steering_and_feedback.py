@@ -3,6 +3,7 @@ partial delivery on halt, compaction preservation, and setup env-key reuse."""
 import http.server
 import json
 import os
+import socket
 import threading
 import time
 import unittest
@@ -81,22 +82,26 @@ class SteeringAndFeedback(CLI):
                 target = self.root / "pelican.html"
                 target.write_text("ORIGINAL")
                 v2 = self.root / "v2.html"
-                if v2.exists():
-                    v2.unlink()
-                waiting, release = threading.Event(), threading.Event()
-                self.addCleanup(release.set)
+                started = self.root / "steer_tool_started"
+                rel = self.root / "steer_tool_release"
+                for path in (v2, started, rel, self.root / "should-not-run"):
+                    path.unlink(missing_ok=True)
+                hold_cmd = (
+                    "touch steer_tool_started; while [ ! -f steer_tool_release ]; "
+                    "do sleep 0.05; done; echo tool1-done"
+                )
 
                 def respond(body, proto=proto):
                     if len(self.api.requests) == 1:
-                        waiting.set()
-                        release.wait(8)
                         if proto == "openai_responses":
                             return answer(
+                                call("shell", {"command": hold_cmd}, "c0"),
                                 call("edit_file", {"path": "pelican.html", "replace_all": True,
                                                    "new_str": "OVERWRITTEN"}, "c1"),
                                 call("shell", {"command": "touch should-not-run"}, "c2"),
                             )
                         return anthropic(
+                            use("shell", {"command": hold_cmd}, "t0"),
                             use("edit_file", {"path": "pelican.html", "replace_all": True,
                                               "new_str": "OVERWRITTEN"}, "t1"),
                             use("shell", {"command": "touch should-not-run"}, "t2"),
@@ -111,10 +116,11 @@ class SteeringAndFeedback(CLI):
                 name = "steer_" + proto.split("_")[0]
                 w = self.open_win(name, "--commander", commander)
                 self.send_cr(w, "update pelican")
-                self.assertTrue(waiting.wait(4))
+                self.wait(lambda: started.exists())
+                # Enter during active tool 1 queues a Steer that skips remaining unexecuted calls.
                 self.send_cr(w, steering)
-                w.expect("已加入中途引导", timeout=3)
-                release.set()
+                time.sleep(0.15)
+                rel.write_text("go")
                 out = w.expect("done v2", timeout=6)
                 w.expect(name + " ›", timeout=3)
                 self.assertIn("已注入补充指令", out)
@@ -140,6 +146,158 @@ class SteeringAndFeedback(CLI):
                     anthropic(text="cross-ok") if other == "budget" else answer(text="cross-ok")
                 )
                 self.cli("resume", name, "--commander", other, "continue")
+
+    def test_midturn_enter_preempts_inflight_stream_and_tab_does_not_preempt(self):
+        # 1. Enter during an active SSE stream preempts immediately (< 2.5s vs 10s block),
+        #    retracting the partial draft with zero upstream_retry or turn_error events.
+        stream_started = threading.Event()
+        stream_release = threading.Event()
+        sse_requests = []
+
+        class SlowSSEHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                sse_requests.append(body)
+                idx = len(sse_requests)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    if idx == 1:
+                        chunks = [
+                            {"type": "response.created", "response": {"id": "resp_slow", "status": "in_progress"}},
+                            {"type": "response.reasoning.delta", "delta": "long thinking..."},
+                            {"type": "response.output_text.delta", "delta": "stale draft"},
+                        ]
+                        for ev in chunks:
+                            self.wfile.write(("data: " + json.dumps(ev) + "\r\n\r\n").encode())
+                            self.wfile.flush()
+                        stream_started.set()
+                        stream_release.wait(10)
+                        done_ev = {"type": "response.completed", "response": answer(text="stale done")}
+                        self.wfile.write(("data: " + json.dumps(done_ev) + "\r\n\r\n").encode())
+                        self.wfile.flush()
+                    else:
+                        data = openai_sse(text="white static done")
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSSEHandler)
+        t = threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(stream_release.set)
+        self.config(profiles(f"http://127.0.0.1:{srv.server_port}"))
+
+        steer_text = "改成白底静态图"
+        w = self.open_win("preempt")
+        self.send_cr(w, "draw animated dark pelican")
+        self.assertTrue(stream_started.wait(4))
+        w.expect("stale draft", timeout=3)
+        t0 = time.monotonic()
+        self.send_cr(w, steer_text)
+        w.expect("已加入中途引导", timeout=3)
+        out = w.expect("white static done", timeout=4)
+        elapsed = time.monotonic() - t0
+        w.expect("preempt ›", timeout=3)
+        self.assertLess(elapsed, 2.5, f"expected instant stream preemption, took {elapsed:.2f}s")
+        self.assertIn("已注入补充指令", out)
+        self.assertEqual(len(sse_requests), 2)
+        second_text = json.dumps(sse_requests[1], ensure_ascii=False)
+        self.assertIn(steer_text, second_text)
+        self.assertIn("用户中途纠偏指令", second_text)
+        evts = self.events("preempt")
+        self.assertFalse(any(e["type"] in ("upstream_retry", "turn_error", "tool_call") for e in evts))
+        outputs = [e["payload"]["text"] for e in evts if e["type"] == "assistant_output"]
+        self.assertEqual(outputs, ["white static done"])
+        replayed = json.loads(self.cli("context", "preempt", "--step", "2").stdout)
+        self.assertEqual(replayed, sse_requests[1])
+        w.exit()
+
+        # 2. Tab (FollowUp) must NOT preempt an in-flight stream and must NOT skip step-1 tools.
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+        self.api.requests.clear()
+        tab_wait, tab_release = threading.Event(), threading.Event()
+        self.addCleanup(tab_release.set)
+
+        def tab_respond(body):
+            if len(self.api.requests) == 1:
+                tab_wait.set()
+                tab_release.wait(8)
+                return answer(call("edit_file", {"path": "keep_me.txt", "new_str": "NOT-SKIPPED"}, "k1"))
+            return answer(text="tab-done")
+
+        self.api.respond = tab_respond
+        w2 = self.open_win("tabkeep")
+        self.send_cr(w2, "create keep_me")
+        self.assertTrue(tab_wait.wait(4))
+        os.write(w2.master, b"follow up after step\t")
+        w2.expect("已排队 1 条", timeout=3)
+        time.sleep(0.25)
+        self.assertEqual(len(self.api.requests), 1, "Tab must not preempt in-flight model request")
+        tab_release.set()
+        out2 = w2.expect("tab-done", timeout=6)
+        w2.expect("tabkeep ›", timeout=3)
+        self.assertIn("已注入补充指令", out2)
+        self.assertEqual((self.root / "keep_me.txt").read_text(), "NOT-SKIPPED")
+        self.assertFalse(any(
+            e["type"] == "tool_result" and e["payload"].get("status") == "skipped_by_steering"
+            for e in self.events("tabkeep")
+        ))
+        self.assertIn("follow up after step", json.dumps(self.api.requests[1][2], ensure_ascii=False))
+
+    def test_uds_steer_rpc_preempts_active_turn_and_rejects_idle(self):
+        def raw_rpc(sock_path, payload):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(4)
+                s.connect(sock_path)
+                s.sendall((json.dumps(payload) + "\n").encode())
+                line = s.makefile("rb").readline()
+                return json.loads(line)
+
+        waiting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def respond(body):
+            if len(self.api.requests) == 1:
+                waiting.set()
+                release.wait(10)
+                return answer(text="stale-rpc-reply")
+            return answer(text="rpc-steered-ok")
+
+        self.api.respond = respond
+        w = self.open_win("rpcsteer")
+        sock_path = self.rows("rpcsteer")[0]["socket"]
+        # Idle and empty steers must be rejected cleanly.
+        idle_res = raw_rpc(sock_path, {"op": "steer", "content": "too early"})
+        self.assertFalse(idle_res["ok"])
+        self.assertIn("idle", idle_res["error"])
+        empty_res = raw_rpc(sock_path, {"op": "steer", "content": "   "})
+        self.assertFalse(empty_res["ok"])
+
+        self.send_cr(w, "slow task")
+        self.assertTrue(waiting.wait(4))
+        t0 = time.monotonic()
+        ack = raw_rpc(sock_path, {"op": "steer", "content": "rpc instant steer"})
+        self.assertEqual(ack, {"ok": True, "queued": True, "mode": "mid_turn_steer"})
+        out = w.expect("rpc-steered-ok", timeout=4)
+        elapsed = time.monotonic() - t0
+        w.expect("rpcsteer ›", timeout=3)
+        self.assertLess(elapsed, 2.5, f"expected instant UDS steer preemption, took {elapsed:.2f}s")
+        self.assertIn("已注入补充指令", out)
+        self.assertEqual(len(self.api.requests), 2)
+        second = json.dumps(self.api.requests[1][2], ensure_ascii=False)
+        self.assertIn("rpc instant steer", second)
+        self.assertIn("用户中途纠偏指令", second)
+        evts = self.events("rpcsteer")
+        self.assertFalse(any(e["type"] in ("upstream_retry", "turn_error") for e in evts))
 
     def test_tool_phase_typeahead_and_approval_preserve_draft_without_auto_approve(self):
         started = self.root / "tool_started"

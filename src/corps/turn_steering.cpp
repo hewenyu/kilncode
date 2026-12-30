@@ -10,19 +10,35 @@ void Corps::shell_output(std::string_view chunk) {
     if (auto* screen = SessionScreen::current()) screen->update_tool_preview(chunk);
 }
 
-bool Corps::consume_steering(bool before_tools) {
-    if (unit_.active() || !terminal_) return false;
-    terminal_->drain_tool_typeahead();
+bool Corps::has_pending_steer() const {
+    if (unit_.active()) return false;
+    return !rpc_steers_.empty() || (terminal_ && terminal_->has_pending_steer());
+}
+
+bool Corps::consume_steering(bool before_tools, bool stream_preempt) {
+    if (unit_.active()) return false;
     bool injected = false;
-    std::string steering;
-    while (terminal_->take_queued(steering)) {
+    auto inject = [&](std::string steering) {
         steering = cfg_.clean(trim(steering));
-        if (steering.empty()) continue;
+        if (steering.empty()) return;
         log_->append("context_note", {{"source", "user_steering"}, {"text", steering}});
-        std::cerr << "  ↳ 已注入补充指令"
-                  << (before_tools ? "（已拦截待执行工具）: " : ": ")
-                  << one_line(steering, 120) << "\n";
+        const char* suffix = stream_preempt ? "（将在下一推理步生效）: "
+                             : before_tools ? "（已拦截待执行工具）: "
+                                            : ": ";
+        std::cerr << "  ↳ 已注入补充指令" << suffix << one_line(steering, 120) << "\n";
         injected = true;
+    };
+    while (!rpc_steers_.empty()) {
+        auto next = std::move(rpc_steers_.front());
+        rpc_steers_.pop_front();
+        inject(std::move(next));
+    }
+    if (terminal_) {
+        terminal_->drain_tool_typeahead();
+        const bool steer_only = before_tools || stream_preempt;
+        while (auto next = terminal_->take_queued(steer_only, /*echo_prompt=*/false)) {
+            inject(std::move(*next));
+        }
     }
     return injected;
 }

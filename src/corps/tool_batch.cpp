@@ -317,7 +317,7 @@ void Corps::execute_tool_calls(const Json& calls, const Json& schemas, const Mod
 
     for (size_t i = 0; i < calls.size();) {
         check();
-        if (!unit_.active() && terminal_ && consume_steering(true)) {
+        if (!unit_.active() && consume_steering(true)) {
             skip_remaining_calls_for_steering(calls, i, used, track);
             break;
         }

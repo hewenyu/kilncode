@@ -145,7 +145,7 @@ SessionScreen::SessionScreen(const Json& meta, bool interactive)
     owned = 1;
     tty_ << enter << std::flush;
     out_ = std::cout.rdbuf(this);
-    err_ = std::cerr.rdbuf(this);
+    err_ = std::cerr.rdbuf(&err_buf_);
     if (!color_ || std::getenv("REDUCE_MOTION")) phase_ = 6;
 }
 
@@ -237,11 +237,31 @@ void SessionScreen::record_step_timing(const StepTiming& timing) {
     dirty_ = true;
 }
 
-void SessionScreen::record_reasoning_summary(std::string_view summary) {
-    auto cleaned = trim(plain(summary));
-    if (cleaned.empty()) return;
-    if (!reasoning_summary_.empty()) reasoning_summary_ += "\n";
-    reasoning_summary_ += cleaned;
+void SessionScreen::record_reasoning_summary(std::string_view delta, bool section_break) {
+    std::string cleaned = plain(delta);
+    bool changed = false;
+    if (section_break && !reasoning_summary_.empty()) {
+        if (!reasoning_summary_.ends_with("\n\n")) {
+            reasoning_summary_ += reasoning_summary_.ends_with('\n') ? "\n" : "\n\n";
+            changed = true;
+        }
+    }
+    if (!cleaned.empty()) {
+        if (section_break && trim(cleaned).empty()) {
+            cleaned.clear();
+        } else if (reasoning_summary_.empty()) {
+            size_t first = cleaned.find_first_not_of('\n');
+            if (first == std::string::npos) cleaned.clear();
+            else if (first > 0) cleaned.erase(0, first);
+        } else if (cleaned == "\n\n" && reasoning_summary_.ends_with("\n\n")) {
+            cleaned.clear();
+        }
+    }
+    if (!cleaned.empty()) {
+        reasoning_summary_ += cleaned;
+        changed = true;
+    }
+    if (!changed) return;
     if (reasoning_summary_.size() > 2048) {
         size_t drop = reasoning_summary_.size() - 2048;
         while (drop < reasoning_summary_.size() &&
@@ -250,6 +270,19 @@ void SessionScreen::record_reasoning_summary(std::string_view summary) {
         reasoning_summary_.erase(0, drop);
     }
     dirty_ = true;
+    pulse_dirty_ = true;
+}
+
+void SessionScreen::record_reasoning_tokens(std::int64_t tokens) {
+    if (tokens < 0 || tokens == reasoning_tokens_) return;
+    reasoning_tokens_ = tokens;
+    mark_pulse_dirty();
+}
+
+void SessionScreen::update_pulse() {
+    pulse_dirty_ = true;
+    dirty_ = true;
+    if (!editing_) refresh_impl(false, false);
 }
 
 void SessionScreen::open_approval_pane(const std::vector<std::string>& card_rows) {
@@ -336,6 +369,9 @@ void SessionScreen::clear(const std::string& notice) {
     tool_preview_.clear();
     last_timing_.reset();
     reasoning_summary_.clear();
+    reasoning_tokens_ = 0;
+    pulse_dirty_ = false;
+    partial_from_err_ = false;
     detail_top_ = 0;
     dock_focus_ = -1;
     report_ = std::string::npos;
@@ -407,18 +443,63 @@ bool SessionScreen::scroll(const std::string& key) {
     return true;
 }
 
+SessionScreen::int_type SessionScreen::ErrBuf::overflow(int_type ch) {
+    if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+        auto c = traits_type::to_char_type(ch);
+        owner->write_stream(&c, 1, true);
+    }
+    return traits_type::not_eof(ch);
+}
+
+std::streamsize SessionScreen::ErrBuf::xsputn(const char* data, std::streamsize count) {
+    return owner->write_stream(data, count, true);
+}
+
+void SessionScreen::flush_partial_line() {
+    if (partial_.empty()) return;
+    constexpr size_t limit = 512 * 1024;
+    auto content = plain(partial_);
+    partial_.clear();
+    if (!content.empty() || (!history_.empty() && !history_.back().empty())) {
+        bytes_ += content.size();
+        history_.push_back(std::move(content));
+    }
+    while (history_.size() > 2048 || bytes_ > limit) {
+        bytes_ -= history_.front().size();
+        history_.pop_front();
+        if (report_ && report_ != std::string::npos) --report_;
+        pending_ = 0;
+    }
+    dirty_ = true;
+}
+
+void SessionScreen::discard_partial() {
+    if (partial_.empty() || partial_from_err_) return;
+    partial_.clear();
+    dirty_ = true;
+}
+
 SessionScreen::int_type SessionScreen::overflow(int_type ch) {
     if (!traits_type::eq_int_type(ch, traits_type::eof())) {
         auto c = traits_type::to_char_type(ch);
-        xsputn(&c, 1);
+        write_stream(&c, 1, false);
     }
     return traits_type::not_eof(ch);
 }
 
 std::streamsize SessionScreen::xsputn(const char* data, std::streamsize count) {
+    return write_stream(data, count, false);
+}
+
+std::streamsize SessionScreen::write_stream(const char* data, std::streamsize count, bool is_err) {
     // Keep only the live scrollback in memory. The session journal remains complete.
     constexpr size_t limit = 512 * 1024;
-    std::string_view text(data, count);
+    if (count <= 0) return count;
+    std::string_view text(data, size_t(count));
+    // Flush uncommitted partial_ before switching between stdout (model text)
+    // and stderr (orthogonal status/activity lines) to prevent mid-line splicing.
+    if (!partial_.empty() && partial_from_err_ != is_err) flush_partial_line();
+    partial_from_err_ = is_err;
     while (!text.empty()) {
         auto n = text.find_first_of("\r\n");
         partial_.append(text.substr(0, n));
@@ -672,8 +753,9 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
             else if (text.starts_with("  ✓")) content = style(108, 28) + text + reset;
             else if (text.starts_with("  ×") || text.starts_with("kilncode:"))
                 content = style(210, 124) + text + reset;
-            else if (text.starts_with("  · 思考") || text.starts_with("    └ ") ||
-                     text.starts_with("      ")) content = muted + text + reset;
+            else if (text.starts_with("  · 思考") || text.starts_with("  ↷") ||
+                     text.starts_with("    └ ") || text.starts_with("      "))
+                content = muted + text + reset;
             else content = text;
         } else if (begin + i < total) content = live[begin + i - int(wrapped_.size())];
         if (stage && !offset_ && space - total >= 5 && cols >= 42) {
@@ -744,7 +826,7 @@ void SessionScreen::show(const TerminalSize& size, const std::vector<std::string
     draw(size, rows, row, col, active_row, band, placeholder, offset, title);
 }
 
-void SessionScreen::refresh(bool force) {
+void SessionScreen::refresh_impl(bool force, bool mark_editing_pulse) {
     if (overlay_ || suspended) return;
     const auto now = Clock::now();
     if (phase_ < 6 && now >= next_) {
@@ -757,6 +839,10 @@ void SessionScreen::refresh(bool force) {
         next_beat_ = now + std::chrono::milliseconds(150);
         dirty_ = true;
     }
+    if (editing_ && !force) {
+        if (mark_editing_pulse) pulse_dirty_ = true;
+        return;
+    }
     if (dirty_ && editing_ && force && page_) {
         draw(TerminalSize{}, {}, 0, 0, -1, 0, false, 0, {}, true);
     } else if (dirty_ && !editing_) {
@@ -766,4 +852,8 @@ void SessionScreen::refresh(bool force) {
              meta_.at("active_units").empty() ? "执行" : "蜂群");
     }
 }
+
+void SessionScreen::tick() { refresh_impl(false, false); }
+
+void SessionScreen::refresh(bool force) { refresh_impl(force, !force); }
 } // namespace kilncode
