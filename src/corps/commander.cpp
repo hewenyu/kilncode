@@ -867,7 +867,7 @@ int Corps::run() {
         terminal_.emplace(opt_.id);
         terminal_->set_mentions(cfg_.paths.root, [this] {
             std::vector<std::string> peers;
-            for (const auto& row : discover(cfg_.paths, true))
+            for (const auto& row : discover(cfg_.paths, true, /*reap=*/false))
                 if (row.value("online", false) && row.at("corps_id") != opt_.id)
                     peers.push_back(row.at("corps_id").get<std::string>());
             return peers;

@@ -446,7 +446,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
     if (unit.active() && reserved_tool(name))
         return {"executor cannot delegate or contact other commanders", "denied"};
     if (name == "corps_list") {
-        auto rows = discover(cfg.paths, a.value("all", false));
+        auto rows = discover(cfg.paths, a.value("all", false), /*reap=*/false);
         Json page = Json::array();
         size_t used = 2;
         for (size_t i = a.value("offset", 1) - 1; i < rows.size(); ++i) {
@@ -471,7 +471,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
         return {dump(page)};
     }
     if (name == "corps_inspect") {
-        auto target = find_corps(cfg.paths, a.at("corps_id"));
+        auto target = find_corps(cfg.paths, a.at("corps_id"), false, /*reap=*/false);
         auto file = fs::path(target.at("socket").get<std::string>()).parent_path().parent_path() /
                     "sessions" / (a.value("corps_id", "") + ".jsonl");
         for (auto field : {"socket", "pending_approvals", "reply_pending", "candidates"})
@@ -500,16 +500,38 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
             if (target.empty()) throw Error("target must not be empty");
             auto found = find_swarm_board(cfg.paths, target, /*reap=*/false);
             if (!found) throw Error("unknown swarm board: " + target);
-            return {dump(board_for_tool(*found, cfg, limit, output_limit))};
+            try {
+                return {dump(board_for_tool(*found, cfg, limit, output_limit))};
+            } catch (const Json::exception&) {
+                throw Error("damaged swarm board metadata: " + target);
+            }
         }
-        auto rows = discover_swarms(cfg.paths, a.value("all", false), /*reap=*/false);
+        size_t omitted = 0;
+        auto raw_rows = discover_swarms(cfg.paths, a.value("all", false), /*reap=*/false, &omitted);
+        std::vector<Json> rows;
+        rows.reserve(raw_rows.size());
+        for (auto& row : raw_rows) {
+            try {
+                (void)sanitize_swarm_public(row, nullptr, limit, /*include_pending_ids=*/false);
+                rows.push_back(std::move(row));
+            } catch (const Json::exception&) {
+                ++omitted;
+            }
+        }
         auto active = [](const Json& row) {
-            auto state = row.value("board_state", "open");
+            const auto state = row.contains("board_state") && row.at("board_state").is_string()
+                                   ? row.at("board_state").get<std::string>()
+                                   : std::string("open");
             return state == "open" || state == "running";
+        };
+        auto updated_of = [](const Json& row) {
+            return row.contains("updated_ms") && row.at("updated_ms").is_number_integer()
+                       ? row.at("updated_ms").get<int64_t>()
+                       : int64_t{};
         };
         std::sort(rows.begin(), rows.end(), [&](const Json& x, const Json& y) {
             if (active(x) != active(y)) return active(x);
-            auto tx = x.value("updated_ms", int64_t{}), ty = y.value("updated_ms", int64_t{});
+            auto tx = updated_of(x), ty = updated_of(y);
             if (tx != ty) return tx > ty;
             return x.at("session_id") < y.at("session_id");
         });
@@ -517,17 +539,25 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
         const auto offset = a.value("offset", size_t{1});
         Json page = {{"boards", Json::array()}, {"total", rows.size()}, {"offset", offset},
                      {"next_offset", rows.size()}, {"boards_omitted", rows.size()}};
+        if (omitted) page["invalid_boards_omitted"] = omitted;
         // Reserve the full envelope, including the longest possible cursor and remaining count.
         const auto budget = output_limit - dump(page).size();
         size_t used = 0;
         size_t index = std::min(offset - 1, rows.size());
         for (; index < rows.size(); ++index) {
-            auto board = board_for_tool(rows[index], cfg, limit, budget);
+            Json board;
+            try {
+                board = board_for_tool(rows[index], cfg, limit, budget);
+            } catch (const Json::exception&) {
+                ++omitted;
+                continue;
+            }
             used += dump(board).size() + (page["boards"].empty() ? 0 : 1);
             if (used > budget) break;
             page["boards"].push_back(std::move(board));
         }
         page["boards_omitted"] = rows.size() - index;
+        if (omitted) page["invalid_boards_omitted"] = omitted;
         if (index < rows.size())
             page["next_offset"] = index + 1;
         else

@@ -23,6 +23,7 @@ class ApprovalBroker {
                    int unit_channel, ApprovalConsoleHooks console, fs::path policy_dir = {});
     bool empty() const { return pending_.empty(); }
     Json pending_array() const;
+    std::optional<Json> pending_detail(const std::string& id) const;
     void enqueue_external(const Json& request);
     std::string first_pending_id() const;
     std::vector<Json> take_decisions_for(const std::string& actor);

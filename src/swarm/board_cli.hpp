@@ -25,7 +25,7 @@ inline std::string board_help(std::string_view sub) {
     std::string usage = "kilncode board " + std::string(sub) + " ";
     if (sub == "open")
         usage += "[--repo 目录]... [--name 名称]\n"
-                 "  默认在当前仓库开板，权限为 full。仅单仓可指定名称。-C 和 --repo 不能同时使用。\n";
+                 "  默认在当前仓库开板，未指定 --mode 时遵循全局 permission_mode（默认 full）。仅单仓可指定名称。-C 和 --repo 不能同时使用。\n";
     else if (sub == "list")
         usage += "[--all] [--limit N]\n"
                  "  默认列出本仓看板。--all 列出本机所有看板。\n";
@@ -45,7 +45,7 @@ inline std::string board_help(std::string_view sub) {
     else if (sub == "complete")
         usage += "<看板> --controller 接管者 --token 令牌\n";
     else if (sub == "approve")
-        usage += "<看板> <approval_id> allow_once|allow_and_whitelist|reject [--note 说明]\n";
+        usage += "<看板> <approval_id> (--show | allow_once|allow_and_whitelist|reject [--note 说明])\n";
     else if (sub == "stop" || sub == "close")
         usage += "(<看板> | --all)\n  --all 停止并关闭本机所有活跃看板，不能和 -C 同用。\n";
     else if (sub == "resume")
@@ -96,9 +96,12 @@ inline void validate_board_cli(const BoardOptions& opt, const std::set<std::stri
                        "--max-concurrent-units", "--approval-timeout"});
         if (flags.count("--unit") + flags.count("--units-json") + flags.count("--units-file") != 1)
             throw Error("board dispatch requires exactly one of --unit, --units-json, --units-file");
-    } else if (sub == "approve")
-        check(n == 3, {"--note"});
-    else if (sub == "stop" || sub == "close") {
+    } else if (sub == "approve") {
+        if (opt.show)
+            check(n == 2, {"--show"});
+        else
+            check(n == 3, {"--note"});
+    } else if (sub == "stop" || sub == "close") {
         check(opt.all ? n == 0 : n == 1, {"--all"});
         if (opt.all && flags.contains("-C"))
             throw Error("board " + sub + " --all cannot be restricted with -C");

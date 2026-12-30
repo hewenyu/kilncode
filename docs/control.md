@@ -92,7 +92,7 @@ with socket.socket(socket.AF_UNIX) as client:
 无需在每个仓库启动 kilncode 指挥官时，可直接用 `kilncode board` 在 1 个或多个仓库开启无指挥官蜂群看板，由开发者本人或外部 Agent（如 Claude Code、Codex）担任总指挥官并调用 kilncode 已配置的执行模型并发干活：
 
 ```sh
-# 在多个仓库提前开板（默认自动起名、full 模式、以 session_id 唯一标识）
+# 在多个仓库提前开板（默认自动起名、遵循全局权限模式，未配置时默认 full、以 session_id 唯一标识）
 kilncode board open --repo ~/src/api --repo ~/src/web --task "同步接口契约" --json
 
 # 单线接管并派发零历史短平快成员（完成后默认自动停跑为 stopped）
@@ -103,7 +103,8 @@ kilncode board dispatch <session_id> --controller claude-main \
 kilncode board list --all --json
 kilncode board read <session_id> --json
 
-# 若主动启用 --mode auto 且触发拦截，可用命令行裁决（无人响应按 --approval-timeout 自动拒绝）
+# 若主动启用 --mode auto 且触发拦截，可先查看脱敏详情再命令行裁决（无人响应按 --approval-timeout 自动拒绝）
+kilncode board approve <session_id> <approval_id> --show
 kilncode board approve <session_id> <approval_id> allow_once
 
 # 一键停止并关闭所有活跃无指挥官蜂群（不影响运行中的普通兵团）
@@ -121,7 +122,7 @@ kilncode board resume <session_id_1> <session_id_2> --json
 - **接管和多波次**　`board takeover` 仅取得接管权。后续每次 `dispatch` 都需带同一 `--controller` 和 `--token`。如果下一波仍要继续接管，每次派工都要带 `--keep-open`。任意一次省略都会让本波结束后停跑，原令牌失效。也可在首次派工时直接加 `--keep-open` 获取令牌。结束接管用 `board complete`。接管和派工的 JSON 返回 `next_action` 指示下一步。
 - **判断结果**　`board dispatch` 退出码为 0 表示全员成功，4 表示至少一人失败，1 表示请求或运行错误，130 表示中断。退出码 4 时仍可读取 `--json` 中的 `wave_result.ok` 和成员报告，先核对已写文件再重试。成员通过 `unit_send` 发给 `leader` 的消息在当前派工返回的 `wave_result.messages` 中查看，不进入公开看板。波次结果有容量限制，超出部分计入 `messages_omitted`，阻塞事项也应写入最终报告。
 - **模型读取**　`board_read` 列表优先返回活跃看板，同一组内按最近更新排序。第一页从 `offset=1` 开始，后续使用返回的 `next_offset`，省略即到末尾。查询期间看板变化可能改变排序。指定 `target` 查看单板时不能传 `offset`。`limit` 控制每板最近报告数（默认 10，上限 20）。容量不足先省略路径，再保留最新完整报告。查看 `changes_omitted`、`reports_omitted` 和 `boards_omitted` 了解尚未展示的数量，计数以当前保留的数据为准。
-- **只读与隔离**：任何外部命令、旁观者或普通指挥官（`/boards [--all]` 与 `board_read` 工具）均可安全只读公开看板；普通兵团的 `corps_send`、`/pause`、`/abort` 无法越界干预无指挥官看板或其他普通兵团内部波次。
+- **只读与隔离**：任何外部命令、旁观者或普通指挥官（`/boards [--all]` 与 `board_read` 工具）均可安全只读公开看板；普通兵团的 `corps_send`、`/pause`、`/abort` 无法越界干预无指挥官看板或其他普通兵团内部波次。本机 0700 目录下的控制套接字（含 `board approve` 与 `board stop`）与普通兵团一致，默认信任同一系统用户下的本地进程；`lease_token` 用于单主控防重派协调，不用于隔离同用户进程。
 - **账本与回滚**：同仓库下与普通兵团共享文件版本锁和 `file_journal.jsonl`，支持 `kilncode journal <session_id|成员>` 与 `kilncode rollback <session_id|成员>`。
 
 ## 图形控制台与全局只读总览

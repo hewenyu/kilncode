@@ -856,6 +856,246 @@ class SwarmBoard(CLI):
         corps_a.exit()
         corps_b.exit()
 
+    def test_global_auto_permission_honored_by_open_resume_and_dispatch(self):
+        # F-05: global permission_mode: auto must be honored by board open, resume, and dispatch
+        # unless explicit CLI --mode full is supplied.
+        auto_cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        auto_cfg["corps_defaults"] = {"permission_mode": "auto"}
+        self.config(auto_cfg)
+
+        b_auto = json.loads(self.cli("board", "open", "--name", "auto-global", "--json").stdout)
+        self.assertEqual(b_auto["permission_mode"], "auto")
+
+        # Even if a board was previously opened with explicit --mode full, omitting --mode on
+        # dispatch must not silently downgrade global permission_mode: auto.
+        b_full = json.loads(
+            self.cli("board", "open", "--name", "was-full", "--mode", "full", "--json").stdout
+        )
+        self.assertEqual(b_full["permission_mode"], "full")
+        self.sequence(
+            answer(call("edit_file", {"path": "blocked_by_global_auto.txt", "new_str": "nope"})),
+            answer(text='{"decision":"reject","reason":"blocked in global auto"}'),
+            answer(text="denied under global auto"),
+        )
+        res = json.loads(
+            self.cli(
+                "board", "dispatch", b_full["session_id"], "--controller", "op",
+                "--approval-timeout", "1",
+                "--unit", json.dumps({"name": "ed", "task": "write file"}), "--json", code=4
+            ).stdout
+        )
+        self.assertEqual(res["permission_mode"], "auto")
+        self.assertFalse((self.root / "blocked_by_global_auto.txt").exists())
+
+        # Explicit --mode full on dispatch still overrides when requested.
+        self.cli("board", "resume", b_full["session_id"], "--json")
+        self.sequence(
+            answer(call("edit_file", {"path": "allowed_explicit_full.txt", "new_str": "ok"})),
+            answer(text="wrote in explicit full"),
+        )
+        res2 = json.loads(
+            self.cli(
+                "board", "dispatch", b_full["session_id"], "--controller", "op",
+                "--mode", "full",
+                "--unit", json.dumps({"name": "ed2", "task": "write explicit"}), "--json"
+            ).stdout
+        )
+        self.assertEqual(res2["permission_mode"], "full")
+        self.assertEqual((self.root / "allowed_explicit_full.txt").read_text(), "ok")
+
+    def test_board_approve_show_exposes_scrubbed_detail_while_public_views_stay_redacted(self):
+        # F-04: `board approve <board> <id> --show` inspects scrubbed arguments/fingerprint/flags
+        # over UDS while `board read` / `board list` remain strictly redacted.
+        pdir = self.root / ".kilncode" / "plugins" / "inspect_tool"
+        pdir.mkdir(parents=True, exist_ok=True)
+        script = pdir / "run.py"
+        script.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'content':'ok'}))\n")
+        script.chmod(0o700)
+        (pdir / "plugin.json").write_text(json.dumps({
+            "name": "inspect_tool",
+            "kind": "tool",
+            "exec": "./run.py",
+            "parameters": {"type": "object", "properties": {"note": {"type": "string"}}},
+        }))
+
+        b = json.loads(
+            self.cli("board", "open", "--mode", "auto", "--approval-timeout", "15", "--json").stdout
+        )
+        sid = b["session_id"]
+        cmd_str = f"printf '{KEY}' > /dev/null && echo ok-inspected"
+        self.sequence(
+            answer(call("shell", {"command": cmd_str}, "c1"),
+                   call("inspect_tool", {"note": "x" * 5000}, "c2")),
+            answer(text='{"decision":"reject","reason":"inspect command first"}'),
+            answer(text="completed after inspection"),
+        )
+        with subprocess.Popen(
+            [BIN, "board", "dispatch", sid, "--controller", "claude",
+             "--unit", json.dumps({"name": "runner", "task": "run shell and plugin"}), "--json"],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                def pending_id():
+                    row = json.loads(self.cli("board", "read", sid, "--json").stdout)
+                    return row["pending_approvals"][0]["approval_id"] if row.get("pending_approvals") else None
+
+                # 1. Inspect pending shell approval.
+                aid1 = self.wait(pending_id, timeout=8)
+                pub = json.loads(self.cli("board", "read", sid, "--json").stdout)
+                self.assertNotIn("arguments", pub["pending_approvals"][0])
+                self.assertNotIn("ok-inspected", json.dumps(pub))
+
+                detail1 = json.loads(self.cli("board", "approve", sid, aid1, "--show", "--json").stdout)
+                self.assertEqual(detail1["approval_id"], aid1)
+                self.assertEqual(detail1["tool_name"], "shell")
+                self.assertIn("ok-inspected", detail1["arguments"]["command"])
+                self.assertNotIn(KEY, json.dumps(detail1))
+                self.assertIn("[REDACTED]", detail1["arguments"]["command"])
+                self.assertFalse(detail1["arguments_truncated"])
+                self.assertTrue(detail1["allow_whitelist"])
+                self.assertEqual(detail1["fingerprint"], "")
+
+                human = self.cli("board", "approve", sid, aid1, "--show").stdout
+                self.assertIn("ok-inspected", human)
+                self.assertIn("allow_whitelist: true", human)
+                self.assertNotIn(KEY, human)
+
+                self.cli("board", "approve", sid, aid1, "allow_once", "--json")
+
+                # 2. Inspect truncated local plugin approval: exposes fingerprint & disables whitelist.
+                aid2 = self.wait(lambda: next((p for p in [pending_id()] if p and p != aid1), None), timeout=8)
+                detail2 = json.loads(self.cli("board", "approve", sid, aid2, "--show", "--json").stdout)
+                self.assertEqual(detail2["tool_name"], "inspect_tool")
+                self.assertTrue(detail2["fingerprint"])
+                self.assertTrue(detail2["arguments_truncated"])
+                self.assertFalse(detail2["allow_whitelist"])
+                self.assertIn("executable_preview", detail2)
+
+                wl_err = self.cli("board", "approve", sid, aid2, "allow_and_whitelist", code=1).stderr
+                self.assertIn("cannot whitelist", wl_err)
+                self.cli("board", "approve", sid, aid2, "allow_once", "--json")
+                out, err = proc.communicate(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(out)["completed_workers"], 1)
+
+    def test_failed_begin_wave_preserves_existing_takeover_lease_and_cleans_wave_dir(self):
+        # F-25 + F-65: failure before wave commit must preserve claimed lease and remove temp dir.
+        b = json.loads(self.cli("board", "open", "--name", "lease-safe", "--json").stdout)
+        sid = b["session_id"]
+        taken = json.loads(self.cli("board", "takeover", sid, "--controller", "owner", "--json").stdout)
+        token = taken["lease_token"]
+        swarms = next(self.home.rglob(f"{sid}.meta.json")).parent
+        sessions = swarms.parent / "sessions"
+        sub_blocker = sessions / f"{sid}.sub"
+        sub_blocker.write_text("not-a-dir")
+        try:
+            err = self.cli(
+                "board", "dispatch", sid, "--controller", "owner", "--token", token,
+                "--unit", json.dumps({"name": "u1", "task": "blocked"}), code=1
+            ).stderr
+            self.assertTrue(err)
+            self.assertFalse((swarms / f"{sid}.wave-01").exists())
+            pub = json.loads(self.cli("board", "read", sid, "--json").stdout)
+            self.assertEqual((pub["state"], pub["status"], pub["wave"]), ("running", "claimed", 0))
+            self.assertTrue(pub["controller"]["lease_active"])
+            self.assertEqual(pub["controller"]["owner"], "owner")
+        finally:
+            sub_blocker.unlink()
+
+        # Also fail inside begin_wave() by obstructing the socket path with a non-empty directory.
+        sock_dir = swarms / f"{sid}.sock"
+        sock_dir.mkdir()
+        (sock_dir / "keep").write_text("x")
+        try:
+            self.cli(
+                "board", "dispatch", sid, "--controller", "owner", "--token", token,
+                "--unit", json.dumps({"name": "u1", "task": "sock-blocked"}), code=1
+            )
+            self.assertFalse((swarms / f"{sid}.wave-01").exists())
+            pub = json.loads(self.cli("board", "read", sid, "--json").stdout)
+            self.assertEqual((pub["state"], pub["status"], pub["wave"]), ("running", "claimed", 0))
+            self.assertTrue(pub["controller"]["lease_active"])
+        finally:
+            (sock_dir / "keep").unlink()
+            sock_dir.rmdir()
+
+        # Original lease token still works cleanly once obstruction is cleared.
+        self.sequence(answer(text="recovered cleanly"))
+        res = json.loads(
+            self.cli(
+                "board", "dispatch", sid, "--controller", "owner", "--token", token,
+                "--unit", json.dumps({"name": "u1", "task": "now ok"}), "--json"
+            ).stdout
+        )
+        self.assertEqual((res["state"], res["completed_workers"], res["wave"]), ("stopped", 1, 1))
+
+    def test_stored_changes_capped_with_persisted_count_and_damaged_boards_isolated(self):
+        # F-63: meta["changes"] caps at 500 unique paths while changes_count persists full count.
+        b = json.loads(self.cli("board", "open", "--name", "cap-changes", "--json").stdout)
+        sid = b["session_id"]
+        meta_path = next(self.home.rglob(f"{sid}.meta.json"))
+        raw = json.loads(meta_path.read_text())
+        raw["changes"] = [f"seed/file-{i:04d}.txt" for i in range(499)]
+        raw["changes_count"] = 499
+        meta_path.write_text(json.dumps(raw))
+
+        self.sequence(
+            answer(
+                call("edit_file", {"path": "extra-1.txt", "new_str": "1"}, "c1"),
+                call("edit_file", {"path": "extra-2.txt", "new_str": "2"}, "c2"),
+                call("edit_file", {"path": "extra-3.txt", "new_str": "3"}, "c3"),
+            ),
+            answer(text="edited 3 new files"),
+        )
+        res = json.loads(
+            self.cli("board", "dispatch", sid, "--controller", "op",
+                     "--unit", json.dumps({"name": "ed", "task": "add 3 files"}), "--json").stdout
+        )
+        saved = json.loads(meta_path.read_text())
+        self.assertEqual(len(saved["changes"]), 500)
+        self.assertEqual(saved["changes_count"], 502)
+        self.assertEqual(res["changes_count"], 502)
+        self.assertEqual(len(res["changes"]), 50)
+        resumed = json.loads(self.cli("board", "resume", sid, "--json").stdout)
+        self.assertEqual(resumed["changes_count"], 502)
+
+        # F-64: one damaged meta.json must not abort board list, /boards, or board_read;
+        # non-string reasoning_level is normalized to null.
+        bad = json.loads(self.cli("board", "open", "--name", "damaged-meta", "--json").stdout)
+        bad_meta = next(self.home.rglob(f"{bad['session_id']}.meta.json"))
+        bad_raw = json.loads(bad_meta.read_text())
+        bad_raw["task"] = None
+        bad_meta.write_text(json.dumps(bad_raw))
+
+        weird = json.loads(self.cli("board", "open", "--name", "weird-level", "--json").stdout)
+        weird_meta = next(self.home.rglob(f"{weird['session_id']}.meta.json"))
+        weird_raw = json.loads(weird_meta.read_text())
+        weird_raw["routing"]["executor"]["reasoning_level"] = {"nested": "bad"}
+        weird_meta.write_text(json.dumps(weird_raw))
+
+        listed = json.loads(self.cli("board", "list", "--all", "--json").stdout)
+        self.assertEqual(listed.get("omitted"), 1)
+        names = {row["name"] for row in listed["boards"]}
+        self.assertEqual(names, {"cap-changes", "weird-level"})
+        weird_pub = next(row for row in listed["boards"] if row["name"] == "weird-level")
+        self.assertIsNone(weird_pub["executor"]["reasoning_level"])
+
+        self.sequence(answer(call("board_read", {"all": True}, "r1")), answer(text="done"))
+        self.cli("run", "--mode", "auto", "list boards")
+        tool_page = json.loads(outputs(self.api.requests[-1][2])[0])
+        self.assertEqual({row["name"] for row in tool_page["boards"]}, {"cap-changes", "weird-level"})
+        self.assertEqual(tool_page.get("invalid_boards_omitted"), 1)
+
+        win = self.window("obs-f64")
+        win.send("/boards --all")
+        win.expect("cap-changes")
+        win.expect("obs-f64 ›")
+        win.exit()
+
 
 if __name__ == "__main__":
     unittest.main()

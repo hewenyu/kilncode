@@ -6,6 +6,15 @@ class Registry;
 class Harness;
 class ApprovalBroker;
 
+struct ProcInfo {
+    pid_t ppid = 0;
+    pid_t pgid = 0;
+    uint64_t start_us = 0;
+    bool zombie = false;
+};
+
+bool read_proc_info(pid_t pid, ProcInfo& out);
+
 struct WaveHost {
     virtual ~WaveHost() = default;
     virtual const Settings& settings() const = 0;

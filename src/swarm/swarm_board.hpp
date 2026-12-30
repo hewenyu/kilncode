@@ -22,6 +22,7 @@ struct BoardOptions {
     int limit = 20;
     bool all = false;
     bool keep_open = false;
+    bool show = false;
     bool json = false;
     std::vector<std::string> args;
 };

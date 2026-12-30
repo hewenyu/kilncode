@@ -849,6 +849,81 @@ int posix_spawn(pid_t *pid, const char *path,
         self.assertGreaterEqual(elapsed_timeout, 1.5)
         self.assertLess(elapsed_timeout, 5.0)
 
+    def test_worker_status_allowlist_changes_cap_and_corrupt_leader_inbox(self):
+        # F-22: invalid unit_state status is rejected and isolates only the rogue worker.
+        rep_st = self._run_with_rogue_worker(
+            "bad_st",
+            "send({'type': 'unit_state', 'actor': actor, 'status': 'done', 'context_tokens': 1})\n"
+            "time.sleep(5)\n",
+        )
+        self.assertIn("invalid executor frame", rep_st["rogue"]["summary"])
+
+        # F-22: duplicate/excessive file_mutation frames are deduplicated & capped at 200.
+        rep_cap = self._run_with_rogue_worker(
+            "cap_mut",
+            "send({'type': 'unit_state', 'actor': actor, 'status': 'tool_running', 'context_tokens': 10, "
+            "'tool': 't' * 200, 'path': 'p' * 500})\n"
+            "for i in range(230):\n"
+            "    send({'type': 'file_mutation', 'payload': {'path': f'f{i:03d}.txt'}})\n"
+            "    send({'type': 'file_mutation', 'payload': {'path': 'f000.txt'}})\n"
+            "send({'type': 'subagent_result', 'payload': "
+            "{'actor': actor, 'ok': True, 'summary': 'capped ok', 'risks': []}})\n",
+            expect_rogue_ok=True,
+        )
+        self.assertEqual(len(rep_cap["rogue"]["changes"]), 200)
+        self.assertEqual(len(set(rep_cap["rogue"]["changes"])), 200)
+
+        # F-23: corrupted leader.inbox.jsonl does not abort a completed wave or leak wave dir.
+        rep_inbox = self._run_with_rogue_worker(
+            "bad_inbox",
+            "from pathlib import Path\n"
+            "Path(boot['unit']['dir'], 'leader.inbox.jsonl').write_text('{not-json\\n')\n"
+            "send({'type': 'subagent_result', 'payload': "
+            "{'actor': actor, 'ok': True, 'summary': 'inbox survived', 'changes': [], 'risks': []}})\n",
+            expect_rogue_ok=True,
+        )
+        self.assertEqual(rep_inbox["rogue"]["summary"], "inbox survived")
+        row, = [e["payload"] for e in self.events("bad_inbox") if e["type"] == "tool_result"]
+        wave_out = json.loads(row["content"])
+        self.assertGreaterEqual(wave_out.get("messages_omitted", 0), 1)
+        self.assertFalse(list((self.home / "workspaces").rglob("bad_inbox.wave-*")))
+
+    def test_cancelled_worker_during_approval_appends_approval_resolved(self):
+        # F-53: cancelling a worker blocked in ApprovalBroker::wait_for_decision() must
+        # best-effort append approval_resolved to the worker's sub-log.
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+        win = self.window("wcancel", "--mode", "auto")
+        self.sequence(
+            answer(call("spawn_unit", {"name": "apr-unit", "task": "run guarded shell"})),
+            answer(text='{"decision":"allow","reason":"spawn ok"}'),
+            answer(call("shell", {"command": "echo should-not-run"})),
+            answer(text='{"decision":"reject","reason":"need operator"}'),
+        )
+        win.send("/swarm run guarded")
+        pending = self.wait(
+            lambda: next(
+                (p for p in self.rpc("wcancel")["pending_approvals"] if p["actor"] == "wcancel/wave-01/unit-1"),
+                None,
+            ),
+            timeout=8,
+        )
+        aid = pending["approval_id"]
+        self.rpc("wcancel", "control", action="abort_tool")
+        self.wait(lambda: not self.rpc("wcancel")["active_units"], timeout=8)
+        win.expect("wcancel ›")
+        win.exit()
+
+        sub_log = next(self.home.glob("workspaces/*/sessions/wcancel.sub/wave-01-unit-1.jsonl"))
+        sub_events = [json.loads(line) for line in sub_log.read_text().splitlines() if line.strip()]
+        reqs = [e["payload"] for e in sub_events if e["type"] == "approval_requested"]
+        resolved = [e["payload"] for e in sub_events if e["type"] == "approval_resolved"]
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["approval_id"], aid)
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(resolved[0]["approval_id"], aid)
+        self.assertEqual(resolved[0]["decision"], "reject")
+        self.assertEqual(resolved[0]["note"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()
