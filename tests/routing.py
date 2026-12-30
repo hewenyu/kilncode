@@ -234,7 +234,7 @@ class Routing(CLI):
         # A long destination wraps inside the frame. Both segments must
         # remain visible in order before the password prompt.
         rendered = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", output)
-        rendered = re.sub(r"│?\r*\n│ ?", "", rendered)
+        rendered = re.sub(r"│?\r*\n(?:│ ?| )", "", rendered)
         self.assertIn(self.env["KILNCODE_BASE_URL"] + path, rendered)
         self.assertNotIn("access_key=", output)
         self.assertNotIn(self.env["KILNCODE_API_KEY"], output)

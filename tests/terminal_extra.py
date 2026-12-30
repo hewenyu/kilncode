@@ -58,7 +58,8 @@ class TerminalExtraMixin:
         before = win.expect("reflow ›")
         # Repaint from the new origin. Relative erasure is unsafe after a resize.
         self.assertIn("\033[2J", before)
-        self.assertIn("╭", before)
+        self.assertIn("─", before)
+        self.assertNotIn("│", before)
         self.assertNotIn(" " * 87, frame)
         self.assertIn("\033[K", frame)
         win.expect("排序。")
@@ -405,6 +406,6 @@ class TerminalExtraMixin:
         self.sequence(answer(text="中" * 174763 + "DONE"))
         w.send("one")
         frame = w.expect("DONE", timeout=8)
-        self.assertIn("│ 中中中", frame)
-        self.assertNotIn("│ ?中", frame)
+        self.assertIn("中中中", frame)
+        self.assertNotIn("│", frame)
         self.assertNotIn("?中", frame)

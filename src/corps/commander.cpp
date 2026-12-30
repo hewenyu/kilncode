@@ -4,7 +4,6 @@
 #include "tui/delivery.hpp"
 #include "tui/screen.hpp"
 #include <algorithm>
-#include <cmath>
 #include <iostream>
 #include <poll.h>
 
@@ -140,6 +139,8 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     if (user.size() > 128 * 1024) throw Error("task exceeds 128 KiB");
     busy_ = true;
     telemetry_.reset_turn();
+    telemetry_.active = true;
+    telemetry_.turn_started = Clock::now();
     outcome_ = WaveOutcome::Required;
     opt_.swarm = swarm;
     std::map<std::string, std::string> blocked;
@@ -217,11 +218,15 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     };
     struct Done {
         bool& value;
+        LiveTelemetry& telemetry;
         ~Done() {
             value = false;
+            telemetry.active = false;
+            telemetry.compacting = false;
+            telemetry.in_thinking = false;
             if (auto* view = SessionScreen::current()) view->end_turn();
         }
-    } done{busy_};
+    } done{busy_, telemetry_};
     user = cfg_.clean(trim(user));
     if (!continuing) {
         if (user.empty()) throw Error("empty task");
@@ -271,20 +276,37 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     for (int step = 0; step < opt_.steps; ++step) {
         check();
         sync_board();
+        if (step > 0 && !unit_.active() && terminal_) {
+            std::string steering;
+            while (terminal_->take_queued(steering)) {
+                steering = cfg_.clean(trim(steering));
+                if (!steering.empty()) {
+                    log_->append("context_note", {{"source", "user_steering"}, {"text", steering}});
+                    std::cerr << "  ↳ 已注入补充指令: " << one_line(steering, 120) << "\n";
+                }
+            }
+        }
         auto note = tools_.hooks("pre_turn", {{"task", meta_.value("task", "")}, {"step", step + 1}});
         if (!note.empty()) log_->append("context_note", {{"source", "pre_turn"}, {"text", note}});
         // Every call in this response must match the definitions sent in this step.
         const auto schemas = tools_.schemas();
         log_->setup(tools_.instructions(), schemas);
-        if (log_->compact(false, true) && !unit_.active())
-            std::cerr << "  上下文已压缩，原始记录保留。\n";
+        {
+            struct CompactGuard {
+                LiveTelemetry& t;
+                ~CompactGuard() { t.compacting = false; }
+            } compact_guard{telemetry_};
+            telemetry_.compacting = true;
+            if (log_->compact(false, true) && !unit_.active())
+                std::cerr << "  上下文已压缩，原始记录保留。\n";
+        }
         meta_["tool"] = "";
         telemetry_.reset_attempt();
         transition(CorpsState::Thinking);
         // A live model switch is for the next inference. Keep this response on its actual route.
         auto used = cfg_.active(role_);
         auto body = log_->request();
-        const bool live = interactive_ && !opt_.swarm && isatty(STDOUT_FILENO);
+        const bool live = interactive_ && isatty(STDOUT_FILENO);
         Terminal::Request waiting(live ? &*terminal_ : nullptr, [this](TaskAction action) {
             if (action == TaskAction::Exit) {
                 stop_ = true;
@@ -338,92 +360,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                 std::cerr << "\n  " << used.name << " · " << data.at("attempt") << "/"
                           << cfg_.attempts << "  " << one_line(data.value("reason", "")) << "\n";
         };
-        auto on_progress = [&](const StreamProgress& p) {
-            const auto now = Clock::now();
-            auto update_rate = [&] {
-                if (!telemetry_.has_delta) return;
-                double elapsed =
-                    std::chrono::duration<double>(now - telemetry_.first_delta_at).count();
-                if (elapsed < 0.05) return;
-                double out_tok = static_cast<double>(
-                    telemetry_.step_output_exact >= 0 ? telemetry_.step_output_exact
-                                                      : telemetry_.step_output_est);
-                double rate = std::round((out_tok / elapsed) * 10.0) / 10.0;
-                if (std::isfinite(rate) && rate >= 0.0) telemetry_.tok_s = rate;
-            };
-            if (p.kind == StreamProgress::Kind::Phase) {
-                bool changed =
-                    telemetry_.phase != p.phase || telemetry_.tool_name != p.tool_name;
-                telemetry_.phase = p.phase;
-                telemetry_.tool_name = p.tool_name;
-                if (p.phase != StreamPhase::Retrying) {
-                    telemetry_.retry_attempt = 0;
-                    telemetry_.retry_max = 0;
-                    telemetry_.retry_sec = 0;
-                    telemetry_.retry_reason.clear();
-                }
-                if (unit_.active() && changed) refresh(true);
-            } else if (p.kind == StreamProgress::Kind::Delta) {
-                if (!telemetry_.has_delta) {
-                    telemetry_.has_delta = true;
-                    telemetry_.first_delta_at = now;
-                }
-                int64_t est = p.delta_tokens_est > 0
-                                  ? static_cast<int64_t>(p.delta_tokens_est)
-                                  : static_cast<int64_t>((p.delta_bytes + 3) / 4);
-                telemetry_.step_output_est += est;
-                update_rate();
-                if (unit_.active() &&
-                    now - telemetry_.last_unit_emit >= std::chrono::seconds(1))
-                    refresh(true);
-            } else if (p.kind == StreamProgress::Kind::Usage) {
-                bool updated = false;
-                if (p.input_tokens > 0) {
-                    telemetry_.live_input_tokens = p.input_tokens;
-                    if (p.cached_tokens >= 0 && p.cached_tokens <= p.input_tokens) {
-                        int pct = static_cast<int>(
-                            (p.cached_tokens * 100 + p.input_tokens / 2) / p.input_tokens);
-                        telemetry_.cache_pct = std::clamp(pct, 0, 100);
-                        if (interactive_) {
-                            cache_profile_ = used.name;
-                            cache_rate_ = std::to_string(telemetry_.cache_pct) + "%";
-                        }
-                    }
-                    if (!unit_.active()) {
-                        meta_["context"] = {{"used", static_cast<uint64_t>(p.input_tokens)},
-                                            {"resident_events", log_->events().size()},
-                                            {"limit", used.context_limit},
-                                            {"compact_ratio", used.compact_ratio}};
-                    }
-                    updated = true;
-                }
-                if (p.output_tokens >= 0) {
-                    telemetry_.step_output_exact = p.output_tokens;
-                    update_rate();
-                    updated = true;
-                }
-                if (updated) {
-                    if (unit_.active())
-                        refresh(true);
-                    else if (auto* screen = SessionScreen::current())
-                        screen->refresh();
-                }
-            } else if (p.kind == StreamProgress::Kind::RetryWait) {
-                bool phase_changed = telemetry_.phase != StreamPhase::Retrying;
-                telemetry_.phase = StreamPhase::Retrying;
-                telemetry_.retry_attempt = p.attempt;
-                telemetry_.retry_max = p.max_attempts;
-                int sec = p.remaining_ms > 0 ? (p.remaining_ms + 999) / 1000 : 0;
-                bool sec_changed = sec != telemetry_.retry_sec;
-                telemetry_.retry_sec = sec;
-                telemetry_.retry_reason = one_line(cfg_.clean(p.reason), 120);
-                if (unit_.active() &&
-                    (phase_changed ||
-                     (sec_changed &&
-                      now - telemetry_.last_unit_emit >= std::chrono::seconds(1))))
-                    refresh(true);
-            }
-        };
+        auto on_progress = [&](const StreamProgress& p) { on_stream_progress(p, used); };
         auto pump = [&] {
             waiting.poll();
             check();
@@ -437,6 +374,19 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         }
         before_commit();
         waiting.finish();
+        if (telemetry_.in_thinking) {
+            auto extra = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::now() - telemetry_.thinking_started)
+                             .count();
+            if (extra > 0) telemetry_.thinking_ms += extra;
+            telemetry_.in_thinking = false;
+            telemetry_.thinking_started = {};
+        }
+        if (!unit_.active() && telemetry_.thinking_ms > 0) {
+            if (auto* screen = SessionScreen::current())
+                screen->record_thinking(telemetry_.thinking_ms);
+            telemetry_.thinking_ms = 0;
+        }
         {
             const auto& raw_usage = reply.at("usage");
             int64_t step_out = raw_usage.contains("output_tokens") &&
@@ -496,8 +446,15 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             meta_["last_error"] = "";
             meta_["tool"] = "";
             telemetry_.live_input_tokens = -1;
-            if (log_->compact(false) && !unit_.active())
-                std::cerr << "  上下文已压缩，原始记录保留。\n";
+            {
+                struct CompactGuard {
+                    LiveTelemetry& t;
+                    ~CompactGuard() { t.compacting = false; }
+                } compact_guard{telemetry_};
+                telemetry_.compacting = true;
+                if (log_->compact(false) && !unit_.active())
+                    std::cerr << "  上下文已压缩，原始记录保留。\n";
+            }
             reply_pending(msg);
             meta_["unfinished"] = false;
             transition(CorpsState::Idle);
@@ -637,9 +594,12 @@ int Corps::run() {
         return 0;
     }
     SessionScreen screen(meta_, interactive_);
+    screen.set_telemetry([this] { return telemetry_snapshot(); });
     if (interactive_) {
         terminal_.emplace(opt_.id);
         terminal_->set_commands(slash_commands());
+        terminal_->set_telemetry([this] { return telemetry_snapshot(); });
+        terminal_->set_mode_toggle([this] { return toggle_permission_mode(); });
         terminal_->set_mentions(cfg_.paths.root, [this] {
             std::vector<std::string> peers;
             for (const auto& row : discover(cfg_.paths, true, /*reap=*/false))

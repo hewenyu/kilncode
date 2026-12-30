@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include "tui/screen.hpp"
+#include <cctype>
 
 namespace kilncode {
 // One foreground turn. Only display known command names, never arbitrary arguments or output.
@@ -10,25 +11,88 @@ class TurnDelivery {
     size_t failures_ = 0;
     bool checked_since_edit_ = false;
 
-    static std::string check_name(const std::string& command) {
-        // A compound command's exit status cannot be assigned to an individual check.
-        if (command.find_first_of(";&|\r\n`$()<>") != command.npos) return {};
+    static std::string_view strip_env_prefix(std::string_view seg) {
+        while (!seg.empty()) {
+            while (!seg.empty() && (seg.front() == ' ' || seg.front() == '\t')) seg.remove_prefix(1);
+            auto sp = seg.find_first_of(" \t");
+            auto tok = sp == seg.npos ? seg : seg.substr(0, sp);
+            auto eq = tok.find('=');
+            if (eq == tok.npos || eq == 0) break;
+            auto key = tok.substr(0, eq);
+            bool valid = (std::isalpha(static_cast<unsigned char>(key[0])) || key[0] == '_');
+            for (char c : key)
+                if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) valid = false;
+            if (!valid) break;
+            seg = sp == seg.npos ? std::string_view{} : seg.substr(sp + 1);
+        }
+        while (!seg.empty() && (seg.front() == ' ' || seg.front() == '\t')) seg.remove_prefix(1);
+        return seg;
+    }
+
+    static std::string single_check_name(std::string_view command) {
+        command = strip_env_prefix(command);
+        if (command.empty()) return {};
         for (auto option : {" --help", " --version", " --dry-run", " --collect-only"})
             if (command.find(option) != command.npos) return {};
         for (std::string_view name :
              {"test", "ctest", "cmake --build", "git diff --check", "make test", "make check",
-              "pytest", "python -m pytest", "python3 -m pytest", "python -m unittest",
-              "python3 -m unittest", "python -m py_compile", "python3 -m py_compile",
-              "cargo test", "cargo check", "go test", "go vet", "npm test", "npm run test",
-              "npm run lint", "npm run build", "pnpm test", "yarn test", "node --test"})
+              "pytest", "python -m pytest", "python3 -m pytest", "uv run pytest",
+              "python -m unittest", "python3 -m unittest", "python -m py_compile",
+              "python3 -m py_compile", "ruff check", "mypy", "cargo test", "cargo check",
+              "cargo clippy", "go test", "go vet", "npm test", "npm run test",
+              "npm run typecheck", "npm run lint", "npm run build", "pnpm test", "yarn test",
+              "bun test", "node --test", "sh tools/ctest.sh", "bash tools/ctest.sh"})
             if (command.starts_with(name) &&
                 (command.size() == name.size() || command[name.size()] == ' '))
                 return std::string(name);
         for (std::string_view prefix : {"python3 tests/", "python tests/"})
             if (command.starts_with(prefix) &&
-                std::string_view(command).substr(0, command.find(' ', prefix.size())).ends_with(".py"))
+                command.substr(0, command.find(' ', prefix.size())).ends_with(".py"))
                 return std::string(prefix) + "…";
         return {};
+    }
+
+    static bool is_safe_cd(std::string_view seg) {
+        seg = strip_env_prefix(seg);
+        return seg.starts_with("cd ") && seg.size() > 3;
+    }
+
+    static std::string check_name(const std::string& command) {
+        // Reject exit-masking operators (||, |, ;), subshells, and redirections.
+        if (command.find_first_of(";|`\r\n$()<>") != command.npos) return {};
+        // Allow only "&&" chaining; reject single "&" backgrounding or "&&&".
+        std::vector<std::string_view> segments;
+        std::string_view rest(command);
+        while (!rest.empty()) {
+            auto amp = rest.find('&');
+            if (amp == rest.npos) {
+                segments.push_back(rest);
+                break;
+            }
+            if (amp + 1 >= rest.size() || rest[amp + 1] != '&' ||
+                (amp + 2 < rest.size() && rest[amp + 2] == '&'))
+                return {};
+            segments.push_back(rest.substr(0, amp));
+            rest.remove_prefix(amp + 2);
+        }
+        if (segments.empty()) return {};
+        std::vector<std::string> labels;
+        for (auto seg : segments) {
+            while (!seg.empty() && (seg.front() == ' ' || seg.front() == '\t')) seg.remove_prefix(1);
+            while (!seg.empty() && (seg.back() == ' ' || seg.back() == '\t')) seg.remove_suffix(1);
+            if (seg.empty()) return {};
+            if (auto label = single_check_name(seg); !label.empty()) {
+                labels.push_back(std::move(label));
+            } else if (is_safe_cd(seg) && labels.empty()) {
+                continue;
+            } else {
+                return {};
+            }
+        }
+        if (labels.empty()) return {};
+        std::string out = labels.front();
+        for (size_t i = 1; i < labels.size(); ++i) out += " && " + labels[i];
+        return out;
     }
 
   public:

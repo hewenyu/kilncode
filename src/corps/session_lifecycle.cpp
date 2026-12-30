@@ -296,6 +296,7 @@ Corps::Corps(Settings cfg, Options opt, Fd ownership, Unit unit, Foreground* for
             unit_.policy_dir.empty() ? cfg_.paths.run : unit_.policy_dir),
       scheduler_(*this, files_, plugins_, approvals_), tools_(*this, files_, plugins_, scheduler_) {
     interactive_ = !unit_.active() && !opt_.headless && opt_.prompt.empty() && isatty(STDIN_FILENO);
+    auto_locked_ = (cfg_.permission == PermissionMode::Auto);
     auto& p = cfg_.paths;
     auto path = unit_.active() ? p.sessions / (opt_.id + ".sub") / unit_file(actor_)
                                : p.sessions / (opt_.id + ".jsonl");

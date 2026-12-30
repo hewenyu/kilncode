@@ -77,9 +77,9 @@ TerminalSize::TerminalSize() {
     width = ws.ws_col ? ws.ws_col : 80;
     height = ws.ws_row ? ws.ws_row : 24;
     framed = active && width >= 32 && height >= 10;
-    // Drop padding before sacrificing the active menu or the input cursor.
-    cols = std::max(1, width - (framed ? (width >= 48 ? 4 : 2) : 1));
-    rows = height - (framed ? 3 : 0);
+    // Borderless full-width transcript: no │ side walls corrupting copy-paste.
+    cols = std::max(1, width - (framed ? 2 : 1));
+    rows = height - (framed ? 2 : 0);
 }
 
 int cells(std::string_view s) {
@@ -177,10 +177,83 @@ void SessionScreen::overlay(bool showing) {
     tty_ << "\033[?25h\033[H\033[2J" << std::flush;
 }
 
+void SessionScreen::open_approval_pane(const std::vector<std::string>& card_rows) {
+    overlay_ = true;
+    approval_paste_ = false;
+    typeahead.clear();
+    approval_line_.clear();
+    invalidated = 1;
+    if (suspended) return;
+
+    const TerminalSize size;
+    const int w = size.width, h = size.height, cols = size.cols;
+    wrap(cols);
+    auto tail = plain(partial_);
+    std::vector<std::string_view> live;
+    for (std::string_view rest(tail); !rest.empty();) {
+        auto n = fit(rest, cols);
+        if (!n) break;
+        live.push_back(rest.substr(0, n));
+        rest.remove_prefix(n);
+    }
+    const int total = int(wrapped_.size() + live.size());
+    const auto edge = style(66, 66), accent = style(215, 166, true), muted = style(247, 240);
+    const std::string reset = color_ ? "\033[0m" : "";
+
+    // If the approval card itself exceeds viewport height (e.g. a multi-KB shell command),
+    // stream every card line sequentially so no executable argument is ever hidden.
+    if (int(card_rows.size()) + 1 > h) {
+        std::string out = "\033[?25l\033[H\033[2J";
+        std::string title = "需要裁决";
+        int gap = std::max(1, w - cells(title) - 5);
+        out += edge + "── " + accent + title + reset + edge + " " + rule(gap) + reset + "\n";
+        for (size_t i = 0; i < card_rows.size(); ++i) {
+            bool last = (i + 1 == card_rows.size());
+            out += (last ? accent : "") + card_rows[i] + reset + (last ? "" : "\n");
+        }
+        out += "\033[?25h";
+        tty_ << out << std::flush;
+        return;
+    }
+
+    // Reserve room for the approval card while keeping up to 12 recent transcript lines visible.
+    const int card_h = int(card_rows.size());
+    const int context_h = std::min({12, total, std::max(0, h - card_h - 1)});
+
+    std::string out = "\033[?25l\033[H\033[2J";
+    int y = 0;
+    const int start = std::max(0, total - context_h);
+    for (int i = 0; i < context_h && y < h - 1; ++i, ++y) {
+        const int idx = start + i;
+        std::string text = idx < int(wrapped_.size()) ? wrapped_[size_t(idx)]
+                                                      : std::string(live[size_t(idx - int(wrapped_.size()))]);
+        out += "\033[" + std::to_string(y + 1) + ";1H" + muted + line(text, w - 1) + reset + "\033[K";
+    }
+    if (y < h - 1) {
+        std::string title = "需要裁决";
+        int gap = std::max(1, w - cells(title) - 5);
+        out += "\033[" + std::to_string(y + 1) + ";1H" + edge + "── " + accent + title + reset +
+               edge + " " + rule(gap) + reset + "\033[K";
+        ++y;
+    }
+    for (size_t i = 0; i < card_rows.size() && y < h; ++i, ++y) {
+        bool last = (i + 1 == card_rows.size());
+        auto rendered = line(card_rows[i], w - 1);
+        out += "\033[" + std::to_string(y + 1) + ";1H" + (last ? accent : "") + rendered + reset + "\033[K";
+        if (last) {
+            out += "\033[" + std::to_string(y + 1) + ";" +
+                   std::to_string(std::clamp(cells(rendered) + 1, 1, w)) + "H";
+        }
+    }
+    out += "\033[?25h";
+    tty_ << out << std::flush;
+}
+
 void SessionScreen::clear(const std::string& notice) {
     notice_ = notice;
     events_.clear();
     detail_top_ = 0;
+    dock_focus_ = -1;
     report_ = std::string::npos;
     history_.clear();
     wrapped_.clear();
@@ -267,8 +340,9 @@ std::streamsize SessionScreen::xsputn(const char* data, std::streamsize count) {
         partial_.append(text.substr(0, n));
         if (partial_.size() > limit) {
             size_t drop = partial_.size() - limit;
+            // Advance past any UTF-8 continuation bytes so we never split a codepoint.
             while (drop < partial_.size() &&
-                   (static_cast<unsigned char>(partial_[drop]) & 0xC0) == 0x80)
+                   (static_cast<unsigned char>(partial_[drop]) & 0xc0) == 0x80)
                 ++drop;
             partial_.erase(0, drop);
         }
@@ -383,7 +457,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
                          const std::string& title, bool body_only) {
     if (overlay_ || suspended) return;
     const int w = size.width, h = size.height, cols = size.cols;
-    const int left = size.framed ? (w - cols) / 2 : 0;
+    const int left = size.framed ? 1 : 0;
     const int count = std::min(size.rows, int(panel.size()));
     const int space = body_only ? page_ : size.rows - count;
     if (body_only && !details_ && (invalidated || height_ != h || columns_ != cols || space > size.rows)) return;
@@ -414,7 +488,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         report_ = std::string::npos;
     }
     offset_ = std::clamp(offset_, 0, std::max(0, total - page_));
-    const auto edge = style(66, 66), accent = style(80, 30, true), muted = style(247, 240);
+    const auto edge = style(240, 248), accent = style(80, 30, true), muted = style(247, 240);
     const std::string reset = color_ ? "\033[0m" : "";
     std::string out;
     int last = -2;
@@ -426,20 +500,19 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         last = y;
         painted_[y] = std::move(content);
     };
+    // Borderless content rows: no │ vertical side walls so copy-paste stays clean.
     auto inside = [&](std::string text) {
-        if (size.framed) text = edge + "│" + reset + (left == 2 ? " " : "") + text;
+        if (left) text = " " + text;
         text += "\033[K" + reset;
-        if (size.framed) text += "\033[" + std::to_string(w) + "G" + edge + "│" + reset;
         return text;
     };
-    auto rail = [&](int y, bool top, const std::string& label, std::string hint) {
-        auto name = line(label, w - 7);
-        int gap = w - cells(name) - 6;
+    auto rail = [&](int y, const std::string& label, std::string hint) {
+        auto name = line(label, w - 6);
+        int gap = std::max(1, w - cells(name) - 4);
         if (cells(hint) + 3 > gap) hint.clear();
         if (!hint.empty()) hint = " " + hint + " ";
-        paint(y, edge + (top ? "╭─ " : "├─ ") + accent + name + reset + edge + " " +
-                 rule(gap - cells(hint)) + reset + muted + hint + reset + edge +
-                 (top ? "─╮" : "─┤") + reset);
+        paint(y, edge + "─ " + accent + name + reset + edge + " " +
+                 rule(std::max(1, gap - cells(hint))) + reset + muted + hint + reset + "\033[K");
     };
 
     if (details_) {
@@ -448,7 +521,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         detail_max_ = std::max(0, int(rows.size()) - room);
         detail_top_ = std::min(detail_top_, detail_max_);
         auto position = std::to_string(detail_top_ + 1) + " / " + std::to_string(rows.size());
-        if (size.framed) rail(0, true, "执行详情", position);
+        if (size.framed) rail(0, "执行详情", position);
         else paint(0, line("执行详情  " + position, cols) + "\033[K");
         for (int i = 0; i < room; ++i) {
             auto at = detail_top_ + i;
@@ -461,7 +534,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
             paint(i + 1, inside(text));
         }
         if (h > 1)
-            paint(h - 1, muted + line(" Esc / Ctrl+T 返回   ↑↓ 滚动   PgUp / PgDn 翻页   End 末尾", w - 1) +
+            paint(h - 1, muted + line(" Esc / Ctrl+O 返回   ↑↓ 滚动   PgUp / PgDn 翻页   End 末尾", w - 1) +
                          reset + "\033[K");
         dirty_ = false;
         if (!out.empty()) tty_ << "\033[?25l" << out << std::flush;
@@ -482,7 +555,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         auto mode = meta_.value("permission_mode", "");
         if (!empty && cells(id + location + mode) + 33 <= w)
             id = location + "  ·  " + mode + "  ·  " + id;
-        rail(0, true, w >= 43 ? "KilnCode  v" KILNCODE_VERSION : "KilnCode", id);
+        rail(0, w >= 43 ? "KilnCode  v" KILNCODE_VERSION : "KilnCode", id);
     }
     std::vector<std::string> welcome;
     if (empty) welcome = home(space, cols);
@@ -501,10 +574,13 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         } else if (begin + i < int(wrapped_.size())) {
             const auto& text = wrapped_[begin + i];
             if (text.starts_with(meta_.value("corps_id", "") + " › ")) content = accent + text + reset;
-            else if (text.starts_with("  本轮交付") || text.starts_with("蜂群 ·")) content = accent + text + reset;
+            else if (text.starts_with("  本轮交付") || text.starts_with("蜂群 ·") ||
+                     text.starts_with("  ↳ 已注入")) content = accent + text + reset;
             else if (text.starts_with("  ✓")) content = style(108, 28) + text + reset;
-            else if (text.starts_with("  ×") || text.starts_with("    ↳")) content = style(210, 124) + text + reset;
-            else if (text.starts_with("kilncode:")) content = style(210, 124) + text + reset;
+            else if (text.starts_with("  ×") || text.starts_with("kilncode:"))
+                content = style(210, 124) + text + reset;
+            else if (text.starts_with("  · 思考") || text.starts_with("    └ ") ||
+                     text.starts_with("      ")) content = muted + text + reset;
             else content = text;
         } else if (begin + i < total) content = live[begin + i - int(wrapped_.size())];
         if (stage && !offset_ && space - total >= 5 && cols >= 42) {
@@ -531,27 +607,33 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
             else if (total > space) hint = w >= 55 ? "滚轮 / PgUp 回看" : "PgUp 回看";
             auto heading = stage ? std::to_string(stage) + "/5 " + steps[stage] : title;
             if (offset_) heading = "回看 ↑" + std::to_string(offset_);
-            rail(1 + space, false, heading, hint);
+            rail(1 + space, heading, hint);
         }
         const int base = space + (size.framed ? 2 : 0);
         for (int i = 0; i < count; ++i) {
             std::string s;
             if (color_) {
+                const auto& item = panel[i];
                 if (title == "蜂群" || title == "执行") {
-                    const auto& item = panel[i];
-                    s = item.starts_with("✓") ? style(108, 28) :
-                        item.starts_with("×") ? style(210, 124) :
-                        item.starts_with("第 ") ? accent : i == count - 1 ? muted : "";
+                    s = item.starts_with("✓") || item.starts_with("  ✓") ? style(108, 28) :
+                        item.starts_with("×") || item.starts_with("  ×") ? style(210, 124) :
+                        item.starts_with("● ") || item.starts_with("⠋") || item.starts_with("⠙") ||
+                        item.starts_with("⠹") || item.starts_with("⠸") || item.starts_with("⠼") ||
+                        item.starts_with("⠴") || item.starts_with("⠦") || item.starts_with("⠧") ||
+                        item.starts_with("⠇") || item.starts_with("⠏") || item.starts_with("+ ") ? accent :
+                        i == count - 1 ? muted : "";
                 } else if (i == active_row) s = light_ ? "\033[48;5;152;38;5;23m" : "\033[48;5;23;38;5;159m";
                 else if (i >= offset && i < band + offset)
                     s = light_ ? (placeholder ? "\033[48;5;255;38;5;240m" : "\033[48;5;255;38;5;234m")
                                : (placeholder ? "\033[48;5;236;38;5;250m" : "\033[48;5;236;38;5;255m");
-                else if (i == count - 1) s = muted;
+                else if (item.starts_with("● ")) s = accent;
+                else if (item.starts_with("  ✓")) s = style(108, 28);
+                else if (item.starts_with("  ×")) s = style(210, 124);
+                else if (item.starts_with("▸▸ ") || item.starts_with("  + ") || i == count - 1) s = muted;
                 else if (!band && i == row - 1) s = accent;
             }
             paint(base + i, inside(s + line(panel[i], cols)), editing_);
         }
-        if (size.framed) paint(h - 1, edge + "╰" + rule(w - 2) + "╯" + reset, true);
         out += "\033[" + std::to_string(std::clamp(base + row + 1, 1, h)) + ";" +
                std::to_string(std::clamp(left + col + 1, 1, w)) + "H";
     }

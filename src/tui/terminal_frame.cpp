@@ -386,17 +386,14 @@ void Terminal::Frame::open_tasks(bool unsent) {
 
 std::string Terminal::Frame::progress(int cols, bool draft) const {
     auto* screen = SessionScreen::current();
-    auto ms = screen ? screen->elapsed_ms() : -1;
-    if (ms < 0)
-        ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    if (screen) return screen->mode_strip(cols, screen->telemetry(), true, draft);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
     static constexpr const char* dots[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-    std::string s = panel.color ? dots[(ms / 120) % 10] : "·";
-    auto phase = screen && !streaming ? screen->phase() : std::string{};
-    if (phase.empty()) phase = streaming ? "正在回复" : "正在思考";
-    s += " " + phase + "  " + std::to_string(ms / 1000) + "s";
+    std::string s = panel.color ? dots[(ms / 120) % 10] : "+";
+    std::string phase = streaming ? "整理回复" : "思考中";
+    s += " " + phase + "… (" + SessionScreen::format_elapsed(ms) + ")";
     std::string keys = draft ? "Esc / Ctrl+C 中止 · Tab 排队" : "Esc 中止 · Ctrl+C 任务菜单";
-    if (screen && cells(s + "  ·  " + keys + " · Ctrl+T 详情") <= cols) keys += " · Ctrl+T 详情";
-    if (cells(s + "  ·  " + keys) > cols) return keys;
+    if (cells(s + "  ·  " + keys) > cols) return line(keys, cols);
     return s + "  ·  " + keys;
 }
 

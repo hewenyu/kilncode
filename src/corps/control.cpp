@@ -1,9 +1,11 @@
 #include "corps/commander.hpp"
 #include "ops/history.hpp"
 #include "swarm/swarm_board.hpp"
+#include "tui/screen.hpp"
 #include "tui/terminal.hpp"
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <iostream>
 #include <poll.h>
 #include <sstream>
@@ -307,6 +309,150 @@ void Corps::finish() {
     meta_["active_units"] = Json::array();
     refresh(false);
     emit({{"type", "offline"}, {"corps_id", opt_.id}, {"status", meta_.at("status")}});
+}
+
+TelemetrySnapshot Corps::telemetry_snapshot() const {
+    int context_pct = -1;
+    if (cfg_.configured()) {
+        const auto m = cfg_.active(role_);
+        if (m.context_limit > 0) {
+            uint64_t used = log_->tokens();
+            if (telemetry_.live_input_tokens > 0)
+                used = std::max<uint64_t>(used, static_cast<uint64_t>(telemetry_.live_input_tokens));
+            used = std::min<uint64_t>(used, m.context_limit);
+            context_pct = static_cast<int>((used * 100 + m.context_limit / 2) / m.context_limit);
+            context_pct = std::clamp(context_pct, 0, 100);
+        }
+    }
+    return telemetry_.snapshot(context_pct, cfg_.mode());
+}
+
+void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used) {
+    const auto now = Clock::now();
+    auto update_rate = [&] {
+        if (!telemetry_.has_delta) return;
+        double elapsed = std::chrono::duration<double>(now - telemetry_.first_delta_at).count();
+        if (elapsed < 0.05) return;
+        double out_tok = static_cast<double>(telemetry_.step_output_exact >= 0
+                                                 ? telemetry_.step_output_exact
+                                                 : telemetry_.step_output_est);
+        double rate = std::round((out_tok / elapsed) * 10.0) / 10.0;
+        if (std::isfinite(rate) && rate >= 0.0) telemetry_.tok_s = rate;
+    };
+    if (p.kind == StreamProgress::Kind::Phase) {
+        bool changed = telemetry_.phase != p.phase || telemetry_.tool_name != p.tool_name;
+        if (p.phase == StreamPhase::Thinking) {
+            if (!telemetry_.in_thinking) {
+                telemetry_.in_thinking = true;
+                telemetry_.thinking_started = now;
+            }
+        } else if (telemetry_.in_thinking) {
+            auto extra = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             now - telemetry_.thinking_started)
+                             .count();
+            if (extra > 0) telemetry_.thinking_ms += extra;
+            telemetry_.in_thinking = false;
+            telemetry_.thinking_started = {};
+            if (!unit_.active() && p.phase != StreamPhase::Retrying && telemetry_.thinking_ms > 0) {
+                if (auto* screen = SessionScreen::current())
+                    screen->record_thinking(telemetry_.thinking_ms);
+                telemetry_.thinking_ms = 0;
+            }
+        }
+        telemetry_.phase = p.phase;
+        telemetry_.tool_name = p.tool_name;
+        if (p.phase != StreamPhase::Retrying) {
+            telemetry_.retry_attempt = 0;
+            telemetry_.retry_max = 0;
+            telemetry_.retry_sec = 0;
+            telemetry_.retry_reason.clear();
+        }
+        if (changed) {
+            if (unit_.active())
+                refresh(true);
+            else if (auto* screen = SessionScreen::current())
+                screen->refresh();
+        }
+    } else if (p.kind == StreamProgress::Kind::Delta) {
+        if (!telemetry_.has_delta) {
+            telemetry_.has_delta = true;
+            telemetry_.first_delta_at = now;
+        }
+        int64_t est = p.delta_tokens_est > 0
+                          ? static_cast<int64_t>(p.delta_tokens_est)
+                          : static_cast<int64_t>((p.delta_bytes + 3) / 4);
+        telemetry_.step_output_est += est;
+        update_rate();
+        if (unit_.active() && now - telemetry_.last_unit_emit >= std::chrono::seconds(1))
+            refresh(true);
+    } else if (p.kind == StreamProgress::Kind::Usage) {
+        bool updated = false;
+        if (p.input_tokens > 0) {
+            telemetry_.live_input_tokens = p.input_tokens;
+            if (p.cached_tokens >= 0 && p.cached_tokens <= p.input_tokens) {
+                int pct = static_cast<int>((p.cached_tokens * 100 + p.input_tokens / 2) /
+                                           p.input_tokens);
+                telemetry_.cache_pct = std::clamp(pct, 0, 100);
+                if (interactive_) {
+                    cache_profile_ = used.name;
+                    cache_rate_ = std::to_string(telemetry_.cache_pct) + "%";
+                }
+            }
+            if (!unit_.active()) {
+                meta_["context"] = {{"used", static_cast<uint64_t>(p.input_tokens)},
+                                    {"resident_events", log_->events().size()},
+                                    {"limit", used.context_limit},
+                                    {"compact_ratio", used.compact_ratio}};
+            }
+            updated = true;
+        }
+        if (p.output_tokens >= 0) {
+            telemetry_.step_output_exact = p.output_tokens;
+            update_rate();
+            updated = true;
+        }
+        if (updated) {
+            if (unit_.active())
+                refresh(true);
+            else if (auto* screen = SessionScreen::current())
+                screen->refresh();
+        }
+    } else if (p.kind == StreamProgress::Kind::RetryWait) {
+        if (telemetry_.in_thinking) {
+            telemetry_.in_thinking = false;
+            telemetry_.thinking_started = {};
+            telemetry_.thinking_ms = 0;
+        }
+        bool phase_changed = telemetry_.phase != StreamPhase::Retrying;
+        telemetry_.phase = StreamPhase::Retrying;
+        telemetry_.retry_attempt = p.attempt;
+        telemetry_.retry_max = p.max_attempts;
+        int sec = p.remaining_ms > 0 ? (p.remaining_ms + 999) / 1000 : 0;
+        bool sec_changed = sec != telemetry_.retry_sec;
+        telemetry_.retry_sec = sec;
+        telemetry_.retry_reason = one_line(cfg_.clean(p.reason), 120);
+        if (unit_.active()) {
+            if (phase_changed ||
+                (sec_changed && now - telemetry_.last_unit_emit >= std::chrono::seconds(1)))
+                refresh(true);
+        } else if ((phase_changed || sec_changed) && SessionScreen::current()) {
+            SessionScreen::current()->refresh();
+        }
+    }
+}
+
+std::string Corps::toggle_permission_mode() {
+    if (cfg_.permission == PermissionMode::Full) {
+        cfg_.set_permission("auto");
+        meta_["permission_mode"] = cfg_.mode();
+        refresh();
+        return "已切换至 auto 模式（需审批确认）";
+    }
+    if (auto_locked_) return "已锁定 auto 模式（全局配置或 --mode auto），无法降级为 full";
+    cfg_.set_permission("full");
+    meta_["permission_mode"] = cfg_.mode();
+    refresh();
+    return "已切换至 full 模式（自动执行）";
 }
 
 namespace {

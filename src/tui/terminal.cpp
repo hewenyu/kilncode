@@ -1,20 +1,40 @@
 #include "tui/terminal_internal.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <iostream>
 
 namespace kilncode {
 
 using namespace tui_detail;
 
+namespace {
+std::string fallback_pulse(int cols, const TelemetrySnapshot& snap, bool color, bool streaming,
+                           int64_t fallback_ms) {
+    static constexpr const char* dots[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+    int64_t ms = snap.elapsed_ms > 0 ? snap.elapsed_ms : std::max<int64_t>(0, fallback_ms);
+    std::string prefix = color ? dots[(ms / 120) % 10] : "+";
+    std::string label = !snap.label.empty() ? snap.label : (streaming ? "整理回复" : "思考中");
+    std::string metrics = SessionScreen::format_elapsed(ms);
+    if (snap.output_tokens > 0)
+        metrics += " · ↓ " + SessionScreen::format_tokens(snap.output_tokens) + " tokens";
+    if (snap.tok_s >= 0.5 && !snap.retrying)
+        metrics += " · ~" + std::to_string(std::llround(snap.tok_s)) + " tok/s";
+    metrics += " · 缓存 " + (snap.cache_pct >= 0 ? std::to_string(snap.cache_pct) + "%" : "--");
+    if (snap.context_pct >= 0) metrics += " · 上下文 " + std::to_string(snap.context_pct) + "%";
+    return line(prefix + " " + label + "… (" + metrics + ")", cols);
+}
+} // namespace
+
 bool Terminal::details_key(const std::string& key, bool pasting) {
     auto* screen = SessionScreen::current();
     if (!screen) return false;
+    const bool toggle = (key == "\017" || key == "\024");
     if (!screen->details_open()) {
-        if (pasting || key != "\024") return false;
+        if (pasting || !toggle) return false;
         details_paste_ = false;
     } else if (paste_packet(key, details_paste_)) return true;
-    if (key == "\024" || key == "\033" || key == "\003") {
+    if (toggle || key == "\033" || key == "\003") {
         screen->toggle_details();
         if (!g_raw_active) screen->restore_session_input();
     } else screen->scroll(key);
@@ -88,6 +108,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         }
     };
     auto clear_input = [&] {
+        if (!text.empty() && !login_argument(text)) cut_ = input_;
         reset();
         if (SessionScreen::current()) {
             // A cancelled draft is editor state, not a transcript entry.
@@ -118,6 +139,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     };
     auto draw = [&] {
         TerminalSize size;
+        auto* screen = SessionScreen::current();
+        TelemetrySnapshot snap = telemetry_ ? telemetry_() : (screen ? screen->telemetry() : TelemetrySnapshot{});
         panel.title = cleared ? "^C  已清空草稿" : frame.tasks ? "任务" : running ? "回复" : help ? "快捷键" :
                       onboarding ? "首次连接" : slash() ? "命令" : mentions.visible ? "引用" : "输入";
         if (frame.tasks) {
@@ -164,6 +187,14 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 rest.remove_prefix(n);
             }
         }
+        // Always-on live pulse line right above the composer while a turn is active.
+        if (running && size.rows >= 3) {
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          Frame::Clock::now() - frame.started)
+                          .count();
+            rows.push_back(screen ? screen->pulse_line(size.cols, snap, frame.streaming)
+                                  : fallback_pulse(size.cols, snap, panel.color, frame.streaming, ms));
+        }
         if (cleared && !size.framed && size.rows > 2) rows.emplace_back("^C  已清空草稿");
         if (!frame.notice.empty() && int(rows.size()) + 2 < size.rows)
             rows.push_back(frame.notice);
@@ -174,13 +205,18 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         if (has_queued() && int(rows.size()) + 2 < size.rows) {
             auto count = std::to_string(queued_.size()) + " 条";
             rows.push_back((queue_paused_ ? "队列已暂停 " : "已排队 ") + count +
-                           (queue_paused_ ? " · 退出会丢弃" : "") + " · Shift+← 或 Alt+↑ 取回编辑");
+                           (queue_paused_ ? " · 退出会丢弃" : " · 当前步骤后注入") +
+                           " · Shift+← 或 Alt+↑ 取回编辑");
             if (int(rows.size()) + 4 < size.rows) rows.push_back("  ↳ " + queued_.back().expand(true));
         }
         const int offset = int(rows.size());
         int padding = size.rows - offset >= 4 && (!(slash() || onboarding || help) || size.rows >= 6) ? 1 : 0;
         int menu_room = mentions.visible ? 2 : 0;
-        int limit = std::clamp(size.rows - offset - 2 * padding - menu_room - 1, 1, 6);
+        int dock_reserve = (screen && screen->dock_count() > 0 && !help && !slash() && !mentions.visible &&
+                            !onboarding && size.rows >= 10)
+                               ? std::min(5, screen->dock_count() + 1)
+                               : 0;
+        int limit = std::clamp(size.rows - offset - 2 * padding - menu_room - dock_reserve - 1, 1, 6);
         int first = std::max(0, layout.row - limit + 1);
         int row = padding + layout.row - first;
         rows.resize(offset + padding);
@@ -190,7 +226,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             else {
                 int room = size.cols - indent;
                 if (running)
-                    content += room >= 36 ? "可先写下一条，回复结束后按 Enter 发送" : "可先写下一条";
+                    content += room >= 40 ? "可先写下一条 · 按 Tab 排队（当前步骤后注入）"
+                                          : (room >= 20 ? "可先写下一条 · Tab 排队" : "可先写下一条");
                 else if (room >= cells("输入任务，或按 / 查看命令")) content += "输入任务，或按 / 查看命令";
                 else if (room >= cells("输入任务，/ 查看命令")) content += "输入任务，/ 查看命令";
                 else content += room >= cells("/ 查看命令") ? "/ 查看命令" : "/";
@@ -199,22 +236,22 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         }
         if (padding) rows.emplace_back();
         int band = int(rows.size()) - offset;
-        int available = size.rows - int(rows.size()) - 1;
+        int available = size.rows - int(rows.size()) - 1 - dock_reserve;
         int active = -1;
         if (help && available > 0) {
             const char* shortcuts[] = {"快捷键  ·  Esc 收起", "  /model  模型   /provider  提供商",
-                                       SessionScreen::current() ? "  Ctrl+T  执行详情   Esc  返回或中止任务"
+                                       SessionScreen::current() ? "  Ctrl+O / Ctrl+T  执行详情   Esc  返回或中止"
                                                                 : "  Esc  返回或中止模型请求",
+                                       "  Shift+Tab  切换权限模式 (auto/full)   ↓  管理蜂群",
                                        "  /effort  推理强度   /window  上下文窗口",
                                        "  /clear  新对话   Ctrl+L  只清屏",
                                        "  滚轮 / PgUp / PgDn  回看   End  回到底部",
-                                       "  @  引用文件或协作者   ←→  切换分类",
-                                       "  Tab  回复时排队   Shift+← 或 Alt+↑  取回",
-                                       "  ↑↓  移动光标或浏览历史   Ctrl+R  搜索历史",
-                                       "  Shift+Enter 或 Alt+Enter  换行   Tab  补全",
-                                       "  Ctrl+A / E  行首 / 行尾   Ctrl+U / K  剪切至行首 / 行尾",
-                                       "  Ctrl+W  剪切上个词   Ctrl+Y  粘回",
-                                       "  Ctrl+G  快捷键   Ctrl+C  清空草稿，连按两次退出"};
+                                       "  @  引用文件或协作者   Shift+Tab / Ctrl+N  切换分类",
+                                       "  Tab  回复时排队（步骤后注入）   Shift+← / Alt+↑  取回",
+                                       "  ↑↓  光标/历史   Ctrl+R  搜索历史   Alt+B/F  按词移动",
+                                       "  Ctrl+J / Shift+Enter / Alt+Enter  换行   Tab  补全",
+                                       "  Ctrl+A / E  行首 / 行尾   Ctrl+U / K / W / Alt+D  剪切   Ctrl+Y  粘回",
+                                       "  Ctrl+G  快捷键   Ctrl+C  清空草稿（可 Ctrl+Y 恢复），连按两次退出"};
             for (auto hint : shortcuts) {
                 if (!available--) break;
                 rows.emplace_back(hint);
@@ -236,13 +273,35 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         }
         if (size.rows > 1) {
             if (overflow) rows.emplace_back("超过 128 KiB，已保留草稿");
-            else if (running) rows.push_back(frame.progress(size.cols, !view.empty()));
+            else if (running) rows.push_back(screen ? screen->mode_strip(size.cols, snap, true, !view.empty())
+                                                    : frame.progress(size.cols, !view.empty()));
             else {
                 std::string hint = help ? "Ctrl+C 收起" : !view.empty() ? "Ctrl+C 清空" :
                                    quit_until != Frame::Clock::time_point{} ? "再按 Ctrl+C 退出" : "Ctrl+C ×2 退出";
-                if (!help && SessionScreen::current() && cells(status + "  Ctrl+T 详情  " + hint) <= size.cols)
-                    hint = "Ctrl+T 详情  " + hint;
-                rows.push_back(footer(status, size.cols, hint));
+                if (!help && screen && screen->dock_count() > 0 &&
+                    cells(status + "  ↓ 管理  " + hint) <= size.cols)
+                    hint = "↓ 管理  " + hint;
+                if (!help && screen && cells(status + "  Ctrl+O 详情  " + hint) <= size.cols)
+                    hint = "Ctrl+O 详情  " + hint;
+                std::string status_line = status;
+                if (!snap.mode.empty() && !help) {
+                    std::string mode_tag = "▸▸ " + snap.mode + "  │  ";
+                    if (cells(mode_tag + status_line + "  " + hint) <= size.cols)
+                        status_line = mode_tag + status_line;
+                }
+                rows.push_back(footer(status_line, size.cols, hint));
+            }
+        }
+        // Persistent Multi-Agent Fleet Dock below the mode/footer strip.
+        if (dock_reserve >= 2 && screen) {
+            int room = std::min(dock_reserve, std::max(0, size.rows - int(rows.size())));
+            if (room >= 2) {
+                auto dock = screen->dock_rows(size.cols, room, snap);
+                int focus = screen->dock_focus();
+                for (int i = 0; i < int(dock.size()); ++i) {
+                    if (focus >= 0 && dock[size_t(i)].starts_with("› ")) active = int(rows.size());
+                    rows.push_back(std::move(dock[size_t(i)]));
+                }
             }
         }
         panel.show(rows, size, row + offset, indent + layout.col, active, band, view.empty(), offset);
@@ -336,6 +395,30 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             dirty = true;
             continue;
         }
+        // Fleet Dock interactive focus (↓ 管理).
+        if (auto* screen = SessionScreen::current(); !pasting && screen && screen->dock_focus() >= 0) {
+            if (key == "\033") {
+                screen->set_dock_focus(-1);
+                dirty = true;
+                continue;
+            }
+            if (key == "\033[B") {
+                screen->set_dock_focus(screen->dock_focus() + 1);
+                dirty = true;
+                continue;
+            }
+            if (key == "\033[A") {
+                screen->set_dock_focus(screen->dock_focus() == 0 ? -1 : screen->dock_focus() - 1);
+                dirty = true;
+                continue;
+            }
+            if (key == "\r") {
+                screen->inspect_focused_unit();
+                dirty = true;
+                continue;
+            }
+            screen->set_dock_focus(-1);
+        }
         if (!pasting && !help && mentions.visible && key == "\033") {
             mentions.visible = false;
             dirty = true;
@@ -411,12 +494,13 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 choices.move(key == "\033[B");
                 continue;
             }
-            if (key == "\033[C" || key == "\033[D") {
-                mentions.scope = (mentions.scope + (key == "\033[C" ? 1 : 2)) % 3;
+            // Shift+Tab or Ctrl+N cycles mention category; ←/→ remain cursor movement.
+            if (key == "\033[Z" || key == "\016") {
+                mentions.scope = (mentions.scope + 1) % 3;
                 mentions.filter();
                 continue;
             }
-            if (!choices.matches.empty() && (key == "\t" || key == "\r" || key == "\n")) {
+            if (!choices.matches.empty() && (key == "\t" || key == "\r")) {
                 auto value = choices.items[choices.matches[choices.selected]].value;
                 auto start = mentions.start, end = mentions.end;
                 bool add_space = end == text.size() || text[end] != ' ';
@@ -430,6 +514,11 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 cursor_ = start + value.size() + !add_space;
                 continue;
             }
+        }
+        // Shift+Tab cycles permission mode (auto <-> full) when mentions aren't open.
+        if (!help && key == "\033[Z" && mode_toggle_) {
+            frame.notice = mode_toggle_();
+            continue;
         }
         if (has_queued() && (key == "\033[1;2D" || key == "\033[1;3A")) {
             if (!text.empty()) {
@@ -465,7 +554,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             continue;
         }
         // Never block the transport on a picker or implicitly queue a second request.
-        if (running && (key == "\r" || key == "\n" || key == "\022" || key == "\007")) continue;
+        if (running && (key == "\r" || key == "\022" || key == "\007")) continue;
         if (!running && (key == "\007" || (text.empty() && key == "?"))) {
             help = !help;
             continue;
@@ -500,8 +589,9 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             paste_room = input_limit - input_.bytes();
             continue;
         }
-        auto enter = key == "\r" || key == "\n";
-        bool down = key == "\033[B";
+        // Only CR (\r) submits; Ctrl+J (\n) inserts a newline.
+        auto enter = (key == "\r");
+        bool down = (key == "\033[B");
         if (key == "\033[A" || down) {
             if (slash() && !menu.matches.empty()) {
                 menu.move(down);
@@ -516,6 +606,9 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             int target = layout.row + (down ? 1 : -1);
             if (target >= 0 && target < int(layout.rows.size())) {
                 cursor_ = layout.position(target);
+            } else if (down && position_ == history_.size() && text.empty() &&
+                       SessionScreen::current() && SessionScreen::current()->dock_count() > 0) {
+                SessionScreen::current()->set_dock_focus(0);
             } else if (down ? position_ < history_.size() : position_ > 0) {
                 if (position_ == history_.size()) {
                     draft_ = input_;
@@ -547,7 +640,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 if (complete) continue;
             }
         }
-        if (key == "\033\r" || key == "\033\n" || key == "\033[13;2u" ||
+        if (key == "\n" || key == "\033\r" || key == "\033\n" || key == "\033[13;2u" ||
             key == "\033[27;2;13~" || key == "\033[13;3u") {
             if (input_.bytes() < input_limit) text.insert(cursor_++, 1, '\n');
         } else if (enter && cursor_ == text.size() && text.ends_with('\\')) {
@@ -561,19 +654,19 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             if (!hidden) remember(std::move(input_), prompt);
             reset();
             return Input::Line;
-        } else if (key == "\177" || key == "\b" || key == "\025" || key == "\027") {
+        } else if (key == "\177" || key == "\b" || key == "\025" || key == "\027" ||
+                   key == "\033\177" || key == "\033\b") {
             size_t p = previous(text, cursor_);
             if (key == "\025") p = line_start(text, cursor_);
-            if (key == "\027") {
-                p = cursor_;
-                while (p && std::isspace(static_cast<unsigned char>(text[p - 1]))) --p;
-                while (p && !std::isspace(static_cast<unsigned char>(text[p - 1]))) --p;
-            }
-            if (key == "\025" || key == "\027") cut(p, cursor_);
+            if (key == "\027" || key == "\033\177" || key == "\033\b") p = word_prev(text, cursor_);
+            if (key == "\025" || key == "\027" || key == "\033\177" || key == "\033\b") cut(p, cursor_);
             else {
                 input_.erase(p, cursor_ - p);
                 cursor_ = p;
             }
+            if (text.empty()) dismissed = false;
+        } else if (key == "\033d" || key == "\033D") {
+            cut(cursor_, word_next(text, cursor_));
             if (text.empty()) dismissed = false;
         } else if (key == "\013") {
             auto end = line_end(text, cursor_);
@@ -585,6 +678,10 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             } else overflow = true;
         } else if (key == "\033[3~" || key == "\004")
             input_.erase(cursor_, following(text, cursor_) - cursor_);
+        else if (key == "\033b" || key == "\033B" || key == "\033[1;3D" || key == "\033[1;5D")
+            cursor_ = word_prev(text, cursor_);
+        else if (key == "\033f" || key == "\033F" || key == "\033[1;3C" || key == "\033[1;5C")
+            cursor_ = word_next(text, cursor_);
         else if (key == "\033[D") cursor_ = previous(text, cursor_);
         else if (key == "\033[C") cursor_ = following(text, cursor_);
         else if (key == "\001" || key == "\033[H" || key == "\033OH" || key == "\033[1~" || key == "\033[7~")

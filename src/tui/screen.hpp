@@ -1,9 +1,12 @@
 #pragma once
 
 #include "core/common.hpp"
+#include "core/telemetry.hpp"
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <ostream>
+#include <vector>
 
 namespace kilncode {
 // The editor and the viewport use the same budget in display cells.
@@ -42,6 +45,8 @@ class SessionScreen final : private std::streambuf {
     std::deque<std::string> events_;
     bool details_ = false, approval_paste_ = false;
     int detail_top_ = 0, detail_max_ = 0;
+    int dock_focus_ = -1;
+    std::function<TelemetrySnapshot()> telemetry_;
     std::vector<std::string> detail_rows(int cols) const;
     std::vector<std::string> progress(const TerminalSize& size) const;
     struct sigaction tstp_{}, cont_{};
@@ -65,7 +70,13 @@ class SessionScreen final : private std::streambuf {
     void leave();
     enum class Setup { None, Service, Main, Worker, Limits, Confirm };
     Setup setup = Setup::None;
+    void set_telemetry(std::function<TelemetrySnapshot()> telemetry) {
+        telemetry_ = std::move(telemetry);
+    }
+    TelemetrySnapshot telemetry() const;
+    void record_thinking(int64_t ms);
     void overlay(bool active);
+    void open_approval_pane(const std::vector<std::string>& card_rows);
     bool in_overlay() const { return overlay_; }
     bool in_panel(int row) const { return row >= panel_top_; }
     bool read_approval(std::string& line);
@@ -89,6 +100,17 @@ class SessionScreen final : private std::streambuf {
     void show(const TerminalSize& size, const std::vector<std::string>& rows,
               int row, int col, int active, int band, bool placeholder, int offset,
               const std::string& title);
+
+    // Unified live telemetry pulse, compact mode strip, and Multi-Agent Fleet Dock.
+    static std::string format_tokens(int64_t count);
+    static std::string format_elapsed(int64_t ms);
+    std::string pulse_line(int cols, const TelemetrySnapshot& snap, bool streaming) const;
+    std::string mode_strip(int cols, const TelemetrySnapshot& snap, bool running, bool draft) const;
+    std::vector<std::string> dock_rows(int cols, int max_rows, const TelemetrySnapshot& snap) const;
+    int dock_count() const;
+    int dock_focus() const { return dock_focus_; }
+    void set_dock_focus(int idx);
+    void inspect_focused_unit();
 };
 
 // Signal handlers can only change atomic flags and write fixed sequences.

@@ -133,7 +133,6 @@ class TuiSession(CLI):
         w.expect("launch ›")
         self.api.respond = lambda body: completed(text="收到指令")
         w.send("检查构建")
-        w.expect("正在思考")
         w.expect("收到指令")
         self.assertNotIn("CTX:", w.expect("launch ›"))
         os.write(w.master, b"\003\003")
@@ -170,7 +169,7 @@ class TuiSession(CLI):
         w.expect("running ›")
         w.send("慢请求")
         self.assertTrue(waiting.wait(3))
-        w.expect("正在思考", timeout=2)
+        w.expect("连接中", timeout=2)
         w.expect("Ctrl+C 任务菜单")
         w.p.send_signal(signal.SIGINT)
         self.assertNotIn("kilncode: interrupted", w.expect("已中止"))
@@ -188,6 +187,7 @@ class TuiSession(CLI):
         result = self.cli("run", "普通命令")
         self.assertEqual(result.stdout, "成功\n")
         self.assertNotIn("正在思考", result.stderr)
+        self.assertNotIn("连接中", result.stderr)
         self.assertNotIn("\033[", result.stderr)
 
     def delivery(self, w, answer_text):

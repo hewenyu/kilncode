@@ -104,6 +104,67 @@ std::string route(const Json& spec) {
            (id.is_null() ? std::string("-") : id.get<std::string>()) + ")";
 }
 
+std::vector<std::string> approval_card_lines(const Json& req, int cols, bool can_whitelist,
+                                             const char* wl_disabled_hint, bool full_exec_args,
+                                             const std::string& args_text) {
+    std::vector<std::string> rows;
+    const auto actor = printable(req.value("actor", ""));
+    const auto id = printable(req.value("approval_id", ""));
+    const auto tool = printable(req.value("tool_name", ""));
+    const auto reason = printable(clip(req.value("audit_reason", ""), 800));
+    const auto task = printable(one_line(req.value("task", ""), 200));
+    auto push_wrapped = [&](const std::string& prefix, const std::string& text) {
+        const int room = std::max(12, cols - cells(prefix));
+        std::istringstream in(text);
+        bool first = true;
+        for (std::string part; std::getline(in, part);) {
+            std::string_view rest(part);
+            do {
+                auto n = fit(rest, room);
+                if (!n && !rest.empty()) break;
+                rows.push_back((first ? prefix : std::string(cells(prefix), ' ')) +
+                               std::string(rest.substr(0, n)));
+                rest.remove_prefix(n);
+                first = false;
+            } while (!rest.empty());
+        }
+    };
+    rows.push_back("操作方: " + actor + "   编号: " + id);
+    if (!task.empty()) rows.push_back("任务: " + line(task, std::max(12, cols - 6)));
+    if (!reason.empty()) push_wrapped("原因: ", reason);
+    rows.push_back("工具: " + tool);
+    const auto& args = req.at("arguments");
+    if (tool == "shell" && args.is_object() && args.contains("command") &&
+        args.at("command").is_string()) {
+        // Security invariant: never hide the tail of an executable shell command.
+        push_wrapped("  $ ", printable(clip(args.at("command").get<std::string>(), 36000)));
+    } else if (full_exec_args) {
+        push_wrapped("  ", args_text);
+    } else if (tool == "edit_file" && args.is_object() && args.contains("path") &&
+               args.at("path").is_string()) {
+        rows.push_back("  文件: " +
+                       line(printable(args.at("path").get<std::string>()), std::max(12, cols - 8)));
+        if (args.contains("old_str") && args.at("old_str").is_string() &&
+            !args.at("old_str").get<std::string>().empty())
+            rows.push_back("  - " + line(one_line(args.at("old_str").get<std::string>(), 200),
+                                         std::max(12, cols - 4)));
+        if (args.contains("new_str") && args.at("new_str").is_string())
+            rows.push_back("  + " + line(one_line(args.at("new_str").get<std::string>(), 200),
+                                         std::max(12, cols - 4)));
+    } else {
+        push_wrapped("  ", args_text);
+    }
+    if (can_whitelist) {
+        rows.push_back("1 放行一次  ·  2 放行并加入白名单  ·  3 拒绝（可在数字后补充原因）");
+        rows.push_back("裁决 [1/2/3] 默认拒绝 › ");
+    } else {
+        rows.push_back(std::string("1 放行一次（") + wl_disabled_hint +
+                       "）  ·  3 拒绝（可在数字后补充原因）");
+        rows.push_back("裁决 [1/3] 默认拒绝 › ");
+    }
+    return rows;
+}
+
 void render_approval(const Json& req) {
     auto& out = SessionScreen::display();
     const auto tool_name = req.value("tool_name", "");
@@ -121,8 +182,14 @@ void render_approval(const Json& req) {
     auto term = std::getenv("TERM");
     if (isatty(STDERR_FILENO) && (!term || std::string_view(term) != "dumb")) {
         enter_alt_screen_guard();
-        if (auto* view = SessionScreen::current()) view->overlay(true);
-        else out << "\033[?1049h\033[H";
+        if (auto* view = SessionScreen::current()) {
+            // Context-preserving docked approval pane keeps recent transcript visible above
+            // while never clipping executable commands or plugin arguments.
+            view->open_approval_pane(approval_card_lines(req, TerminalSize{}.cols, can_whitelist,
+                                                         wl_disabled_hint, full_exec_args, args));
+            return;
+        }
+        out << "\033[?1049h\033[H";
     }
     if (std::getenv("NO_COLOR") || !g_alt_screen || width() < 56) {
         out << "需要裁决 · " << printable(req.value("actor", "")) << " ("
