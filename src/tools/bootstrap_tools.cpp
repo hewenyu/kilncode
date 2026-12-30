@@ -26,8 +26,10 @@ bool matches_type(std::string_view type, const Json& data) {
 }
 Result run_shell(Corps& corps, Harness& files, const Json& a, bool direct_exec) {
     const auto& cfg = corps.settings();
-    auto lease = acquire_lease(cfg.paths, a.value("lease", lease_for(a.at("command"))),
-                               [&] { corps.check(); });
+    const auto inferred = lease_for(a.at("command").get<std::string>());
+    auto lease_name = a.value("lease", inferred);
+    if (inferred != "build-test" && lease_name == "build-test") lease_name = inferred;
+    auto lease = acquire_lease(cfg.paths, lease_name, [&] { corps.check(); });
     const size_t max_secret = cfg.secret_values.empty() ? 0 : cfg.secret_values.front().size();
     return files.track("shell", [&] {
         return execute_shell(
@@ -35,6 +37,21 @@ Result run_shell(Corps& corps, Harness& files, const Json& a, bool direct_exec) 
             [&](std::string s) { return corps.settings().clean(std::move(s)); }, max_secret,
             direct_exec);
     });
+}
+Result run_plugin(Corps& corps, Harness& files, Registry& plugins, const std::string& name,
+                  const Json& a, const std::optional<std::string>& expected_fp) {
+    const auto* plugin = plugins.find(name);
+    if (!plugin) throw Error("unknown tool: " + name);
+    const bool is_global = plugins.global(name);
+    const auto h = plugin->value("harness", Json::object());
+    const bool mutates = !is_global || h.value("mutates_files", true);
+    if (corps.unit().active() && corps.unit().restricted && (!is_global || mutates))
+        return {"workspace or mutating plugin tool not available to restricted executor: " + name,
+                "denied"};
+    auto lease =
+        acquire_lease(corps.settings().paths, h.value("lease", ""), [&] { corps.check(); });
+    auto run = [&] { return plugins.invoke(name, a, [&] { corps.check(); }, expected_fp); };
+    return mutates ? files.track(name, run) : run();
 }
 
 Json board_for_tool(const Json& raw, const Settings& cfg, size_t limit, size_t budget) {
@@ -114,9 +131,16 @@ void ToolDispatcher::validate(const Json& schema, const Json& data, const std::s
     }
     if (data.is_string() && data.get_ref<const std::string&>().find('\0') != std::string::npos)
         throw Error("NUL character in " + at);
-    if (data.is_number() && ((schema.contains("minimum") && data < schema.at("minimum")) ||
-                             (schema.contains("maximum") && data > schema.at("maximum"))))
-        throw Error("out of range: " + at);
+    if (data.is_number()) {
+        if (schema.contains("minimum")) {
+            if (!schema.at("minimum").is_number()) throw Error("invalid schema minimum at " + at);
+            if (data < schema.at("minimum")) throw Error("out of range: " + at);
+        }
+        if (schema.contains("maximum")) {
+            if (!schema.at("maximum").is_number()) throw Error("invalid schema maximum at " + at);
+            if (data > schema.at("maximum")) throw Error("out of range: " + at);
+        }
+    }
     if (data.is_object()) {
         const auto required = schema.value("required", Json::array());
         if (!required.is_array()) throw Error("invalid schema required at " + at);
@@ -131,11 +155,15 @@ void ToolDispatcher::validate(const Json& schema, const Json& data, const std::s
                 throw Error("NUL character in key of " + at);
             if (fields.contains(key))
                 validate(fields.at(key), v, at + "." + key, enforce_max_items);
-            else if (schema.contains("additionalProperties") &&
-                     schema.at("additionalProperties") == false)
-                throw Error("unknown argument " + key);
-            else
+            else if (schema.contains("additionalProperties")) {
+                if (!schema.at("additionalProperties").is_boolean())
+                    throw Error("invalid schema additionalProperties at " + at);
+                if (!schema.at("additionalProperties").get<bool>())
+                    throw Error("unknown argument " + key);
                 validate(Json::object(), v, at + "." + key, enforce_max_items);
+            } else {
+                validate(Json::object(), v, at + "." + key, enforce_max_items);
+            }
         }
     }
     if (data.is_array()) {
@@ -270,7 +298,8 @@ Json ToolDispatcher::schemas() const {
         auto name = spec.at("name").get<std::string>();
         if (unit.active() && unit.restricted) {
             const auto h = plugins.find(name)->value("harness", Json::object());
-            if (!unit.allowed || !unit.allowed->contains(name) || h.value("mutates_files", true))
+            if (!plugins.global(name) || !unit.allowed || !unit.allowed->contains(name) ||
+                h.value("mutates_files", true))
                 continue;
         }
         add(name, spec.at("description"), spec.at("parameters"));
@@ -341,13 +370,18 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
         const bool mutates = !is_global || h.value("mutates_files", false);
         if (corps_.unit().active() && corps_.unit().restricted && mutates)
             continue;
+        std::optional<std::string> expected_fp;
         if (corps_.settings().permission == PermissionMode::Auto && !is_global) {
             auto gate = corps_.authorize(name, data);
             if (!gate.at("allowed").get<bool>())
                 throw Error("Permission rejected for workspace hook " + name + ": " +
                             gate.value("reason", ""));
+            if (gate.contains("fingerprint") && gate.at("fingerprint").is_string())
+                expected_fp = gate.at("fingerprint").get<std::string>();
         }
-        auto run = [&] { return plugins_.invoke(name, data, [this] { corps_.check(); }); };
+        auto run = [&] {
+            return plugins_.invoke(name, data, [this] { corps_.check(); }, expected_fp);
+        };
         auto lease = acquire_lease(corps_.settings().paths, h.value("lease", ""), [this] { corps_.check(); });
         auto result = mutates ? files_.track(name, run) : run();
         if (result.status != "ok")
@@ -500,12 +534,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
             page.erase("next_offset");
         return {dump(page)};
     }
-    auto* plugin = plugins.find(name);
-    if (!plugin) throw Error("unknown tool: " + name);
-    auto h = plugin->value("harness", Json::object());
-    auto lease = acquire_lease(cfg.paths, h.value("lease", ""), [this] { corps_.check(); });
-    auto run = [&] { return plugins.invoke(name, a, [this] { corps_.check(); }); };
-    return h.value("mutates_files", true) ? files.track(name, run) : run();
+    return run_plugin(corps_, files, plugins, name, a, std::nullopt);
 }
 
 Result ToolDispatcher::dispatch(const Json& call, const Json& table,
@@ -595,10 +624,14 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
         }
         corps_.check();
         if (name == "spawn_unit" && spawn_ids.empty()) spawn_ids.push_back(call.at("id"));
+        std::optional<std::string> expected_fp;
+        if (gate.contains("fingerprint") && gate.at("fingerprint").is_string())
+            expected_fp = gate.at("fingerprint").get<std::string>();
         const bool direct_exec = gate.value("direct_exec", false);
-        auto result = name == "spawn_unit" ? scheduler_.spawn(args, spawn_ids)
-                      : name == "shell"    ? run_shell(corps_, files_, args, direct_exec)
-                                           : invoke(name, args);
+        auto result = name == "spawn_unit"  ? scheduler_.spawn(args, spawn_ids)
+                      : name == "shell"     ? run_shell(corps_, files_, args, direct_exec)
+                      : plugins_.find(name) ? run_plugin(corps_, files_, plugins_, name, args, expected_fp)
+                                            : invoke(name, args);
         auto changed = collect_changed();
         if (!changed.empty()) {
             data["changes"] = changed;

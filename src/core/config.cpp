@@ -111,10 +111,11 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
             throw Error("workspace config cannot add profiles; configure ~/.kilncode/config.yaml");
         if (id == global_auditor)
             throw Error("workspace config cannot override auditor profile");
-        for (const char* field :
-             {"provider", "base_url", "endpoint_path", "auth", "api_key_env", "api_key_envs", "append_v1"}) {
-            if (p.contains(field))
-                throw Error("workspace config cannot override provider endpoints or auth; configure ~/.kilncode/config.yaml");
+        for (const auto& [field, val] : p.items()) {
+            (void)val;
+            if (field != "context_limit" && field != "compact_ratio")
+                throw Error("workspace config can only override context_limit or compact_ratio "
+                            "for existing profiles; configure ~/.kilncode/config.yaml");
         }
     }
 }
@@ -408,6 +409,8 @@ void Settings::set_permission(const std::string& name) {
         permission = PermissionMode::Auto;
     else
         throw Error("permission mode must be full or auto");
+    if (data.is_object() && data.contains("corps_defaults") && data.at("corps_defaults").is_object())
+        data["corps_defaults"]["permission_mode"] = name;
 }
 
 TransportOptions Settings::wire(const ModelProfile& p, const Pump& pump) const {

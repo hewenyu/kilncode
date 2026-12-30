@@ -60,6 +60,7 @@ bool same_origin(const std::string& a, const std::string& b) {
 }
 
 void validate_secret_value(std::string_view val, const std::string& env_name) {
+    if (val.size() < 4) throw Error("请设置有效的 " + env_name);
     for (unsigned char c : val) {
         if (c <= 0x20 || c >= 0x7f) throw Error("请设置有效的 " + env_name);
     }
@@ -446,7 +447,6 @@ AuthSpec AuthSpec::parse(const std::string& profile_name, const Json& d) {
     if (!auth.is_object()) throw Error(profile_name + ": auth must be an object");
     if (auth.contains("api_key") || auth.contains("access_token") || auth.contains("token"))
         throw Error(profile_name + ": inline secrets are forbidden in auth; use env var names");
-    spec.raw_config = auth;
     spec.kind = auth.contains("kind") && !auth.at("kind").is_null()
                     ? (auth.at("kind").is_string() ? auth.at("kind").get<std::string>()
                                                    : throw Error(profile_name + ": invalid auth.kind"))

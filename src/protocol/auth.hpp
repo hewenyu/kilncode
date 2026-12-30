@@ -28,8 +28,6 @@ struct AuthSpec {
     // Endpoint shaping
     std::string endpoint_path;
     bool append_v1 = true;
-    // Preserved raw auth object for custom providers registered via register_auth_provider().
-    Json raw_config = Json::object();
 
     std::vector<std::string> env_vars() const;
     std::string display_source(const std::string& resolved_env = {}) const;

@@ -152,6 +152,80 @@ class Providers(CLI):
         self.assertEqual(json.loads(self.cli("models", "--provider", "custom").stdout)
                          ["routing"]["commander"]["profile"], "custom")
 
+    def test_anthropic_catalog_refresh_sends_x_api_key_and_version_header(self):
+        # F-37: discover_models for protocol=messages sends x-api-key + anthropic-version.
+        self.file.write_text(f"""providers:
+  anth:
+    base_url: "{self.url}"
+    api_key: "mock-anth-key-1234"
+    protocol: messages
+profiles:
+  lead: {{provider: anth, model: "claude-1"}}
+roles:
+  commander: {{default: lead}}
+  executor: {{default: lead}}
+""")
+        self.api.get_respond = lambda *_: (200, {"data": [{"id": "claude-1"}, {"id": "claude-2"}]})
+        win = self.window("anthcat")
+        win.send("/provider")
+        win.expect("选择 API 提供商")
+        win.send("anth")
+        win.expect("选择模型")
+        win.send("刷新")
+        win.expect("发现 1 个新模型")
+        win.exit()
+        self.assertEqual(len(self.api.requests), 1)
+        path, headers, body = self.api.requests[0]
+        self.assertIsNone(body)
+        self.assertEqual(path, "/gateway/v1/models")
+        self.assertEqual(headers.get("x-api-key"), "mock-anth-key-1234")
+        self.assertEqual(headers.get("anthropic-version"), "2023-06-01")
+        self.assertNotIn("Authorization", headers)
+
+    def test_provider_expansion_rejects_unknown_keys_duplicate_fields_and_bad_types(self):
+        # F-40 & F-43: unknown keys under providers.<name>, protocol/api_key_env on a profile
+        # referencing a custom provider, and malformed field types all fail cleanly.
+        cases = [
+            ({"providers": {"lab": {"base_url": self.url, "auth": {"kind": "none"}}},
+              "profiles": {"lead": {"provider": "lab", "model": "m"}},
+              "roles": {"commander": {"default": "lead"}, "executor": {"default": "lead"}}},
+             "unknown key"),
+            ({"providers": {"lab": {"base_url": self.url, "endpoint_path": "/x"}},
+              "profiles": {"lead": {"provider": "lab", "model": "m"}},
+              "roles": {"commander": {"default": "lead"}, "executor": {"default": "lead"}}},
+             "unknown key"),
+            ({"providers": {"lab": {"base_url": self.url, "protocol": "responses"}},
+              "profiles": {"lead": {"provider": "lab", "model": "m", "protocol": "anthropic_messages"}},
+              "roles": {"commander": {"default": "lead"}, "executor": {"default": "lead"}}},
+             "once under providers.lab"),
+            ({"providers": {"lab": {"base_url": self.url, "protocol": "responses"}},
+              "profiles": {"lead": {"provider": "lab", "model": "m", "api_key_env": "MOCK_PROVIDER_KEY"}},
+              "roles": {"commander": {"default": "lead"}, "executor": {"default": "lead"}}},
+             "once under providers.lab"),
+            ({"providers": {"lab": {"base_url": 123}},
+              "profiles": {"lead": {"provider": "lab", "model": "m"}},
+              "roles": {"commander": {"default": "lead"}, "executor": {"default": "lead"}}},
+             "must be a string"),
+            ({"providers": {"lab": {"base_url": self.url, "protocol": 99}},
+              "profiles": {"lead": {"provider": "lab", "model": "m"}},
+              "roles": {"commander": {"default": "lead"}, "executor": {"default": "lead"}}},
+             "must be a string"),
+            ({"providers": {"lab": {"base_url": self.url, "require_key": "yes"}},
+              "profiles": {"lead": {"provider": "lab", "model": "m"}},
+              "roles": {"commander": {"default": "lead"}, "executor": {"default": "lead"}}},
+             "must be a boolean"),
+            ({"providers": {"lab": {"base_url": self.url}},
+              "profiles": {"lead": {"provider": 42, "model": "m"}},
+              "roles": {"commander": {"default": "lead"}, "executor": {"default": "lead"}}},
+             "must be a string"),
+        ]
+        for cfg, expected in cases:
+            with self.subTest(expected=expected, cfg=cfg):
+                self.config(cfg)
+                err = self.cli("models", code=1).stderr
+                self.assertIn(expected, err)
+                self.assertNotIn("json.exception", err)
+
 
 if __name__ == "__main__":
     unittest.main()
