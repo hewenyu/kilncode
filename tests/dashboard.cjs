@@ -313,6 +313,18 @@ async function run() {
     await click('[data-tab="journal"]');
     await click("details summary");
     await page.getByText("+1.0.0",{exact:true}).waitFor();
+    // Open <details> diff must stay expanded across forced journal re-renders.
+    const diffStillOpen = await page.evaluate(async () => {
+      lastFeed = "";
+      await feed(current(), true);
+      const d = document.querySelector(".feed details[data-diff-key]");
+      return Boolean(d && d.open);
+    });
+    assert.equal(diffStillOpen, true, "open journal diff details must stay open across status refresh");
+    await page.emulateMedia({colorScheme: "dark"});
+    const darkBase = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
+    assert.notEqual(darkBase, "rgb(246, 247, 249)", "dashboard dark mode must override light background");
+    await page.emulateMedia({colorScheme: "light"});
     await click('[data-tab="board"]');
     await ready("单元测试与发布清单需同时通过。");
     await click('[data-tab="tail_turns"]');

@@ -72,10 +72,12 @@ class Routing(CLI):
 
     @staticmethod
     def model_menu(win, role="主力模型"):
-        win.send("/model")
-        win.expect("选择角色")
-        win.send(role)
-        win.expect("选择模型")
+        if role == "执行模型":
+            win.send("/model executor")
+            win.expect("选择模型 · 执行模型")
+        else:
+            win.send("/model")
+            win.expect("选择模型 · 主力模型")
 
     @staticmethod
     def scope(win, default=False):
@@ -349,7 +351,7 @@ class Routing(CLI):
     def test_back_to_model_keeps_focus_on_pending_choice_without_moving_current_marker(self):
         win = self.window("modelback")
         self.model_menu(win)
-        os.write(win.master, b"\033[A\r")  # Unfiltered, keep both the pending and current rows visible.
+        os.write(win.master, b"\033[A\033[A\r")  # Unfiltered, keep both the pending and current rows visible.
         win.expect("选择推理强度")
         os.write(win.master, b"\033")
         win.expect("选择模型")
@@ -586,6 +588,8 @@ class Routing(CLI):
         win.send("/provider")
         win.expect("选择 API 提供商")
         win.send("新增")
+        win.expect("选择服务预设")
+        win.send("自定义服务 (OpenAI")
         win.expect("Base URL · 输入提供商地址")
 
     def provider_fields(self, win, secret="mock-team-secret"):
@@ -598,15 +602,16 @@ class Routing(CLI):
         win.send("team-model")
         win.expect("选择推理强度")
         win.send("auto")
-        win.expect("执行模型")
-        win.send("")
+        win.expect("确认提供商")
+        win.expect("Enter 确认")
+        win.send("调整上下文窗口")
         self.provider_limits(win)
 
     def provider_limits(self, win, separate=False):
-        win.expect("上下文窗口")
+        win.expect("上下文窗口 · ")
         sizes = win.expect("Enter 确认")
         self.assertIn("主力模型 · left" if separate else "主力与执行共用", sizes)
-        self.assertIn("› 128K", sizes)
+        self.assertIn("› 200K", sizes)
         self.assertNotIn("(当前)", sizes)
         win.send("256K")
         win.expect("自动压缩比例")
@@ -638,7 +643,7 @@ class Routing(CLI):
             self.assertIn("/provider", output)
         for command in ("/window", "/model", "/provider"):
             win.send(command)
-            win.expect("Base URL · 输入提供商地址")
+            win.expect("选择服务预设")
             os.write(win.master, b"\003")
             win.expect("empty ›")
         self.assertEqual(self.rpc("empty")["routing"], {})
@@ -649,11 +654,15 @@ class Routing(CLI):
         win = self.window("guide")
         win.send("")
         win.expect("1/5 连接服务", timeout=2)
+        win.expect("选择服务预设")
+        win.send("自定义服务 (OpenAI")
         win.expect("Base URL")
         win.send(self.env["KILNCODE_BASE_URL"])
         win.expect("输入 API 密钥")
         os.write(win.master, b"\033")
         win.expect("Base URL")
+        os.write(win.master, b"\033")
+        win.expect("选择服务预设")
         os.write(win.master, b"\033")
         win.expect("guide ›")
         self.assertFalse(self.api.requests)
@@ -666,6 +675,8 @@ class Routing(CLI):
         self.api.get_respond = lambda *_: (200, {"data": [{"id": "left"}, {"id": "right"}]})
         win = self.window("fresh")
         win.send("")
+        win.expect("选择服务预设")
+        win.send("自定义服务 (OpenAI")
         win.expect("Base URL · 输入提供商地址")
         win.send(url)
         win.expect("输入 API 密钥")
@@ -681,13 +692,16 @@ class Routing(CLI):
         win.send("")
         win.expect("选择推理强度")
         win.send("high")
+        win.expect("确认提供商")
+        win.send("单独配置执行模型")
         win.expect("3/5 执行模型")
-        win.send("单独选择")
         win.expect("选择模型")
         self.assertIn("› left", win.expect("Enter 确认"))
         win.send("right")
         win.expect("选择推理强度")
         win.send("low")
+        win.expect("确认提供商")
+        win.send("调整上下文窗口")
         win.expect("4/5 上下文")
         summary = self.provider_limits(win, separate=True)
         self.assertIn("512K · 压缩阈值 70%（约 358.4K）", summary)
@@ -842,7 +856,7 @@ class Routing(CLI):
         self.new_provider(win)
         self.provider_fields(win, secret="")
         os.write(win.master, b"\033")
-        win.expect("自动压缩比例")
+        win.expect("选择推理强度")
         os.write(win.master, b"\003")
         win.expect("create ›")
         self.assertEqual(file.read_bytes(), original)

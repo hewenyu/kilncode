@@ -162,17 +162,41 @@ std::string window_summary(const ModelWindow& w) {
     return format_context(w.limit) + " · 压缩阈值 " + format_compact_threshold(w.limit, w.ratio);
 }
 
+ModelWindow default_window(const ProviderSetup& setup, const std::string& id,
+                           std::string* source = nullptr) {
+    ModelWindow w;
+    w.limit = 200000;
+    w.ratio = 0.8;
+    if (auto it = setup.advertised.find(id); it != setup.advertised.end() && it->second >= 64) {
+        w.limit = it->second;
+        if (source) *source = "提供商返回";
+        return w;
+    }
+    auto hint = public_context(id);
+    if (hint.limit >= 64) {
+        w.limit = hint.limit;
+        if (source) *source = hint.disputed ? "models.dev · 部署规格有差异，请核对" : "models.dev";
+        return w;
+    }
+    if (source) *source = "默认 200K";
+    return w;
+}
+
+void ensure_window(ProviderSetup& setup, const std::string& id) {
+    if (id.empty() || setup.windows.contains(id)) return;
+    setup.windows.emplace(id, default_window(setup, id));
+}
+
 int new_window(ProviderSetup& setup, const std::string& id, const std::string& label,
                const Pump& tick, bool at_ratio) {
+    ensure_window(setup, id);
     auto hint = public_context(id);
     std::string source = hint.disputed ? "models.dev · 部署规格有差异，请核对" : "models.dev";
-    if (setup.advertised.contains(id)) {
-        hint.limit = setup.advertised.at(id);
+    if (auto it = setup.advertised.find(id); it != setup.advertised.end() && it->second >= 64) {
+        hint.limit = it->second;
         source = "提供商返回";
     }
-    auto [it, fresh] = setup.windows.try_emplace(id);
-    auto& w = it->second;
-    if (fresh && hint.limit) w.limit = hint.limit;
+    auto& w = setup.windows.at(id);
     return prompt_window(w.limit, w.ratio, tick, at_ratio, nullptr, label + " · " + id,
                          hint.limit, source);
 }
@@ -220,35 +244,80 @@ void update_key(Settings& cfg, const ModelProfile& profile, const Pump& tick) {
 
 std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
     ProviderSetup setup;
-    enum class Step { Address, Key, Model, Manual, Effort, Executor, Limits, WorkerLimits, Confirm };
-    Step step = Step::Address;
+    enum class Step { Preset, Address, Key, Model, Manual, Effort, Executor, Limits, WorkerLimits, Confirm };
+    Step step = Step::Preset;
     using Stage = SessionScreen::Setup;
     struct Guide {
         SessionScreen* view = SessionScreen::current();
         ~Guide() { if (view) view->setup = Stage::None; }
     } guide;
-    std::string main_filter, worker_filter;
+    std::string preset_id, main_filter, worker_filter;
+    bool custom_preset = false, from_confirm = false;
     bool separate = false, worker = false, back_to_ratio = false;
+    const std::vector<MenuItem> presets = {
+        {"openai", "OpenAI", "https://api.openai.com/v1 · Responses"},
+        {"anthropic", "Anthropic", "https://api.anthropic.com · Messages"},
+        {"custom_responses", "自定义服务 (OpenAI Responses)", "填写 Base URL · /responses"},
+        {"custom_messages", "自定义服务 (Anthropic Messages)", "填写 Base URL · /messages"}};
     const std::vector<MenuItem> protocols = {{"responses", "OpenAI Responses", "/responses"},
                                              {"messages", "Anthropic Messages", "/messages"}};
     const std::vector<MenuItem> levels = {{"auto", "auto", "由提供商决定，不附加推理参数"},
                                          {"low", "low", "轻量推理"},
                                          {"medium", "medium", "平衡速度与推理"},
                                          {"high", "high", "深入推理"}};
+    auto reset_for_url = [&](const std::string& next_url) {
+        const auto kept_protocol = setup.protocol;
+        setup = ProviderSetup{};
+        setup.protocol = kept_protocol;
+        setup.base_url = next_url;
+        separate = worker = false;
+        main_filter.clear();
+        worker_filter.clear();
+    };
     for (;;) {
         if (guide.view) {
-            guide.view->setup = step == Step::Address || step == Step::Key ? Stage::Service
+            guide.view->setup = step == Step::Preset || step == Step::Address || step == Step::Key
+                                    ? Stage::Service
                               : step == Step::Limits || step == Step::WorkerLimits ? Stage::Limits
                               : step == Step::Confirm ? Stage::Confirm
                               : step == Step::Executor || worker ? Stage::Worker : Stage::Main;
         }
-        const bool distinct = separate && setup.model != setup.executor_model;
+        const bool distinct = separate && !setup.executor_model.empty() && setup.model != setup.executor_model;
         auto& model = worker ? setup.executor_model : setup.model;
         auto& effort = worker ? setup.executor_effort : setup.effort;
         const std::string role = worker ? "执行模型" : "主力模型";
         bool back = false;
-        if (step == Step::Address) {
-            auto url = read_field("Base URL · 输入提供商地址（含 API 路径）", tick, false, setup.base_url);
+        if (step == Step::Preset) {
+            int pos = pick("选择服务预设", presets, preset_id, tick, false);
+            if (pos < 0) return std::nullopt;
+            preset_id = presets[pos].value;
+            custom_preset = (preset_id == "custom_responses" || preset_id == "custom_messages");
+            setup.protocol = (preset_id == "anthropic" || preset_id == "custom_messages")
+                                 ? "messages" : "responses";
+            if (setup.protocol == "messages") {
+                setup.effort = "auto";
+                if (separate) setup.executor_effort = "auto";
+            }
+            from_confirm = false;
+            if (!custom_preset) {
+                const std::string target = preset_id == "openai" ? "https://api.openai.com/v1"
+                                                                 : "https://api.anthropic.com";
+                if (setup.base_url != target) reset_for_url(target);
+                step = Step::Key;
+            } else {
+                if (setup.base_url == "https://api.openai.com/v1" ||
+                    setup.base_url == "https://api.anthropic.com")
+                    setup.base_url.clear();
+                step = Step::Address;
+            }
+        } else if (step == Step::Address) {
+            auto url = read_field("Base URL · 输入提供商地址（含 API 路径）", tick, false,
+                                  setup.base_url, &back);
+            if (back) {
+                step = from_confirm ? Step::Confirm : Step::Preset;
+                from_confirm = false;
+                continue;
+            }
             if (url.empty()) return std::nullopt;
             try {
                 validate_base_url(url);
@@ -257,17 +326,20 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
                 continue;
             }
             if (url != setup.base_url) {
-                setup = ProviderSetup{};
-                setup.base_url = url;
-                separate = false;
+                reset_for_url(url);
+                from_confirm = false;
+                step = Step::Key;
+            } else {
+                step = from_confirm && !setup.model.empty() ? Step::Confirm : Step::Key;
+                from_confirm = false;
             }
-            step = Step::Key;
         } else if (step == Step::Key) {
             bool submitted = false;
             setup.key = read_field("输入 API 密钥 · 隐藏输入，可留空", tick, true, {}, &back,
-                                   {"  " + setup.base_url, "  回车后向该地址请求模型列表"}, &submitted);
+                                   {"  " + setup.base_url + " · " + setup.protocol,
+                                    "  回车后向该地址请求模型列表"}, &submitted);
             if (back) {
-                step = Step::Address;
+                step = custom_preset ? Step::Address : Step::Preset;
                 continue;
             }
             if (!submitted) return std::nullopt;
@@ -313,16 +385,29 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
                            {"  仅保存你选择的模型 · 空格分隔多个关键词"},
                            worker ? &worker_filter : &main_filter);
             if (pos == -2) return std::nullopt;
-            if (pos < 0) step = worker ? Step::Executor : Step::Key;
-            else if (rows[pos].value.empty()) step = Step::Manual;
-            else {
+            if (pos < 0) {
+                if (worker) {
+                    worker = false;
+                    step = separate ? Step::Executor : Step::Confirm;
+                } else {
+                    step = Step::Key;
+                }
+            } else if (rows[pos].value.empty()) {
+                step = Step::Manual;
+            } else {
                 model = rows[pos].value;
                 step = Step::Effort;
             }
         } else if (step == Step::Manual) {
             auto id = read_field("手动输入模型 ID · " + role, tick, false, model, &back);
             if (back) {
-                step = !setup.models.empty() ? Step::Model : worker ? Step::Executor : Step::Key;
+                if (!setup.models.empty()) step = Step::Model;
+                else if (worker) {
+                    worker = false;
+                    step = separate ? Step::Executor : Step::Confirm;
+                } else {
+                    step = Step::Key;
+                }
                 continue;
             }
             if (id.empty()) return std::nullopt;
@@ -343,7 +428,14 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
                 }
                 effort = levels[pos].value;
             }
-            step = worker ? Step::Limits : Step::Executor;
+            if (worker) {
+                separate = true;
+                worker = false;
+                ensure_window(setup, setup.executor_model);
+            } else {
+                ensure_window(setup, setup.model);
+            }
+            step = Step::Confirm;
         } else if (step == Step::Executor) {
             worker = false;
             int pos = pick_option("执行模型 · 并行任务使用",
@@ -351,14 +443,16 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
                                    {"separate", "单独选择", "独立设置模型和推理强度"}},
                                   separate ? 1 : 0, tick, false);
             if (pos == -2) return std::nullopt;
-            if (pos < 0) step = setup.protocol == "messages" ? Step::Model : Step::Effort;
-            else {
-                worker = separate = pos == 1;
-                if (!separate) {
-                    setup.executor_model.clear();
-                    setup.executor_effort.clear();
-                }
-                step = separate ? Step::Model : Step::Limits;
+            if (pos < 0) {
+                step = Step::Confirm;
+            } else if (pos == 0) {
+                separate = false;
+                setup.executor_model.clear();
+                setup.executor_effort.clear();
+                step = Step::Confirm;
+            } else {
+                worker = true;
+                step = Step::Model;
             }
         } else if (step == Step::Limits || step == Step::WorkerLimits) {
             bool second = step == Step::WorkerLimits;
@@ -371,11 +465,15 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
                 step = Step::Limits;
                 back_to_ratio = true;
             } else if (choice < 0) {
-                step = !separate ? Step::Executor : setup.protocol == "messages" ? Step::Model : Step::Effort;
-            } else step = !second && distinct ? Step::WorkerLimits : Step::Confirm;
+                step = Step::Confirm;
+            } else {
+                step = !second && distinct ? Step::WorkerLimits : Step::Confirm;
+            }
         } else {
+            ensure_window(setup, setup.model);
+            if (distinct) ensure_window(setup, setup.executor_model);
             auto main = setup.model + " · " + setup.effort;
-            auto executor = separate ? setup.executor_model + " · " + setup.executor_effort : main;
+            auto executor = separate ? setup.executor_model + " · " + setup.executor_effort : "跟随主力";
             std::vector<std::string> preview = {
                 "  " + setup.base_url + " · " + setup.protocol, "  主力  " + main};
             if (distinct) preview.push_back("  " + window_summary(setup.windows.at(setup.model)));
@@ -384,16 +482,31 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
             std::vector<MenuItem> actions = {
                 {"save", "保存并使用", setup.key.empty() ? "无 API 密钥" : "明文保存密钥 · 仅本人可读写 · config.yaml"}};
             if (!setup.key.empty()) actions.push_back({"session", "仅本次密钥", "保存配置，密钥不写入磁盘"});
-            actions.push_back({"protocol", "切换协议", "Responses 或 Messages"});
-            actions.push_back({"edit", "返回修改", "从 Base URL 开始"});
+            actions.push_back({"executor", "单独配置执行模型",
+                               separate ? (setup.executor_model + " · " + setup.executor_effort) : "默认跟随主力"});
+            actions.push_back({"limits", "调整上下文窗口", window_summary(setup.windows.at(setup.model))});
+            actions.push_back({"protocol", "切换协议", setup.protocol == "messages" ? "当前 Messages" : "当前 Responses"});
+            actions.push_back({"address", "修改地址", setup.base_url});
             actions.push_back({"cancel", "取消", "不保存配置"});
             int pos = pick_option("确认提供商", actions, 0, tick, false, preview);
             if (pos == -2 || (pos >= 0 && actions[pos].value == "cancel")) return std::nullopt;
             if (pos < 0) {
-                step = distinct ? Step::WorkerLimits : Step::Limits;
-                back_to_ratio = true;
-            } else if (actions[pos].value == "edit") {
                 worker = false;
+                step = setup.protocol == "messages" ? Step::Model : Step::Effort;
+            } else if (actions[pos].value == "executor") {
+                if (!separate) {
+                    worker = true;
+                    step = Step::Model;
+                } else {
+                    step = Step::Executor;
+                }
+            } else if (actions[pos].value == "limits") {
+                back_to_ratio = false;
+                step = Step::Limits;
+            } else if (actions[pos].value == "address") {
+                worker = false;
+                custom_preset = true;
+                from_confirm = true;
                 step = Step::Address;
             } else if (actions[pos].value == "protocol") {
                 int protocol = pick("选择 API 协议", protocols, setup.protocol, tick);
@@ -522,31 +635,16 @@ void Corps::pick_route(const std::string& command, const std::string& target_rol
         }
     }
 
-    enum class Step { Role, Provider, Model, Effort, Scope };
+    enum class Step { Provider, Model, Effort, Scope };
     const Step first = command == "/provider" ? Step::Provider
-                       : command == "/model" ? Step::Role : Step::Effort;
+                       : command == "/model" ? Step::Model : Step::Effort;
     auto step = first;
-    std::string role = "commander", provider, name, level, model_filter;
+    std::string role = target_role == "executor" ? "executor" : "commander";
+    std::string provider, name, level, model_filter;
     auto before = cfg_.active(role);
     for (;;) {
         std::vector<MenuItem> rows;
-        if (step == Step::Role) {
-            for (const auto* id : {"commander", "executor"}) {
-                auto active = cfg_.active(id);
-                rows.push_back({id, rows.empty() ? "主力模型" : "执行模型",
-                                active.model + " · " + active.reasoning_level.value_or("-")});
-            }
-            int choice = pick("选择角色", rows, role, tick, false);
-            if (choice < 0) return;
-            model_filter.clear();
-            if (role != rows[choice].value) {
-                name.clear();
-                level.clear();
-            }
-            role = rows[choice].value;
-            before = cfg_.active(role);
-            step = Step::Model;
-        } else if (step == Step::Provider) {
+        if (step == Step::Provider) {
             std::set<std::string> seen;
             for (const auto& item : cfg_.choices(role)) {
                 auto id = item.at("provider").get<std::string>();
@@ -595,15 +693,32 @@ void Corps::pick_route(const std::string& command, const std::string& target_rol
                 hint.emplace_back("  输入「刷新」或「手动」管理模型");
                 rows.push_back({"!", "刷新模型列表", "向该服务查询新模型"});
                 rows.push_back({"+", "手动添加模型", "输入模型 ID"});
-            } else if (provider.empty() && !cfg_.custom_providers.empty()) {
-                hint.emplace_back("  已配置模型 · 空格组合筛选 · /provider 添加模型");
+            } else if (provider.empty()) {
+                if (!cfg_.custom_providers.empty())
+                    hint.emplace_back("  已配置模型 · 空格组合筛选 · /provider 添加模型");
+                const std::string other = role == "commander" ? "executor" : "commander";
+                const auto other_active = cfg_.active(other);
+                rows.push_back({"@switch_role",
+                                role == "commander"
+                                    ? "⇄ 切换执行模型 (" + other_active.model + ")"
+                                    : "⇄ 切换主力模型 (" + other_active.model + ")",
+                                other_active.reasoning_level.value_or("-")});
             }
             std::string title = role == "executor" ? "选择模型 · 执行模型" : "选择模型 · 主力模型";
             if (!provider.empty()) title += " · " + provider;
             int choice = pick(title, rows, before.name, tick, true, name, hint, &model_filter);
             if (choice == -2) return;
             if (choice < 0) {
+                if (first == Step::Model) return;
                 step = first;
+                continue;
+            }
+            if (rows[choice].value == "@switch_role") {
+                role = role == "commander" ? "executor" : "commander";
+                before = cfg_.active(role);
+                name.clear();
+                level.clear();
+                model_filter.clear();
                 continue;
             }
             if (rows[choice].value == "!" || rows[choice].value == "+") {
@@ -652,9 +767,9 @@ void Corps::pick_route(const std::string& command, const std::string& target_rol
                     continue;
                 }
                 std::string query;
-                bool at_ratio = false;
+                bool picked = false;
                 for (;;) {
-                    if (!at_ratio) {
+                    if (!picked) {
                         if (manual) setup.model = additions.front();
                         else {
                             std::vector<MenuItem> found;
@@ -665,26 +780,39 @@ void Corps::pick_route(const std::string& command, const std::string& target_rol
                             if (pos < 0) break;
                             setup.model = found[pos].value;
                         }
+                        ensure_window(setup, setup.model);
+                        picked = true;
                     }
-                    int result = new_window(setup, setup.model, provider, tick, at_ratio);
-                    if (result == -2) return;
-                    at_ratio = false;
-                    if (result < 0) {
-                        if (manual) break;
-                        continue;
-                    }
-                    int confirm = pick_option("确认添加", {{"add", "添加到 " + provider, "保留当前角色"},
-                                                          {"cancel", "返回", "不保存"}}, 0, tick, false,
+                    const std::vector<MenuItem> add_actions = {
+                        {"add", "仅添加到列表", "添加到 " + provider + "，保留当前角色"},
+                        {"use", "添加并立即切换", "添加到 " + provider + " 并切换当前角色"},
+                        {"limits", "调整上下文窗口", window_summary(setup.windows.at(setup.model))},
+                        {"cancel", "返回", "不保存"}};
+                    int confirm = pick_option("确认添加", add_actions, 0, tick, false,
                                               {"  " + setup.model, "  " + window_summary(setup.windows.at(setup.model))});
                     if (confirm == -2) return;
                     if (confirm < 0) {
-                        at_ratio = true;
+                        if (manual) break;
+                        picked = false;
                         continue;
                     }
-                    if (confirm == 0) {
+                    const auto& act = add_actions[confirm].value;
+                    if (act == "limits") {
+                        int result = new_window(setup, setup.model, provider, tick, false);
+                        if (result == -2) return;
+                        continue;
+                    }
+                    if (act == "add" || act == "use") {
                         check(role, before);
                         auto added = cfg_.save_provider(setup, &source);
                         refresh_choices();
+                        if (act == "use" && !cfg_.project_pins(role)) {
+                            apply(role, added, "");
+                            std::cerr << "  已添加并切换 "
+                                      << (role == "executor" ? "执行模型" : "主力模型") << " "
+                                      << setup.model << " · 仅本次会话 · 下次请求生效\n";
+                            return;
+                        }
                         std::cerr << "  已添加 1 个模型 · 未切换当前模型";
                         if (cfg_.project_pins(role)) std::cerr << " · 当前项目限制候选列表";
                         else name = added;

@@ -15,7 +15,7 @@ void show_levels(const Settings& settings, const std::string& role);
 
 const std::vector<MenuItem>& slash_commands() {
     static const std::vector<MenuItem> items = {
-        {"/model", "/model [模型] [强度]", "选择主力与执行模型、推理强度"},
+        {"/model", "/model [角色|模型] [强度]", "选择主力与执行模型、推理强度"},
         {"/provider", "/provider [提供商]", "选择提供商、添加地址或更新密钥"},
         {"/window", "/window [角色]", "按模型设置上下文窗口与自动压缩比例"},
         {"/clear", "/clear", "清屏并开始新对话，保留历史和文件"},
@@ -497,10 +497,29 @@ bool Corps::command(const std::string& line) {
     std::istringstream input(line);
     auto cmd = next_word(input);
     if (cmd == "/help") {
-        for (const auto& item : slash_commands())
-            std::cerr << "  " << item.label << "    " << item.description << "\n";
-        std::cerr << "  @代号 指令    普通协作\n"
-                     "  /effort commander|executor [强度]    查看或调整对应角色\n";
+        std::map<std::string_view, const MenuItem*> by_cmd;
+        for (const auto& item : slash_commands()) by_cmd[item.value] = &item;
+        struct Group {
+            const char* title;
+            std::initializer_list<const char*> cmds;
+            const char* extra;
+        };
+        static const Group groups[] = {
+            {"日常与模型", {"/model", "/provider", "/effort", "/window", "/models", "/use", "/clear", "/help"},
+             "    /effort commander|executor [强度]    查看或调整对应角色\n"},
+            {"蜂群与协作", {"/swarm", "/corps", "/boards", "/board", "/post", "/claim", "/msg", "/urgent", "/inbox"},
+             "    @代号 指令    普通协作\n"},
+            {"上下文与检查", {"/status", "/context", "/compact", "/show", "/stats", "/scripts", "/candidates"}, nullptr},
+            {"文件与插件", {"/journal", "/rollback", "/plugins", "/reload", "/forge", "/clean"}, nullptr},
+            {"调度与退出", {"/pause", "/resume", "/abort", "/exit", "/quit"}, nullptr},
+        };
+        for (const auto& g : groups) {
+            std::cerr << "\n  " << g.title << "\n";
+            for (const char* key : g.cmds)
+                if (auto it = by_cmd.find(key); it != by_cmd.end())
+                    std::cerr << "    " << it->second->label << "    " << it->second->description << "\n";
+            if (g.extra) std::cerr << g.extra;
+        }
     } else if (cmd == "/window") {
         auto role = next_word(input);
         if ((!role.empty() && role != "commander" && role != "executor") || !next_word(input).empty())
@@ -526,6 +545,14 @@ bool Corps::command(const std::string& line) {
             req["op"] = "set_reasoning";
             req["reasoning_level"] = value;
         } else {
+            if (cmd == "/model" && (value == "commander" || value == "executor")) {
+                role = value;
+                value = next_word(input);
+                if (value.empty()) {
+                    pick_route(cmd, role);
+                    return true;
+                }
+            }
             const auto provider = cmd == "/provider" ? value : "";
             const auto model = cmd == "/provider" ? next_word(input) : value;
             req["profile"] = cfg_.resolve_model(role, provider, model);

@@ -18,6 +18,7 @@ const ICON_PATHS = {
   file: "M14 2H5v20h14V7Zm0 0v5h5M8 12h8m-8 4h5",
   user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 20a8 8 0 0 1 16 0",
   tool: "M14.7 6.3a4 4 0 0 0-5.4 5.4l-5.6 5.6a1.5 1.5 0 0 0 2.1 2.1l5.6-5.6a4 4 0 0 0 5.4-5.4l-2.2 2.2-2.1-2.1Z",
+  copy: "M9 9h10v10H9zM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
 };
 
 function makeIcon(name, size = 15, extraClass = "") {
@@ -290,6 +291,51 @@ function makeTag(className, iconName, text, titleText) {
   return tag;
 }
 
+function makeCopyButton(action, label, copyText, titleText) {
+  const btn = el("button", "copy-btn");
+  btn.type = "button";
+  btn.dataset.action = action;
+  btn.dataset.copyText = String(copyText || "");
+  btn.dataset.defaultLabel = label;
+  btn.title = titleText || label;
+  btn.setAttribute("aria-label", titleText || label);
+  btn.appendChild(makeIcon("copy", 12));
+  btn.appendChild(el("span", "copy-label", label));
+  return btn;
+}
+
+function reconcileCards(grid, items, getKey, getFingerprint, buildCard) {
+  const existing = new Map();
+  for (const child of Array.from(grid.children)) {
+    const key = child.dataset.cardKey;
+    if (key) existing.set(key, child);
+  }
+  const desiredKeys = new Set();
+  const ordered = [];
+  for (const item of items) {
+    const key = getKey(item);
+    const fp = getFingerprint(item);
+    desiredKeys.add(key);
+    const prev = existing.get(key);
+    if (prev && prev._fp === fp) {
+      ordered.push(prev);
+      continue;
+    }
+    const next = buildCard(item);
+    next.dataset.cardKey = key;
+    next._fp = fp;
+    if (prev) prev.replaceWith(next);
+    ordered.push(next);
+  }
+  for (const [key, node] of existing) {
+    if (!desiredKeys.has(key)) node.remove();
+  }
+  for (let i = 0; i < ordered.length; i++) {
+    const cur = grid.children[i];
+    if (cur !== ordered[i]) grid.insertBefore(ordered[i], cur || null);
+  }
+}
+
 function appendUnits(card, source, units, title) {
   if (!Array.isArray(units)) return;
   if (units.length > 0) {
@@ -352,6 +398,9 @@ function buildSwarmCard(s, coexistingRoots, expandedSwarms) {
   const badges = el("div", "card-badges");
   badges.appendChild(el("span", "mode-chip swarm", "纯蜂群·无指挥官"));
   badges.appendChild(makeStateChip(SWARM_STATE_LABELS[state] || state, swarmTone(state)));
+  if (s.session_id) {
+    badges.appendChild(makeCopyButton("copy-id", "复制 ID", s.session_id, "复制 Session ID"));
+  }
   header.append(titleBlock, badges);
   card.appendChild(header);
 
@@ -383,6 +432,14 @@ function buildSwarmCard(s, coexistingRoots, expandedSwarms) {
   meta.appendChild(makeTag(perm === "auto" ? "perm-auto" : "perm-full", "shield", perm.toUpperCase()));
   if (s.executor_model) {
     meta.appendChild(makeTag("model", null, s.executor_model, "执行模型: " + s.executor_model));
+  }
+  if (Number(s.pending_approvals_count || 0) > 0 && s.session_id) {
+    meta.appendChild(makeCopyButton(
+      "copy-cmd",
+      "复制命令",
+      "kilncode board approve " + s.session_id + " <approval_id> allow_once",
+      "复制看板命令行模板"
+    ));
   }
   card.appendChild(meta);
 
@@ -521,6 +578,9 @@ function buildCorpsCard(c, summary, coexistingRoots) {
     badges.appendChild(el("span", "mode-chip muted", "默认/兵团模式"));
   }
   badges.appendChild(makeStateChip(CORPS_LABELS[st] || st, corpsTone(st)));
+  if (c.session_id || c.corps_id) {
+    badges.appendChild(makeCopyButton("copy-id", "复制 ID", c.session_id || c.corps_id, "复制会话标识"));
+  }
   header.append(titleBlock, badges);
   card.appendChild(header);
 
@@ -548,6 +608,9 @@ function buildCorpsCard(c, summary, coexistingRoots) {
   if (Array.isArray(c.territory) && c.territory.length > 0) {
     const territoryStr = c.territory.join(" · ");
     meta.appendChild(makeTag("", null, "防区 " + territoryStr, "防区: " + territoryStr));
+  }
+  if (Number(c.pending_approvals_count || 0) > 0) {
+    meta.appendChild(makeCopyButton("copy-cmd", "复制命令", "kilncode ui", "复制本地控制台启动命令"));
   }
   card.appendChild(meta);
 

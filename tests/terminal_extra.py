@@ -270,8 +270,6 @@ class TerminalExtraMixin:
 
     def test_picker_navigation_and_cancel_leave_current_model_unchanged(self):
         self.w.send("/model")
-        self.w.expect("选择角色")
-        self.w.send("")
         self.w.expect("选择模型", timeout=2)
         self.w.expect("(当前)")
         self.type("\033[B")
@@ -279,16 +277,12 @@ class TerminalExtraMixin:
         self.type("locked")
         self.w.expect("筛选")
         self.type("\033")
-        self.w.expect("选择角色")
-        self.type("\033")
         self.w.expect("term ›")
         self.assertEqual(self.rpc("term")["routing"]["commander"]["profile"], "pair")
         self.assertEqual(self.api.requests, [])
 
     def test_unfinished_picker_paste_keeps_serving_control_requests(self):
         self.w.send("/model")
-        self.w.expect("选择角色")
-        self.w.send("")
         self.w.expect("Enter 确认")
         # Wait for the redraw after the start marker, then deliberately leave
         # the paste unfinished while a separate client asks for the snapshot.
@@ -307,8 +301,6 @@ class TerminalExtraMixin:
     def test_unconfirmed_profile_default_is_not_the_current_effort(self):
         self.rpc("term", "switch_model", role="commander", profile="fast")
         self.w.send("/model")
-        self.w.expect("选择角色")
-        self.w.send("")
         self.w.expect("选择模型", timeout=2)
         self.w.send("pair")
         self.w.expect("选择推理强度")
@@ -323,10 +315,12 @@ class TerminalExtraMixin:
         self.w.send("/provider")
         self.w.expect("新增 API 提供商", timeout=2)
         self.w.send("新增")
+        self.w.expect("选择服务预设")
+        self.w.send("自定义服务 (OpenAI")
         self.w.expect("Base URL")
         self.type("\033[200~temporary-provider\033[201~")
         self.w.expect("temporary-provider")
-        self.type("\033")
+        self.type("\003")
         self.w.expect("term ›")
         self.type("\033[A")
         self.w.expect("term › /provider")
@@ -361,8 +355,6 @@ class TerminalExtraMixin:
     def test_ctrl_c_cancels_picker_and_clears_a_draft_without_a_foreground_group(self):
         # The test PTY has no foreground process group to deliver SIGINT to.
         self.w.send("/model")
-        self.w.expect("选择角色")
-        self.w.send("")
         self.w.expect("选择模型", timeout=2)
         self.type("\003")
         self.w.expect("term ›", timeout=2)

@@ -247,6 +247,47 @@ async function authChannelAndHygiene(browser, target) {
       };
     });
     assert.deepEqual(queued, {fetchCalls: 2, activeSwarms: "9"});
+
+    // Keyed DOM reconciliation: unchanged cards preserve exact DOM node identity (===)
+    // across live refreshes while modified sibling cards update in place.
+    const keyed = await authed.evaluate(() => {
+      const rev = Math.max(500, Number(lastData.revision || 0) + 500);
+      const makeSnap = (r, secondTask) => ({
+        ...lastData,
+        revision: r,
+        generated_ms: Date.now() + r,
+        swarms: [
+          {name: "keep-swarm", session_id: "sw-keep", state: "running", active: true, active_workers: 1, goal: "stay stable"},
+          {name: "edit-swarm", session_id: "sw-edit", state: "running", active: true, active_workers: 1, goal: secondTask},
+        ],
+        corps: [
+          {corps_id: "keep-corps", session_id: "cp-keep", online: true, status: "idle", task: "unchanged"},
+          {corps_id: "edit-corps", session_id: "cp-edit", online: true, status: "thinking", task: secondTask},
+        ],
+      });
+      handleEvent({type: "overview_update", snapshot: makeSnap(rev, "task-v1")});
+      const swKeepBefore = document.querySelector('[data-swarm-id="sw-keep"]');
+      const swEditBefore = document.querySelector('[data-swarm-id="sw-edit"]');
+      const cpKeepBefore = document.querySelector('[data-corps-id="keep-corps"]');
+      const cpEditBefore = document.querySelector('[data-corps-id="edit-corps"]');
+      handleEvent({type: "overview_update", snapshot: makeSnap(rev + 1, "task-v2")});
+      const swKeepAfter = document.querySelector('[data-swarm-id="sw-keep"]');
+      const swEditAfter = document.querySelector('[data-swarm-id="sw-edit"]');
+      const cpKeepAfter = document.querySelector('[data-corps-id="keep-corps"]');
+      const cpEditAfter = document.querySelector('[data-corps-id="edit-corps"]');
+      return {
+        swarmKeptIdentity: swKeepBefore === swKeepAfter,
+        swarmUpdatedText: swEditAfter.textContent.includes("task-v2") && swEditBefore !== swEditAfter,
+        corpsKeptIdentity: cpKeepBefore === cpKeepAfter,
+        corpsUpdatedText: cpEditAfter.textContent.includes("task-v2") && cpEditBefore !== cpEditAfter,
+      };
+    });
+    assert.deepEqual(keyed, {
+      swarmKeptIdentity: true,
+      swarmUpdatedText: true,
+      corpsKeptIdentity: true,
+      corpsUpdatedText: true,
+    });
   } finally {
     await ctx.close();
   }
@@ -314,6 +355,16 @@ async function run() {
     assert.deepEqual(domAudit.badButtons, [], "overview DOM must contain zero write/CLI control buttons");
     assert.match(domAudit.readonlyPill, /只读视图.*无写控制/);
     assert.equal(domAudit.hash, "", "URL #token fragment must be scrubbed");
+
+    // 1b. Read-only copy button updates label to 已复制 and captures target ID cleanly.
+    const firstCopyBtn = page.locator('[data-action="copy-id"]').first();
+    if (await firstCopyBtn.count() > 0) {
+      const expectedCopy = await firstCopyBtn.getAttribute("data-copy-text");
+      await firstCopyBtn.click();
+      await page.waitForFunction(() => document.querySelector('[data-action="copy-id"] .copy-label')?.textContent === "已复制");
+      const copiedVal = await page.evaluate(() => lastCopiedText);
+      assert.equal(copiedVal, expectedCopy);
+    }
 
     // 2. Hero Strip counts & Mode Distribution badges.
     const s = snapshot.summary;
@@ -458,7 +509,12 @@ async function run() {
       await page.getByText(process.env.OVERVIEW_SSE_EXPECT_TEXT).first().waitFor({timeout: 8000});
     }
 
-    // 7. Narrow viewport 390x844 responsive check with zero horizontal overflow.
+    // 7. Narrow viewport 390x844 responsive check + dark-mode colorScheme verification.
+    await page.emulateMedia({colorScheme: "dark"});
+    const darkBg = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
+    assert.notEqual(darkBg, "rgb(245, 247, 250)", "dark mode must override light base background");
+    await page.emulateMedia({colorScheme: "light"});
+
     await page.setViewportSize({width: 390, height: 844});
     const overflow = await page.evaluate(() => ({
       docScroll: document.documentElement.scrollWidth,

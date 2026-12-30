@@ -4,7 +4,7 @@ import os
 import threading
 import unittest
 
-from support import CLI, KEY, answer, anthropic
+from support import CLI, KEY, Window, answer, anthropic
 
 
 class FirstRun(CLI):
@@ -85,18 +85,18 @@ roles:
         self.assertIn("base_url", self.cli("models", code=1).stderr)
         self.assertFalse(self.api.requests)
 
-    def discover(self, models):
+    def discover(self, models, preset="自定义服务 (OpenAI"):
         self.api.get_respond = lambda *_: (200, {"data": [{"id": m} for m in models]})
         win = self.window("catalog")
-        for label, value in [("Enter 开始配置", ""), ("Base URL", self.url), ("输入 API 密钥", KEY)]:
+        for label, value in [("Enter 开始配置", ""), ("选择服务预设", preset),
+                             ("Base URL", self.url), ("输入 API 密钥", KEY)]:
             win.expect(label)
             win.send(value)
         win.expect("选择模型")
         return win
 
     def save_shared(self, win):
-        for label, value in [("选择推理强度", "high"), ("执行模型", ""), ("上下文窗口", "128K"),
-                             ("自动压缩比例", "80%"), ("确认提供商", "")]:
+        for label, value in [("选择推理强度", "high"), ("确认提供商", "")]:
             win.expect(label)
             win.send(value)
         win.expect("已保存")
@@ -114,9 +114,12 @@ roles:
 
     def test_public_context_is_a_visible_suggestion_and_can_be_overridden(self):
         win = self.discover(["deepseek-v4.1-flash"])
-        for value, label in [("", "选择推理强度"), ("high", "执行模型"), ("", "上下文窗口")]:
+        for value, label in [("", "选择推理强度"), ("high", "确认提供商")]:
             win.send(value)
             win.expect(label)
+        win.expect("Enter 确认")
+        win.send("调整上下文窗口")
+        win.expect("上下文窗口 · ")
         frame = win.expect("Enter 确认")
         self.assertIn("› 1M", frame)
         self.assertIn("models.dev", frame)
@@ -135,11 +138,16 @@ roles:
         self.api.get_respond = lambda *_: (200, {"data": [
             {"id": "deepseek-v4.1-flash", "context_length": 96000}]})
         win = self.window("local")
-        for label, value in [("Enter 开始配置", ""), ("Base URL", self.url), ("输入 API 密钥", KEY),
-                             ("选择模型", ""), ("选择推理强度", ""), ("执行模型", "")]:
+        for label, value in [("Enter 开始配置", ""), ("选择服务预设", "自定义服务 (OpenAI"),
+                             ("Base URL", self.url), ("输入 API 密钥", KEY),
+                             ("选择模型", ""), ("选择推理强度", "")]:
             win.expect(label)
             win.send(value)
-        win.expect("上下文窗口")
+        summary = win.expect("确认提供商")
+        self.assertIn("96K · 压缩阈值 80%", summary)
+        win.expect("Enter 确认")
+        win.send("调整上下文窗口")
+        win.expect("上下文窗口 · ")
         frame = win.expect("Enter 确认")
         self.assertIn("› 96K", frame)
         self.assertIn("提供商", frame)
@@ -169,8 +177,6 @@ roles:
         state = self.save_shared(win)
         self.assertEqual(state["routing"]["commander"]["model"], "deepseek-v4.1-flash")
         win.send("/model")
-        win.expect("选择角色")
-        win.send("")
         win.expect("选择模型")
         win.send("flash DeepSeek")
         win.expect("选择推理强度", 2)
@@ -181,12 +187,14 @@ roles:
         self.api.get_respond = lambda *_: (200, {"data": [
             {"id": "vendor/a"}, {"id": "custom"}, {"id": "vendor/a"}, {"id": "model-3"}]})
         win = self.window("catalog")
-        for label, value in [("Enter 开始配置", ""), ("Base URL", self.url), ("输入 API 密钥", KEY),
+        for label, value in [("Enter 开始配置", ""), ("选择服务预设", "自定义服务 (OpenAI"),
+                             ("Base URL", self.url), ("输入 API 密钥", KEY),
                              ("选择模型", "vendor/a"), ("选择推理强度", "auto"),
-                             ("执行模型", "单独选择"), ("选择模型", "custom"),
-                             ("选择推理强度", "low"), ("上下文窗口", "128K"),
-                             ("自动压缩比例", "80%"), ("上下文窗口", "512K"),
-                             ("自动压缩比例", "70%"), ("确认提供商", "")]:
+                             ("确认提供商", "单独配置执行模型"), ("选择模型", "custom"),
+                             ("选择推理强度", "low"), ("确认提供商", "调整上下文窗口"),
+                             ("上下文窗口", "128K"), ("自动压缩比例", "80%"),
+                             ("上下文窗口", "512K"), ("自动压缩比例", "70%"),
+                             ("确认提供商", "")]:
             win.expect(label)
             win.send(value)
         win.expect("已保存")
@@ -195,6 +203,52 @@ roles:
         for role in ("commander", "executor"):
             self.assertEqual(result["routing"][role]["model"], "custom")
         self.assertEqual(len(self.api.requests), 1)
+
+    def test_anthropic_preset_probes_with_messages_headers_and_skips_effort(self):
+        self.api.get_respond = lambda *_: (200, {"data": [{"id": "claude-sonnet-4"}]})
+        win = self.window("anth")
+        for label, value in [("Enter 开始配置", ""), ("选择服务预设", "自定义服务 (Anthropic"),
+                             ("Base URL", self.url), ("输入 API 密钥", KEY),
+                             ("选择模型", "claude-sonnet-4")]:
+            win.expect(label)
+            win.send(value)
+        # Skips Effort, Executor, and Limits straight to Confirm with 200K / 80% auto-default.
+        summary = win.expect("确认提供商")
+        self.assertIn("messages", summary)
+        self.assertIn("跟随主力", summary)
+        self.assertIn("200K · 压缩阈值 80%", summary)
+        # Non-destructive address return preserves protocol & model when URL is unchanged.
+        win.send("修改地址")
+        win.expect("Base URL")
+        win.send("")
+        self.assertIn("messages", win.expect("确认提供商"))
+        win.send("")
+        win.expect("已保存")
+        path, headers, body = self.api.requests[0]
+        self.assertIsNone(body)
+        self.assertEqual(path, "/v1/models")
+        self.assertEqual(headers.get("x-api-key"), KEY)
+        self.assertEqual(headers.get("anthropic-version"), "2023-06-01")
+        self.assertNotIn("Authorization", headers)
+        r = self.rpc("anth")["routing"]["commander"]
+        self.assertEqual((r["model"], r["context_limit"], r["compact_ratio"]), ("claude-sonnet-4", 200000, 0.8))
+
+    def test_builtin_anthropic_preset_skips_address_screen(self):
+        win = self.window("preset")
+        win.expect("Enter 开始配置")
+        win.send("")
+        presets = win.expect("选择服务预设") + win.expect("Enter 确认")
+        self.assertIn("OpenAI", presets)
+        self.assertIn("Anthropic", presets)
+        win.send("Anthropic")
+        prompt = win.expect("输入 API 密钥")
+        self.assertIn("https://api.anthropic.com", prompt)
+        self.assertIn("messages", prompt)
+        os.write(win.master, b"\033")
+        win.expect("选择服务预设")
+        os.write(win.master, b"\003")
+        win.expect("preset ›")
+        self.assertFalse(self.api.requests)
 
     def test_workspace_cannot_override_provider(self):
         self.config({"providers": {"local": {"base_url": self.url}}}, local=True)
@@ -243,6 +297,36 @@ class Runtime(CLI):
                           if e["type"] == "assistant_output"], ["background-result"])
         self.assertEqual(len(self.api.requests), 1)
         self.window("detached", resume=True)
+
+    def test_fast_path_model_executor_and_categorized_help(self):
+        win = Window(self.env, self.root, "ux", dimensions=(60, 100))
+        self.addCleanup(win.exit)
+        win.expect("ux ›")
+        win.send("/help")
+        win.expect("ux › /help")
+        out = win.expect("ux ›")
+        for heading in ("日常与模型", "蜂群与协作", "上下文与检查", "文件与插件", "调度与退出"):
+            self.assertIn(heading, out)
+        # /model skips role picker and offers inline executor toggle.
+        win.send("/model")
+        menu = win.expect("选择模型 · 主力模型") + win.expect("Enter 确认")
+        self.assertIn("切换执行模型", menu)
+        win.send("切换执行模型")
+        win.expect("选择模型 · 执行模型")
+        os.write(win.master, b"\003")
+        win.expect("ux ›")
+        # Direct /model executor opens executor picker directly.
+        win.send("/model executor")
+        win.expect("选择模型 · 执行模型")
+        win.send("flash-messages")
+        win.expect("选择推理强度")
+        win.send("low")
+        win.expect("应用范围")
+        win.send("")
+        win.expect("执行模型 deepseek-v4.1-flash · low · 仅本次会话")
+        self.assertEqual(self.rpc("ux")["routing"]["executor"]["profile"], "flash-messages")
+        self.assertEqual(self.rpc("ux")["routing"]["executor"]["reasoning_level"], "low")
+        self.assertFalse(self.api.requests)
 
 
 if __name__ == "__main__":
