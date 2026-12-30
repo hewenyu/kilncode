@@ -116,14 +116,19 @@ add_executable(kilncode
     src/core/providers.cpp src/core/effort.cpp src/core/workspace.cpp
     src/event/jsonl_store.cpp src/event/compactor.cpp src/event/history.cpp
     src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/http_sse_client.cpp src/protocol/retry_policy.cpp
-    src/harness/files.cpp src/harness/file_harness.cpp src/harness/shell_runner.cpp
-    src/corps/commander.cpp src/corps/control.cpp src/corps/uds.cpp src/corps/blackboard.cpp
+    src/harness/files.cpp src/harness/file_harness.cpp src/harness/file_scanner.cpp src/harness/shell_runner.cpp
+    src/corps/commander.cpp src/corps/session_lifecycle.cpp src/corps/control.cpp src/corps/setup_wizard.cpp
+    src/corps/uds.cpp src/corps/blackboard.cpp
     src/security/approval_broker.cpp src/security/permission_gate.cpp
-    src/swarm/wave_scheduler.cpp src/swarm/swarm_board.cpp src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
-    src/tui/terminal.cpp src/tui/screen.cpp src/tui/activity.cpp src/tui/app_ui.cpp src/web/server.cpp)
+    src/swarm/wave_scheduler.cpp src/swarm/wave_process.cpp
+    src/swarm/swarm_board.cpp src/swarm/swarm_board_store.cpp src/swarm/swarm_board_cli.cpp
+    src/plugin/registry.cpp src/tools/bootstrap_tools.cpp
+    src/tui/terminal.cpp src/tui/terminal_input.cpp src/tui/terminal_frame.cpp
+    src/tui/screen.cpp src/tui/activity.cpp src/tui/app_ui.cpp
+    src/web/server.cpp src/web/overview_server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     config/defaults.json config/model-context.json ui/index.html ui/style.css ui/app.js
-    ui/overview.html ui/overview.css ui/overview.js)
+    ui/overview.html ui/overview.css ui/overview_cards.css ui/overview_render.js ui/overview.js)
 file(READ config/defaults.json KILN_DEFAULTS)
 file(READ config/model-context.json KILN_MODEL_CONTEXT)
 # Keep arbitrary public IDs from terminating the C++ raw string.
@@ -132,8 +137,12 @@ file(READ ui/index.html KILN_HTML)
 file(READ ui/style.css KILN_CSS)
 file(READ ui/app.js KILN_JS)
 file(READ ui/overview.html KILN_OVERVIEW_HTML)
-file(READ ui/overview.css KILN_OVERVIEW_CSS)
-file(READ ui/overview.js KILN_OVERVIEW_JS)
+file(READ ui/overview.css KILN_OVERVIEW_CSS_BASE)
+file(READ ui/overview_cards.css KILN_OVERVIEW_CSS_CARDS)
+set(KILN_OVERVIEW_CSS "${KILN_OVERVIEW_CSS_BASE}\n${KILN_OVERVIEW_CSS_CARDS}")
+file(READ ui/overview_render.js KILN_OVERVIEW_JS_RENDER)
+file(READ ui/overview.js KILN_OVERVIEW_JS_MAIN)
+set(KILN_OVERVIEW_JS "${KILN_OVERVIEW_JS_RENDER}\n${KILN_OVERVIEW_JS_MAIN}")
 configure_file(src/core/assets.hpp.in generated/assets.hpp @ONLY)
 target_compile_features(kilncode PRIVATE cxx_std_20)
 target_compile_definitions(kilncode PRIVATE KILNCODE_VERSION="${KILNCODE_VERSION}")
