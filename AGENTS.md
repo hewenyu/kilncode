@@ -8,6 +8,7 @@
 - 保持[兵团与蜂群的层级边界](.agents/notes/implemented/architecture/2026-12-27-corps-and-waves.md)。同一工作区直接协作，禁止建立额外工作树。执行者不能继续派工，跨项目指令由接收方按自己的策略处理。
 - 权限只有 `full` 和 `auto`。审批必须在工具申请资源租约前完成。内置文件写入和回滚都要检查版本，执行前不能只信模型自述。
 - 工具参数、权限和实现一起验证。协议适配层不能决定角色权限。模型的推理档位和上游参数从 Profile 读取。保留[可重建的规范事件](.agents/notes/implemented/architecture/2026-12-27-local-event-log.md)。
+- `src/`、`ui/`、`tests/` 下的单个文件不得超过 1000 行，超过时按职责拆分并在 `tests/contracts.py` 中持续门禁（参见[文件行数上限约定](.agents/notes/implemented/process/2026-12-30-file-line-limit.md)）。
 - 密钥使用环境变量或用户私有的 config.yaml，项目配置禁止写入密钥。自动化测试只使用模拟凭据。提交差异必须排除真实会话、请求头和本机配置。
 - 用实际编译出的 CLI 验收，只模拟上游模型。保护措施要有反例。先通俗说明结果，再列出验证方式和使用限制。
 

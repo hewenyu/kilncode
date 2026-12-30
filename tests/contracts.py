@@ -59,7 +59,7 @@ class Contracts(unittest.TestCase):
         self.assertRegex(auth, "默认端点.*ANTHROPIC_AUTH_TOKEN")
 
     def test_overview_server_and_ui_are_strictly_readonly(self):
-        server = read("src/web/server.cpp")
+        server = read("src/web/overview_server.cpp")
         overview_fn = server.split("int web_overview(", 1)[1]
         for verb in (".Post(", ".Put(", ".Patch(", ".Delete("):
             self.assertNotIn(verb, overview_fn)
@@ -70,10 +70,13 @@ class Contracts(unittest.TestCase):
         self.assertIn("discover(cfg.paths, true, /*reap=*/false, &omitted)", snapshot_fn)
         self.assertIn("discover_swarms(cfg.paths, true, /*reap=*/false, &omitted)", snapshot_fn)
         html = read("ui/overview.html").lower()
-        js = read("ui/overview.js")
         for forbidden in ("<form", "<textarea", "<select"):
             self.assertNotIn(forbidden, html)
-        self.assertNotIn("innerHTML", js)
+        overview_js_files = sorted((ROOT / "ui").glob("overview*.js"))
+        self.assertTrue(overview_js_files, "expected ui/overview*.js files")
+        for js_path in overview_js_files:
+            with self.subTest(file=js_path.name):
+                self.assertNotIn("innerHTML", js_path.read_text(encoding="utf-8"))
 
     def test_board_read_is_commander_only_and_swarm_public_views_hide_secrets(self):
         tools = read("src/tools/bootstrap_tools.cpp")
@@ -84,8 +87,8 @@ class Contracts(unittest.TestCase):
         self.assertIn('"board_read"', read("src/plugin/registry.cpp"))
         self.assertIn('"board_read"', read("config/defaults.json"))
 
-        board = read("src/swarm/swarm_board.cpp")
-        sanitize_fn = board.split("Json sanitize_swarm_public(", 1)[1].split("int resume_swarm_board(", 1)[0]
+        board = read("src/swarm/swarm_board_store.cpp")
+        sanitize_fn = board.split("Json sanitize_swarm_public(", 1)[1].split("return out;", 1)[0]
         out_block = sanitize_fn.split("Json out = {", 1)[1]
         for private_key in ('"lease_token_hash"', '"socket"', '"pid"', '"provider_opaque"'):
             self.assertNotIn(private_key, out_block)
@@ -93,6 +96,20 @@ class Contracts(unittest.TestCase):
         uds = read("src/corps/uds.cpp")
         discover_fn = uds.split("Json discover(", 1)[1].split("Json find_corps(", 1)[0]
         self.assertNotIn('"swarms"', discover_fn)
+
+    def test_single_file_line_limit(self):
+        limit = 1000
+        offenders = []
+        for root_dir in ("src", "ui", "tests"):
+            for path in sorted((ROOT / root_dir).rglob("*")):
+                if not path.is_file():
+                    continue
+                if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo") or path.name == ".DS_Store":
+                    continue
+                line_count = len(path.read_text(encoding="utf-8").splitlines())
+                if line_count > limit:
+                    offenders.append(f"{path.relative_to(ROOT)}: {line_count} lines (limit {limit})")
+        self.assertEqual(offenders, [], "Files exceeding 1000-line limit:\n" + "\n".join(offenders))
 
 
 if __name__ == "__main__":
