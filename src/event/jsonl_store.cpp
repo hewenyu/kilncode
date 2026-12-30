@@ -64,6 +64,17 @@ void track_session_id(std::string& session_id, const Json& event) {
     const auto& sid = p.at("session_id").get_ref<const std::string&>();
     if (!sid.empty()) session_id = sid;
 }
+
+bool is_unencrypted_responses_reasoning(const Json& item) {
+    if (!item.is_object()) return false;
+    auto type_it = item.find("type");
+    if (type_it == item.end() || !type_it->is_string() ||
+        type_it->get_ref<const std::string&>() != "reasoning")
+        return false;
+    auto enc_it = item.find("encrypted_content");
+    return enc_it == item.end() || !enc_it->is_string() ||
+           enc_it->get_ref<const std::string&>().empty();
+}
 } // namespace
 
 Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& path, bool resume,
@@ -476,6 +487,29 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
     // Keep the original request replayable. A later rejection only affects
     // projections after the corresponding turn_error.
     size_t goal = 0;
+    size_t last_user_input_idx = start;
+    size_t prev_user_input_idx = start;
+    bool active_user_input = false;
+    for (size_t j = start; j < index; ++j) {
+        const auto& ev = events[j];
+        const auto& t = ev.at("type");
+        if (t == "compaction") {
+            last_user_input_idx = j;
+            prev_user_input_idx = j;
+            active_user_input = false;
+        } else if (t == "user_input") {
+            prev_user_input_idx = last_user_input_idx;
+            last_user_input_idx = j;
+            active_user_input = true;
+        } else if (t == "turn_error" && ev.at("payload").value("input_rejected", false)) {
+            if (active_user_input) {
+                last_user_input_idx = prev_user_input_idx;
+                active_user_input = false;
+            }
+        } else if (t == "assistant_output") {
+            active_user_input = false;
+        }
+    }
     std::vector<Json> deferred_notes;
     for (size_t j = start; j < index; ++j) {
         const auto& event = events[j];
@@ -547,8 +581,18 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
             bool same_profile = req_profile.empty() || event.value("profile", "") == req_profile;
             bool same_model = req_model.empty() || event.value("model", "") == req_model;
             if (event.contains("provider_opaque") && event.at("protocol_origin") == origin &&
-                same_profile && same_model)
-                projected.back()["provider_opaque"] = event.at("provider_opaque");
+                same_profile && same_model) {
+                const auto& opaque = event.at("provider_opaque");
+                if (!anthropic && j < last_user_input_idx && opaque.is_array()) {
+                    Json filtered = Json::array();
+                    for (const auto& item : opaque) {
+                        if (!is_unencrypted_responses_reasoning(item)) filtered.push_back(item);
+                    }
+                    if (!filtered.empty()) projected.back()["provider_opaque"] = std::move(filtered);
+                } else {
+                    projected.back()["provider_opaque"] = opaque;
+                }
+            }
         } else if (type == "tool_call") {
             auto raw = p.at("call_id").get<std::string>();
             std::string id = raw;
