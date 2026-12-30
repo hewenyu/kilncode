@@ -344,8 +344,11 @@ int cli(int argc, char** argv) {
         else {
             auto row = find_corps(paths, a[0]);
             if (!row.at("online")) throw Error("corps offline");
-            auto req = Json::parse(join(a, 1));
-            if (req.at("op") == "subscribe")
+            auto req = Json::parse(join(a, 1), nullptr, false);
+            if (!req.is_object() || !req.contains("op") || !req.at("op").is_string() ||
+                req.at("op").get<std::string>().empty())
+                throw Error("invalid rpc request: expected JSON object with string op");
+            if (req.at("op").get<std::string>() == "subscribe")
                 throw Error("use the streaming UDS client for subscribe");
             result = rpc(row.at("socket").get<std::string>(), req);
         }
@@ -452,12 +455,21 @@ int cli(int argc, char** argv) {
             const auto& windows = saved.at("session_windows");
             if (!windows.is_object()) throw Error("invalid saved session_windows");
             for (const auto& [name, w] : windows.items()) {
+                if (!w.is_object() || !w.contains("target") || !w.at("target").is_string())
+                    throw Error("invalid saved session_windows entry");
                 auto found = cfg.profiles.find(name);
-                if (found == cfg.profiles.end() || w.at("target") != found->second.target_id()) continue;
-                const auto& limit = w.at("context_limit");
-                if (!limit.is_number_integer() || limit < 64 || limit > 16000000)
+                if (found == cfg.profiles.end() ||
+                    w.at("target").get<std::string>() != found->second.target_id())
+                    continue;
+                if (!w.contains("context_limit") || !w.at("context_limit").is_number_integer())
                     throw Error("invalid saved context_limit");
-                cfg.set_context(name, limit.get<uint32_t>(), w.at("compact_ratio").get<double>(), false);
+                const auto limit = w.at("context_limit").get<int64_t>();
+                if (limit < 64 || limit > 16000000)
+                    throw Error("invalid saved context_limit");
+                if (!w.contains("compact_ratio") || !w.at("compact_ratio").is_number())
+                    throw Error("invalid saved compact_ratio");
+                cfg.set_context(name, static_cast<uint32_t>(limit),
+                                w.at("compact_ratio").get<double>(), false);
             }
         }
         if (!slots && saved.contains("max_concurrent_units") &&

@@ -203,7 +203,7 @@ profiles:
 
 ## 兵团权限
 
-`--mode full` 自动运行工具。`--mode auto` 先查白名单，未命中时发起独立审核。审核通过就继续，拒绝、无效返回或审核不可用会请求用户裁决。只要全局配置为 `permission_mode: "auto"`，或命令行显式传入 `--mode auto`（且 `kilncode resume` 未显式指定 `--mode` 时不会将全局 `auto` 降级为 `full`），程序都会锁定权限模式为 `auto` 并强制沿用全局白名单，忽略项目 `.kilncode/config.yaml` 对 `permission_mode` 与 `whitelist` 的覆盖（即使该项目位于 `trusted_workspaces` 中亦然）。审核会向配置的端点提交操作参数和任务描述。启用前先确认上游可以处理这些数据。
+`--mode full` 自动运行工具。`--mode auto` 先查白名单，未命中时发起独立审核。审核通过就继续，拒绝、无效返回或审核不可用会请求用户裁决。权限优先级为：命令行显式传入的 `--mode` > 全局 `permission_mode: "auto"`（锁定为 `auto` 并强制沿用全局白名单，忽略项目 `.kilncode/config.yaml` 对 `permission_mode` 与 `whitelist` 的覆盖，即使该项目位于 `trusted_workspaces` 中；未显式传入 `--mode` 的 `kilncode resume` 也不会将其降级为历史保存的 `full`）> 项目配置。审核会向配置的端点提交操作参数和任务描述。启用前先确认上游可以处理这些数据。
 
 `kilncode stats --json` 按 Profile 和档位汇总用量。`responses` 包含普通模型响应和提供用量的独立审核响应，其中审核次数另列为 `audit_responses`。白名单放行和未返回用量的审核不会增加计数。
 

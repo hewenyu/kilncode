@@ -53,7 +53,12 @@ class Kernel(CLI):
         ]:
             self.config(layer, local=True)
             self.cli("models", code=1)
+        # F-12: untrusted workspace config cannot mutate existing profile model.
         self.config({"profiles": {"pair": {"model": "new-service"}}}, local=True)
+        self.assertIn("workspace config", self.cli("models", code=1).stderr)
+        # Trusted workspace can still override model (which clears reasoning schema).
+        trusted_cfg = dict(self.data, trusted_workspaces=[str(self.root)])
+        self.config(trusted_cfg)
         self.assertIsNone(json.loads(self.cli("models").stdout)["routing"]["commander"]["reasoning_level"])
         self.assertEqual(self.api.requests, [])
 
@@ -955,8 +960,6 @@ class Kernel(CLI):
         # and early-return CLI commands reject invalid flags.
         for bad_json, expected_msg in [
             ({"profiles": None}, "profiles must be an object"),
-            ({"profiles": {"pair": {"reasoning": {"default": "high", "levels": [{"id": "high", "label": 123}]}}}},
-             "label must be a string"),
             ({"roles": {"commander": {"default_reasoning": 123}}}, "must be a string"),
         ]:
             self.config(bad_json, local=True)
@@ -964,6 +967,14 @@ class Kernel(CLI):
             self.assertIn(expected_msg, err)
             self.assertNotIn("json.exception", err)
         (self.root / ".kilncode/config.yaml").unlink()
+        bad_label_cfg = profiles(url)
+        bad_label_cfg["profiles"]["pair"]["reasoning"] = {
+            "default": "high", "levels": [{"id": "high", "label": 123}]}
+        self.config(bad_label_cfg)
+        err = self.cli("models", code=1).stderr
+        self.assertIn("label must be a string", err)
+        self.assertNotIn("json.exception", err)
+        self.config(profiles(url))
 
         self.assertIn("permission mode must be full or auto", self.cli("ui", "--mode", "invalid", code=1).stderr)
         self.assertIn("--mode", self.cli("ui", "--mode", "auto", code=1).stderr)
@@ -1286,6 +1297,149 @@ class Kernel(CLI):
         self.assertTrue(sub_result["ok"], sub_result)
         self.assertEqual(proc.wait(timeout=5), 0)
         proc.stderr.close()
+
+    def test_untrusted_workspace_profile_allowlist_and_trusted_extra_wire(self):
+        # F-12: untrusted workspace config can only override context_limit/compact_ratio on
+        # existing non-auditor profiles; model/protocol/reasoning/extra/wire/max_output_tokens
+        # are all rejected.
+        url = self.env["KILNCODE_BASE_URL"]
+        self.config(profiles(url))
+        for bad_patch in [
+            {"model": "hijack-model"},
+            {"protocol": "anthropic_messages"},
+            {"reasoning": {"default": "low", "levels": [{"id": "low", "wire": {"reasoning": {"effort": "low"}}}]}},
+            {"extra": {"temperature": 0.1}},
+            {"wire": {"reasoning": {"effort": "none"}}},
+            {"max_output_tokens": 1024},
+            {"unknown_field": "x"},
+        ]:
+            with self.subTest(patch=bad_patch):
+                self.config({"profiles": {"pair": bad_patch}}, local=True)
+                err = self.cli("models", code=1).stderr
+                self.assertIn("workspace config", err)
+        # Allow-listed fields still work in untrusted workspaces.
+        self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": 0.75}}}, local=True)
+        route = json.loads(self.cli("models").stdout)["routing"]["commander"]
+        self.assertEqual((route["context_limit"], route["compact_ratio"]), (8192, 0.75))
+        # Trusted workspace can still configure extra and reasoning wire.
+        trusted_cfg = profiles(url)
+        trusted_cfg["trusted_workspaces"] = [str(self.root)]
+        self.config(trusted_cfg)
+        self.config({"profiles": {"pair": {
+            "extra": {"temperature": 0.25},
+            "reasoning": {"default": "custom", "levels": [
+                {"id": "custom", "wire": {"reasoning": {"effort": "medium"}}}]},
+        }}}, local=True)
+        self.sequence(answer(text="trusted ok"))
+        self.cli("run", "check trusted extra")
+        body = self.api.requests[-1][2]
+        self.assertEqual(body.get("temperature"), 0.25)
+        self.assertEqual(body.get("reasoning", {}).get("effort"), "medium")
+
+    def test_explicit_mode_precedence_missing_auth_envs_short_secret_and_malformed_cli_json(self):
+        url = self.env["KILNCODE_BASE_URL"]
+        # 1. F-07: explicit CLI --mode full overrides global auto, while project config cannot.
+        cfg = profiles(url)
+        cfg["corps_defaults"] = {
+            "permission_mode": "auto",
+            "whitelist": {"allowed_tools": ["read_file"], "allowed_paths": ["."], "shell_prefixes": []},
+        }
+        self.config(cfg)
+        self.config({"corps_defaults": {"permission_mode": "full"}}, local=True)
+        self.sequence(answer(call("shell", {"command": "echo explicit_full"})), answer(text="done"))
+        self.cli("run", "--name", "expfull", "--mode", "full", "run shell")
+        self.assertEqual(self.rows("expfull")[0]["permission_mode"], "full")
+        self.assertFalse(any(e["type"] == "audit_decision" for e in self.events("expfull")))
+        (self.root / ".kilncode/config.yaml").unlink()
+
+        # 2. F-38: interactive preflight catches missing sprite_connector token_env & secret_header_envs.
+        auth_cfg = profiles(url)
+        auth_cfg["profiles"]["sprite_tok"] = {
+            "protocol": "openai_responses",
+            "model": "sp-model",
+            "base_url": url,
+            "auth": {"kind": "sprite_connector", "provider": "openai", "token_env": "MISSING_SPRITE_TOK"},
+        }
+        auth_cfg["profiles"]["hdr_env"] = {
+            "protocol": "openai_responses",
+            "model": "hdr-model",
+            "base_url": url,
+            "api_key_env": "KILNCODE_API_KEY",
+            "auth": {"kind": "api_key", "header_envs": {"X-Org-Key": "MISSING_ORG_HDR"}},
+        }
+        auth_cfg["roles"]["commander"]["candidates"].extend(["sprite_tok", "hdr_env"])
+        self.config(auth_cfg)
+        self.api.requests.clear()
+        w_sp = self.window("miss_sp", "--commander", "sprite_tok")
+        w_sp.send("hello sprite")
+        w_sp.expect("未设置 MISSING_SPRITE_TOK")
+        w_sp.exit()
+        w_hdr = self.window("miss_hdr", "--commander", "hdr_env")
+        w_hdr.send("hello hdr")
+        w_hdr.expect("未设置 MISSING_ORG_HDR")
+        w_hdr.exit()
+        self.assertEqual(self.api.requests, [])
+
+        # 3. F-42: validate_secret_value rejects secrets shorter than 4 characters.
+        self.assertIn("请设置有效的 KILNCODE_API_KEY",
+                      self.cli("run", "short key", code=1, env={"KILNCODE_API_KEY": "abc"}).stderr)
+        self.assertIn("请设置有效的 MISSING_ORG_HDR",
+                      self.cli("run", "--commander", "hdr_env", "short hdr", code=1,
+                               env={"MISSING_ORG_HDR": "xyz"}).stderr)
+        self.assertEqual(self.api.requests, [])
+
+        # 4. F-43: malformed rpc JSON and malformed saved session_windows give clean errors.
+        self.config(profiles(url))
+        w_rpc = self.window("rpcbad")
+        for bad_rpc in ("{not-json", "[]", "{}", '{"op": 123}', '{"op": ""}'):
+            err = self.cli("rpc", "rpcbad", bad_rpc, code=1).stderr
+            self.assertIn("invalid rpc request", err)
+            self.assertNotIn("json.exception", err)
+        w_rpc.exit()
+
+        meta_path = Path(self.rows("rpcbad")[0]["socket"]).with_suffix(".meta.json")
+        orig_meta = json.loads(meta_path.read_text())
+        pair_target = json.loads(self.cli("models").stdout)["routing"]["commander"]["target"]
+        for bad_sw in (
+            {"pair": "not-an-object"},
+            {"pair": {"target": 123}},
+            {"pair": {"target": pair_target, "context_limit": "bad", "compact_ratio": 0.8}},
+            {"pair": {"target": pair_target, "context_limit": 8192, "compact_ratio": "bad"}},
+        ):
+            meta_path.write_text(json.dumps(dict(orig_meta, session_windows=bad_sw)))
+            err = self.cli("resume", "rpcbad", code=1).stderr
+            self.assertIn("invalid saved", err)
+            self.assertNotIn("json.exception", err)
+        meta_path.write_text(json.dumps(orig_meta))
+
+    def test_shell_lease_cannot_downgrade_inferred_git_lease_to_build_test(self):
+        # F-18: model-supplied lease="build-test" must not downgrade git-write inferred from command.
+        self.cli("run", "--name", "initspace", "hi")
+        space = Path(self.rows("initspace")[0]["socket"]).parent.parent
+        leases_dir = space / "run" / "leases"
+        leases_dir.mkdir(parents=True, exist_ok=True)
+        self.sequence(
+            answer(call("shell", {"command": "git --version", "lease": "build-test"}, "sh_lease")),
+            answer(text="lease done"),
+        )
+        with (leases_dir / "git-write.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen(
+                [BIN, "run", "--name", "leasetest", "check git"],
+                env=self.env, cwd=self.root,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as proc:
+                try:
+                    # Wait until the model request for sh_lease has been served, then confirm
+                    # the process stays blocked on git-write.lock rather than using build-test.
+                    self.wait(lambda: len(self.api.requests) >= 1)
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proc.wait(timeout=0.35)
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertIn("lease done", out)
 
 
 if __name__ == "__main__":

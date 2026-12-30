@@ -609,7 +609,10 @@ std::optional<ProviderSetup> prompt_provider(const Pump& tick) {
             worker_filter.clear();
             setup.windows.clear();
             try {
-                setup.models = discover_models(setup.base_url, setup.key, tick, setup.advertised);
+                setup.models = discover_models(
+                    setup.base_url, setup.key, tick, setup.advertised,
+                    setup.protocol == "messages" ? ProtocolKind::AnthropicMessages
+                                                 : ProtocolKind::OpenAIResponses);
             } catch (const Cancelled&) {
                 std::cerr << "\r\033[K";
                 throw;
@@ -955,7 +958,9 @@ void Corps::pick_route(const std::string& command, const std::string& target_rol
                     }
                     std::cerr << "  正在获取模型列表…" << std::flush;
                     try {
-                        additions = discover_models(source.base_url, cfg_.catalog_key(source), tick, setup.advertised);
+                        additions = discover_models(source.base_url, cfg_.catalog_key(source), tick,
+                                                    setup.advertised, source.protocol,
+                                                    source.auth.primary_env);
                     } catch (const Cancelled&) {
                         std::cerr << "\r\033[K";
                         throw;

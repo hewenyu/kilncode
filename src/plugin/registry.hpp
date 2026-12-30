@@ -29,7 +29,8 @@ class Registry {
     Json schemas() const;
     const Json* find(const std::string& name, const std::string& kind = "tool") const;
     const Json* find_any(const std::string& name) const;
-    Result invoke(const std::string& name, const Json& args, const Pump& pump);
+    Result invoke(const std::string& name, const Json& args, const Pump& pump,
+                  const std::optional<std::string>& expected_fp = std::nullopt);
     std::vector<std::string> hooks(const std::string& point) const;
 };
 bool reserved_tool(std::string_view name);

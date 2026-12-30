@@ -56,6 +56,12 @@ void validate_schema_node(const Json& node, const std::string& at) {
         if (!v.is_number_integer() || (!v.is_number_unsigned() && v.get<int64_t>() < 0))
             throw Error(std::string("invalid schema ") + bound + " at " + at);
     }
+    for (const char* bound : {"minimum", "maximum"}) {
+        if (node.contains(bound) && !node.at(bound).is_number())
+            throw Error(std::string("invalid schema ") + bound + " at " + at);
+    }
+    if (node.contains("additionalProperties") && !node.at("additionalProperties").is_boolean())
+        throw Error("invalid schema additionalProperties at " + at);
     if (node.contains("properties")) {
         if (!node.at("properties").is_object()) throw Error("invalid schema properties at " + at);
         for (const auto& [k, v] : node.at("properties").items())
@@ -321,7 +327,8 @@ void Registry::reap() {
         }
     }
 }
-Result Registry::invoke(const std::string& name, const Json& args, const Pump& pump) {
+Result Registry::invoke(const std::string& name, const Json& args, const Pump& pump,
+                        const std::optional<std::string>& expected_fp) {
     auto& item = items_.at(name);
     auto& m = item.manifest;
     const bool rpc = m.value("mode", "oneshot") == "daemon";
@@ -334,6 +341,13 @@ Result Registry::invoke(const std::string& name, const Json& args, const Pump& p
                  {"method", m.value("method", name)},
                  {"params", args}};
     const auto current_fp = fingerprint(name);
+    if (expected_fp && current_fp != *expected_fp) {
+        if (item.daemon) {
+            item.daemon.reset();
+            item.daemon_fingerprint.clear();
+        }
+        throw Error("plugin " + name + " changed after authorization");
+    }
     if (item.daemon && (!item.daemon->alive() || item.daemon_fingerprint != current_fp)) {
         item.daemon.reset();
         item.daemon_fingerprint.clear();

@@ -187,11 +187,24 @@ std::string resolved_auth_env(const ModelProfile& m,
 }
 } // namespace
 std::string Settings::missing_key(const ModelProfile& m) const {
-    if (m.auth.kind != "api_key" || m.auth.scheme == "none")
-        return {};
-    auto source = resolved_auth_env(m, secrets, explicitly_cleared);
-    if (!source.empty() && !explicitly_cleared.contains(source)) return {};
-    return key_sources_.contains(m.name) ? "API 密钥" : m.auth.display_source();
+    auto has_secret = [&](const std::string& env_name) {
+        if (explicitly_cleared.contains(env_name)) return false;
+        auto it = secrets.find(env_name);
+        return it != secrets.end() && !it->second.empty();
+    };
+    if (m.auth.kind == "api_key" && m.auth.scheme != "none") {
+        auto source = resolved_auth_env(m, secrets, explicitly_cleared);
+        if (source.empty() || explicitly_cleared.contains(source))
+            return key_sources_.contains(m.name) ? "API 密钥" : m.auth.display_source();
+    }
+    if (m.auth.kind == "sprite_connector" && !m.auth.token_env.empty() &&
+        !has_secret(m.auth.token_env))
+        return m.auth.token_env;
+    for (const auto& [header, env_name] : m.auth.secret_header_envs) {
+        (void)header;
+        if (!has_secret(env_name)) return env_name;
+    }
+    return {};
 }
 
 Json Settings::choices(const std::string& role) const {
