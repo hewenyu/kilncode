@@ -160,6 +160,22 @@ class ForgeAndSkills(CLI):
         w.send("/reload")
         w.expect("symlink", timeout=4)
 
+    def test_forge_plugin_rejects_symlink_plugins_root(self):
+        cand = self.forge_template_candidate()
+        outside = self.base / "outside_plugins"
+        outside.mkdir(parents=True, exist_ok=True)
+        plugins_root = self.home / "plugins"
+        if plugins_root.exists() or plugins_root.is_symlink():
+            if plugins_root.is_symlink() or plugins_root.is_file():
+                plugins_root.unlink()
+            else:
+                import shutil
+                shutil.rmtree(plugins_root)
+        plugins_root.symlink_to(outside)
+        err = self.cli("forge", cand["hash"], "evil_plug", code=1).stderr
+        self.assertIn("symlink", err)
+        self.assertEqual(list(outside.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

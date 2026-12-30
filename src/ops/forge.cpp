@@ -695,7 +695,18 @@ void forge_plugin(const Settings& cfg, const std::string& name, const Json& cand
     }
 
     auto root = cfg.paths.home / "plugins";
-    if (!fs::exists(root)) private_dir(root);
+    {
+        std::error_code ec;
+        auto st = fs::symlink_status(root, ec);
+        if (ec) {
+            if (ec != std::errc::no_such_file_or_directory)
+                throw Error("cannot inspect plugins directory: " + ec.message());
+            private_dir(root);
+            st = fs::symlink_status(root, ec);
+        }
+        if (ec || fs::is_symlink(st) || !fs::is_directory(st))
+            throw Error("plugins directory must not be a symlink");
+    }
     auto dest = root / name;
     {
         std::error_code ec;
