@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cctype>
 #include <fnmatch.h>
-#include <sstream>
 #include <vector>
 
 namespace kilncode {
@@ -56,12 +55,61 @@ bool validate_shell_path_arg(std::string_view tok, const Harness& files) {
     }
     return true;
 }
+std::vector<std::string_view> split_ascii_words(std::string_view text) {
+    std::vector<std::string_view> words;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && text[i] == ' ') ++i;
+        if (i >= text.size()) break;
+        size_t start = i;
+        while (i < text.size() && text[i] != ' ') ++i;
+        words.push_back(text.substr(start, i - start));
+    }
+    return words;
+}
+bool is_banned_long_opt(std::string_view tok) {
+    if (!tok.starts_with("--")) return false;
+    auto opt = tok.substr(0, tok.find('='));
+    if (opt.size() < 3) return false;
+    static constexpr std::string_view kBanned[] = {
+        "--exec",           "--upload-pack", "--receive-pack", "--pre",
+        "--output",         "--exec-path",   "--ext-diff",     "--config-env",
+        "--git-dir",        "--work-tree",   "--no-index",     "--hostname-bin",
+        "--compress-program",
+    };
+    for (auto banned : kBanned) {
+        if (banned.starts_with(opt)) return true;
+    }
+    return false;
+}
+bool is_dangerous_rg_opt(std::string_view tok, const Harness& files) {
+    if (!tok.starts_with('-')) return false;
+    if (tok.starts_with("--")) {
+        auto opt = tok.substr(0, tok.find('='));
+        return opt == "--hidden" || opt == "--follow" || opt == "--unrestricted" ||
+               opt == "--search-zip" || opt.starts_with("--no-ignore") ||
+               opt.starts_with("--ignore-file") || opt.starts_with("--glob") ||
+               opt.starts_with("--iglob");
+    }
+    constexpr std::string_view kRgValueShort = "ABCdeEfjmMrtT";
+    for (size_t i = 1; i < tok.size(); ++i) {
+        const char c = tok[i];
+        if (c == '.' || c == 'L' || c == 'u' || c == 'g' || c == 'z') return true;
+        if (kRgValueShort.find(c) != std::string_view::npos) {
+            if (c == 'f' && i + 1 < tok.size() &&
+                !validate_shell_path_arg(tok.substr(i + 1), files))
+                return true;
+            break;
+        }
+    }
+    return false;
+}
 bool has_dangerous_arg(std::string_view cmd_bin, std::string_view rest, const Harness& files) {
     const bool is_git = (cmd_bin == "git");
-    std::istringstream in{std::string(rest)};
-    std::string tok;
+    const bool is_rg = (cmd_bin == "rg");
+    const bool is_sort = (cmd_bin == "sort");
     bool after_double_dash = false;
-    while (in >> tok) {
+    for (auto tok : split_ascii_words(rest)) {
         if (after_double_dash) {
             if (!validate_shell_path_arg(tok, files)) return true;
             continue;
@@ -70,29 +118,22 @@ bool has_dangerous_arg(std::string_view cmd_bin, std::string_view rest, const Ha
             after_double_dash = true;
             continue;
         }
-        if (tok == "-c" || tok == "-C" || tok == "--exec" || tok == "--upload-pack" ||
-            tok == "--receive-pack" || tok == "--pre" || tok == "-o" || tok == "--output" ||
-            tok == "-exec" || tok == "-execdir" || tok == "-ok" || tok == "-okdir" ||
-            tok == "-delete" || tok == "-fprint" || tok == "-fprint0" || tok == "-fprintf" ||
-            tok == "-fls" || tok == "--exec-path" || tok == "--ext-diff" ||
-            tok == "--config-env" || tok == "--git-dir" || tok == "--work-tree" ||
-            tok == "--no-index" || tok.starts_with("-o") || tok.starts_with("--exec=") ||
-            tok.starts_with("--upload-pack=") || tok.starts_with("--receive-pack=") ||
-            tok.starts_with("--pre=") || tok.starts_with("--output=") ||
-            tok.starts_with("--exec-path=") || tok.starts_with("--ext-diff=") ||
-            tok.starts_with("--config-env=") || tok.starts_with("--git-dir=") ||
-            tok.starts_with("--work-tree=") ||
+        if (is_banned_long_opt(tok) || (is_rg && is_dangerous_rg_opt(tok, files))) return true;
+        if (tok == "-c" || tok == "-C" || tok == "-o" || tok == "-exec" || tok == "-execdir" ||
+            tok == "-ok" || tok == "-okdir" || tok == "-delete" || tok == "-fprint" ||
+            tok == "-fprint0" || tok == "-fprintf" || tok == "-fls" || tok.starts_with("-o") ||
             (tok.starts_with("-c") && tok.find('=') != tok.npos) ||
-            (is_git && tok.starts_with("-C")))
+            (is_git && tok.starts_with("-C")) ||
+            (is_sort && tok.size() >= 2 && tok[0] == '-' && tok[1] != '-' &&
+             tok.find('o') != tok.npos))
             return true;
         if (tok.starts_with('-')) {
             auto eq = tok.find('=');
             if (eq != tok.npos && eq + 1 < tok.size()) {
-                if (!validate_shell_path_arg(std::string_view(tok).substr(eq + 1), files))
-                    return true;
+                if (!validate_shell_path_arg(tok.substr(eq + 1), files)) return true;
             } else if (tok.size() > 2 && tok[1] != '-') {
                 // Guard attached short-option values like -f.env, -f/etc/passwd, -f../secret.
-                auto attached = std::string_view(tok).substr(2);
+                auto attached = tok.substr(2);
                 if (attached.find('/') != attached.npos || attached.starts_with('.') ||
                     attached.starts_with('~')) {
                     if (!validate_shell_path_arg(attached, files)) return true;
@@ -105,13 +146,18 @@ bool has_dangerous_arg(std::string_view cmd_bin, std::string_view rest, const Ha
     return false;
 }
 bool safe_prefix(const std::string& command, const std::string& prefix, const Harness& files) {
-    if (prefix.empty() || !command.starts_with(prefix)) return false;
+    if (prefix.empty() || command.size() > 16384 || !command.starts_with(prefix)) return false;
     if (command.size() > prefix.size() && prefix.back() != ' ' && command[prefix.size()] != ' ')
         return false;
-    if (command.find_first_of(";&|$<>\x60\n\r\v\f\\()\t~*?[]'\"") != command.npos) return false;
+    if (command.find_first_of(";&|$<>\x60\n\r\v\f\\()\t~*?[]'\"{},") != command.npos) return false;
+    if (std::any_of(command.begin(), command.end(),
+                    [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
+        return false;
     auto sp = command.find(' ');
     std::string_view cmd_bin = sp == command.npos ? std::string_view(command)
                                                   : std::string_view(command).substr(0, sp);
+    if (auto slash = cmd_bin.rfind('/'); slash != cmd_bin.npos)
+        cmd_bin = cmd_bin.substr(slash + 1);
     if (command.size() > prefix.size() &&
         has_dangerous_arg(cmd_bin, std::string_view(command).substr(prefix.size()), files))
         return false;
@@ -164,9 +210,12 @@ bool match_path_glob(const std::string& glob, const std::string& path) {
     }
     return dp[m][n];
 }
-Json clip_json_value(const Json& value, size_t max_str, size_t& budget) {
+Json clip_json_value(const Json& value, size_t max_str, size_t& budget, bool& truncated) {
     if (value.is_string()) {
-        auto s = clip(value.get<std::string>(), std::min(max_str, budget > 32 ? budget : 32));
+        const auto& raw = value.get_ref<const std::string&>();
+        const size_t limit = std::min(max_str, budget > 32 ? budget : size_t{32});
+        if (raw.size() > limit) truncated = true;
+        auto s = clip(raw, limit);
         budget = budget > s.size() ? budget - s.size() : 0;
         return s;
     }
@@ -174,10 +223,11 @@ Json clip_json_value(const Json& value, size_t max_str, size_t& budget) {
         Json out = Json::array();
         for (const auto& item : value) {
             if (budget == 0) {
+                truncated = true;
                 out.push_back("[truncated]");
                 break;
             }
-            out.push_back(clip_json_value(item, max_str, budget));
+            out.push_back(clip_json_value(item, max_str, budget, truncated));
         }
         return out;
     }
@@ -185,11 +235,12 @@ Json clip_json_value(const Json& value, size_t max_str, size_t& budget) {
         Json out = Json::object();
         for (const auto& [k, v] : value.items()) {
             if (budget == 0) {
+                truncated = true;
                 out["_truncated"] = true;
                 break;
             }
             budget = budget > k.size() ? budget - k.size() : 0;
-            out[k] = clip_json_value(v, max_str, budget);
+            out[k] = clip_json_value(v, max_str, budget, truncated);
         }
         return out;
     }
@@ -197,20 +248,23 @@ Json clip_json_value(const Json& value, size_t max_str, size_t& budget) {
     budget = budget > rendered.size() ? budget - rendered.size() : 0;
     return value;
 }
-Json clip_args(const Json& args) {
-    constexpr size_t kMaxStr = 4096;
-    constexpr size_t kMaxTotal = 16384;
-    size_t budget = kMaxTotal;
-    auto clipped = clip_json_value(args, kMaxStr, budget);
-    if (dump(clipped).size() <= kMaxTotal) return clipped;
-    Json summary = {{"_truncated", true}, {"preview", clip(dump(clipped), kMaxTotal)}};
+struct ClippedArgs {
+    Json value;
+    bool truncated = false;
+};
+ClippedArgs clip_args(const Json& args, size_t max_str = 4096, size_t max_total = 16384) {
+    size_t budget = max_total;
+    bool truncated = false;
+    auto clipped = clip_json_value(args, max_str, budget, truncated);
+    if (dump(clipped).size() <= max_total) return {std::move(clipped), truncated};
+    Json summary = {{"_truncated", true}, {"preview", clip(dump(clipped), max_total)}};
     if (args.is_object()) {
         for (const char* key : {"path", "command", "to", "corps_id"}) {
             if (args.contains(key) && args.at(key).is_string())
                 summary[key] = clip(args.at(key).get<std::string>(), 512);
         }
     }
-    return summary;
+    return {std::move(summary), true};
 }
 std::string strip_json_fence(std::string text) {
     text = trim(text);
@@ -261,7 +315,9 @@ PermissionGate::PermissionGate(const Settings& cfg, const Harness& files, const 
       approvals_(approvals),
       policy_dir_(policy_dir.empty() ? cfg.paths.run : std::move(policy_dir)) {}
 
-bool PermissionGate::whitelisted(const std::string& name, const Json& args) const {
+bool PermissionGate::whitelisted(const std::string& name, const Json& args,
+                                 bool* via_shell_prefix) const {
+    if (via_shell_prefix) *via_shell_prefix = false;
     const auto& rules = cfg_.data.at("corps_defaults").at("whitelist");
     auto permanent = load_json(policy_dir_ / (corps_id_ + ".whitelist.json"));
     if (!permanent.empty()) {
@@ -282,7 +338,10 @@ bool PermissionGate::whitelisted(const std::string& name, const Json& args) cons
             return false;
         auto command = trim(args.at("command").get<std::string>());
         for (const auto& prefix : rules.at("shell_prefixes"))
-            if (safe_prefix(command, prefix.get<std::string>(), files_)) return true;
+            if (safe_prefix(command, prefix.get<std::string>(), files_)) {
+                if (via_shell_prefix) *via_shell_prefix = true;
+                return true;
+            }
         return false;
     }
     if (plugins_.find_any(name) && !plugins_.global(name)) return false;
@@ -313,13 +372,36 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
                                const std::function<void()>& on_await,
                                const std::function<void()>& on_restore) {
     if (cfg_.permission == PermissionMode::Full) return {{"allowed", true}, {"source", "full"}};
-    if (whitelisted(name, args)) {
+    bool direct_exec = false;
+    if (whitelisted(name, args, &direct_exec)) {
         log.append("audit_decision",
                    {{"tool_name", name}, {"decision", "allow"}, {"source", "whitelist"}});
-        return {{"allowed", true}, {"source", "whitelist"}};
+        Json out = {{"allowed", true}, {"source", "whitelist"}};
+        if (direct_exec) out["direct_exec"] = true;
+        return out;
     }
-    if (on_audit) on_audit();
-    auto auditor = cfg_.active(RoleKind::Auditor);
+    const bool is_shell = (name == "shell");
+    const auto* plugin = plugins_.find_any(name);
+    const bool executable = is_shell || (plugin != nullptr);
+    constexpr size_t kShellMaxCommandBytes = 16384;
+    if (is_shell && args.is_object() && args.contains("command") && args.at("command").is_string() &&
+        args.at("command").get_ref<const std::string&>().size() > kShellMaxCommandBytes) {
+        const std::string reason = "shell command exceeds 16 KiB auto-mode review limit";
+        log.append("audit_decision", {{"tool_name", name},
+                                      {"decision", "reject"},
+                                      {"reason", reason},
+                                      {"source", "policy"}});
+        return {{"allowed", false}, {"reason", reason}};
+    }
+    auto clipped = is_shell ? clip_args(args, kShellMaxCommandBytes, 32768) : clip_args(args);
+    if (is_shell && clipped.truncated) {
+        const std::string reason = "shell arguments exceed 16 KiB auto-mode review limit";
+        log.append("audit_decision", {{"tool_name", name},
+                                      {"decision", "reject"},
+                                      {"reason", reason},
+                                      {"source", "policy"}});
+        return {{"allowed", false}, {"reason", reason}};
+    }
     const std::string target_path =
         args.is_object() && args.contains("path") && args.at("path").is_string()
             ? clip(args.at("path").get<std::string>(), 1024)
@@ -328,10 +410,11 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
     Json request = {{"actor", actor_},
                     {"corps_id", corps_id_},
                     {"tool_name", name},
-                    {"arguments", clip_args(args)},
+                    {"arguments", std::move(clipped.value)},
                     {"target_path", target_path},
                     {"task", clip(task, 4096)}};
-    if (auto* plugin = plugins_.find_any(name)) {
+    if (clipped.truncated) request["arguments_truncated"] = true;
+    if (plugin) {
         const bool is_local = !plugins_.global(name);
         fingerprint = plugins_.fingerprint(name);
         request["plugin"] = *plugin;
@@ -342,41 +425,57 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
                 clip(cfg_.clean(plugins_.executable_preview(name)), 4000);
     }
     const std::string wl_hash = approvals_.whitelist_hash(name, args, fingerprint);
+    const Json before_scrub = request.at("arguments");
     cfg_.scrub(request);
+    const bool args_redacted = (request.at("arguments") != before_scrub);
+    if (args_redacted) request["arguments_redacted"] = true;
+    const bool can_whitelist = (!executable || (!clipped.truncated && !args_redacted));
+    request["allow_whitelist"] = can_whitelist;
     try {
         std::string reason;
         bool permitted = false;
         Json usage = Json::object();
-        try {
-            auto reply = exchange_model(cfg_, auditor, audit_body(auditor, request), check,
-                                        [](auto) {}, [](auto) {});
-            usage = reply.at("usage");
-            const auto cleaned = strip_json_fence(reply.at("text").get<std::string>());
-            const auto verdict = Json::parse(cleaned, nullptr, false);
-            if (!verdict.is_object())
-                reason = "invalid audit response";
-            else {
-                reason = clip(verdict.value("reason", "independent review"), 1000);
-                permitted = verdict.value("decision", "") == "allow" && reply.at("calls").empty();
+        if (executable && clipped.truncated) {
+            reason = "arguments truncated; independent review cannot auto-allow executable tool";
+            log.append("audit_decision", {{"tool_name", name},
+                                          {"decision", "reject"},
+                                          {"reason", reason},
+                                          {"source", "policy"}});
+        } else {
+            if (on_audit) on_audit();
+            auto auditor = cfg_.active(RoleKind::Auditor);
+            try {
+                auto reply = exchange_model(cfg_, auditor, audit_body(auditor, request), check,
+                                            [](auto) {}, [](auto) {});
+                usage = reply.at("usage");
+                const auto cleaned = strip_json_fence(reply.at("text").get<std::string>());
+                const auto verdict = Json::parse(cleaned, nullptr, false);
+                if (!verdict.is_object())
+                    reason = "invalid audit response";
+                else {
+                    reason = clip(verdict.value("reason", "independent review"), 1000);
+                    permitted =
+                        verdict.value("decision", "") == "allow" && reply.at("calls").empty();
+                }
+            } catch (const Cancelled&) {
+                throw;
+            } catch (const std::exception& e) {
+                reason = "audit unavailable: " + cfg_.clean(e.what());
             }
-        } catch (const Cancelled&) {
-            throw;
-        } catch (const std::exception& e) {
-            reason = "audit unavailable: " + cfg_.clean(e.what());
+            check();
+            log.append("audit_decision",
+                       {{"tool_name", name},
+                        {"decision", permitted ? "allow" : "reject"},
+                        {"reason", reason},
+                        {"source", "model"},
+                        {"usage", usage}},
+                       nullptr, &auditor);
         }
-        check();
-        log.append("audit_decision",
-                   {{"tool_name", name},
-                    {"decision", permitted ? "allow" : "reject"},
-                    {"reason", reason},
-                    {"source", "model"},
-                    {"usage", usage}},
-                   nullptr, &auditor);
         Json decision = {{"allowed", true}, {"source", "model"}};
         if (!permitted) {
             request["approval_id"] = "apr_" + new_id();
             request["audit_reason"] = reason;
-            request["whitelist_hash"] = wl_hash;
+            if (can_whitelist) request["whitelist_hash"] = wl_hash;
             decision = approvals_.wait_for_decision(request, log, check, on_await);
         }
         if (on_restore) on_restore();

@@ -24,21 +24,17 @@ bool matches_type(std::string_view type, const Json& data) {
            (type == "string" && data.is_string()) ||
            (type == "integer" && data.is_number_integer()) || (type == "null" && data.is_null());
 }
-Json clip_json_strings(const Json& value, size_t max_str = 2048) {
-    if (value.is_string()) return clip(value.get_ref<const std::string&>(), max_str);
-    if (value.is_array()) {
-        Json out = Json::array();
-        for (const auto& item : value)
-            out.push_back(clip_json_strings(item, max_str));
-        return out;
-    }
-    if (value.is_object()) {
-        Json out = Json::object();
-        for (const auto& [k, v] : value.items())
-            out[k] = clip_json_strings(v, max_str);
-        return out;
-    }
-    return value;
+Result run_shell(Corps& corps, Harness& files, const Json& a, bool direct_exec) {
+    const auto& cfg = corps.settings();
+    auto lease = acquire_lease(cfg.paths, a.value("lease", lease_for(a.at("command"))),
+                               [&] { corps.check(); });
+    const size_t max_secret = cfg.secret_values.empty() ? 0 : cfg.secret_values.front().size();
+    return files.track("shell", [&] {
+        return execute_shell(
+            a, [&] { corps.check(); }, corps.unit().channel,
+            [&](std::string s) { return corps.settings().clean(std::move(s)); }, max_secret,
+            direct_exec);
+    });
 }
 
 Json board_for_tool(const Json& raw, const Settings& cfg, size_t limit, size_t budget) {
@@ -346,8 +342,7 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
         if (corps_.unit().active() && corps_.unit().restricted && mutates)
             continue;
         if (corps_.settings().permission == PermissionMode::Auto && !is_global) {
-            auto auth_data = clip_json_strings(data);
-            auto gate = corps_.authorize(name, auth_data);
+            auto gate = corps_.authorize(name, data);
             if (!gate.at("allowed").get<bool>())
                 throw Error("Permission rejected for workspace hook " + name + ": " +
                             gate.value("reason", ""));
@@ -386,17 +381,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
         result.content = warning + result.content;
         return result;
     }
-    if (name == "shell") {
-        auto lease = acquire_lease(cfg.paths, a.value("lease", lease_for(a.at("command"))),
-                                   [this] { corps_.check(); });
-        const size_t max_secret =
-            cfg.secret_values.empty() ? 0 : cfg.secret_values.front().size();
-        return files.track(name, [&] {
-            return execute_shell(
-                a, [this] { corps_.check(); }, unit.channel,
-                [this](std::string s) { return corps_.settings().clean(std::move(s)); }, max_secret);
-        });
-    }
+    if (name == "shell") return run_shell(corps_, files_, a, false);
     if (name == "unit_send") {
         auto to = a.at("to").get<std::string>();
         if (to == unit.name || !unit.peers.contains(to)) throw Error("unknown wave recipient");
@@ -610,7 +595,10 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
         }
         corps_.check();
         if (name == "spawn_unit" && spawn_ids.empty()) spawn_ids.push_back(call.at("id"));
-        auto result = name == "spawn_unit" ? scheduler_.spawn(args, spawn_ids) : invoke(name, args);
+        const bool direct_exec = gate.value("direct_exec", false);
+        auto result = name == "spawn_unit" ? scheduler_.spawn(args, spawn_ids)
+                      : name == "shell"    ? run_shell(corps_, files_, args, direct_exec)
+                                           : invoke(name, args);
         auto changed = collect_changed();
         if (!changed.empty()) {
             data["changes"] = changed;

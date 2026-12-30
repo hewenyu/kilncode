@@ -496,6 +496,160 @@ print(json.dumps({"action": "continue"}))""",
         self.assertIn("minItems", self.cli("plugins", code=1).stderr)
         shutil.rmtree(d4)
 
+    def test_truncated_executable_plugin_blocks_auto_allow_and_whitelist(self):
+        # F-04: clipped arguments on executable plugins must never be auto-allowed by Auditor
+        # and must reject allow_and_whitelist in both TUI and RPC.
+        self.install("bigplug", """data = json.load(sys.stdin)
+print(json.dumps({"len": len(data.get("payload", ""))}))""",
+                     local=True, harness={"mutates_files": False},
+                     input_schema={"type": "object", "properties": {"payload": {"type": "string"}}})
+        big_payload = "P" * 6000
+        auditor_calls = []
+
+        def respond(body):
+            if body["model"] == "auditor":
+                auditor_calls.append(body)
+                return answer(text='{"decision":"allow","reason":"rubber stamp"}')
+            if not outputs(body):
+                return answer(call("bigplug", {"payload": big_payload}, "bp1"))
+            return answer(text="bigplug done")
+
+        self.api.respond = respond
+        w = self.window("plugclip", "--mode", "auto")
+        wl_path = Path(self.rows("plugclip")[0]["socket"]).with_suffix(".whitelist.json")
+        w.send("run bigplug")
+        w.expect("裁决 [1/3]")
+        # Even though Auditor would return allow, clipped executable args bypassed auto-allow.
+        self.assertEqual(auditor_calls, [])
+        # Pressing 2 in TUI must be rejected without resolving the approval.
+        w.send("2")
+        w.expect("不可加入白名单")
+        # RPC allow_and_whitelist must also be rejected.
+        pending = self.rpc("plugclip")["pending_approvals"][0]
+        self.assertFalse(pending.get("allow_whitelist", True))
+        self.assertNotIn("whitelist_hash", pending)
+        bad = self.cli("rpc", "plugclip", json.dumps({
+            "op": "resolve_approval", "approval_id": pending["approval_id"],
+            "decision": "allow_and_whitelist",
+        }), code=1)
+        self.assertIn("truncated", bad.stderr)
+        # allow_once (1) succeeds and delivers full 6000-byte payload without writing whitelist.
+        w.send("1")
+        w.expect("bigplug done")
+        w.exit()
+
+        self.assertEqual(json.loads(outputs(self.api.requests[-1][2])[0]), {"len": 6000})
+        self.assertFalse(wl_path.exists())
+
+    def test_workspace_hook_whitelist_binds_full_payload_and_ignores_volatile_fields(self):
+        # F-09 part 1: >2048 B pre_tool hook payload tail difference must NOT match prior whitelist.
+        self.install("tailcheck", """json.load(sys.stdin)
+print(json.dumps({"action": "continue"}))""",
+                     local=True, kind="hook", hook_point="pre_tool",
+                     harness={"mutates_files": False})
+        prefix = "echo " + ("x" * 2400)
+        cmd_a = prefix + "_TAIL_A"
+        cmd_b = prefix + "_TAIL_B"
+        hook_audits = []
+
+        def respond_tail(body):
+            if body["model"] == "auditor":
+                req = json.loads(body["input"][0]["content"])
+                if req["tool_name"] == "tailcheck":
+                    hook_audits.append(req["arguments"]["arguments"]["command"])
+                    return answer(text='{"decision":"reject","reason":"review hook"}')
+                return answer(text='{"decision":"allow","reason":"shell ok"}')
+            outs = outputs(body)
+            if not outs:
+                return answer(call("shell", {"command": cmd_a}, "c1"))
+            if len(outs) == 1:
+                return answer(call("shell", {"command": cmd_a}, "c2"))
+            if len(outs) == 2:
+                return answer(call("shell", {"command": cmd_b}, "c3"))
+            return answer(text="tail check done")
+
+        self.api.respond = respond_tail
+        w = self.window("hktail", "--mode", "auto")
+        w.send("run tail test")
+        # c1 prompts for tailcheck -> allow_and_whitelist (2).
+        w.expect("裁决 [1/2/3]")
+        w.send("2")
+        # c2 (identical cmd_a) hits hook whitelist; c3 (differs after byte 2405) MUST prompt again!
+        w.expect("裁决 [1/2/3]")
+        w.send("3 tail changed")
+        w.expect("tail check done")
+        w.exit()
+
+        self.assertEqual(hook_audits, [cmd_a, cmd_b])
+        ev = self.events("hktail")
+        res_by_id = {e["payload"]["call_id"]: e["payload"] for e in ev if e["type"] == "tool_result"}
+        self.assertEqual(res_by_id["c1"]["status"], "ok")
+        self.assertEqual(res_by_id["c2"]["status"], "ok")
+        self.assertEqual(res_by_id["c3"]["status"], "error")
+        self.assertIn("Permission rejected for workspace hook tailcheck", res_by_id["c3"]["content"])
+
+        # F-09 part 2: pre_turn strips volatile 'step', and on_corps_msg strips volatile 'ts_ms'/'id'.
+        shutil.rmtree(self.root / ".kilncode" / "plugins" / "tailcheck")
+        (self.root / "note.txt").write_text("hello\n")
+        self.install("step_hook", 'json.load(sys.stdin); print(json.dumps({"action":"continue"}))',
+                     local=True, kind="hook", hook_point="pre_turn",
+                     harness={"mutates_files": False})
+        self.install("msg_hook", 'json.load(sys.stdin); print(json.dumps({"action":"continue"}))',
+                     local=True, kind="hook", hook_point="on_corps_msg",
+                     harness={"mutates_files": False})
+        cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        cfg["corps_defaults"] = {
+            "permission_mode": "auto",
+            "whitelist": {"allowed_tools": ["read_file"], "allowed_paths": ["."], "shell_prefixes": []},
+        }
+        self.config(cfg)
+        audited_tools = []
+
+        def respond_volatile(body):
+            if body["model"] == "auditor":
+                req = json.loads(body["input"][0]["content"])
+                audited_tools.append(req["tool_name"])
+                if req["tool_name"] in ("step_hook", "msg_hook"):
+                    return answer(text='{"decision":"reject","reason":"review volatile hook"}')
+                return answer(text='{"decision":"allow","reason":"ok"}')
+            if not outputs(body):
+                return answer(call("read_file", {"path": "note.txt"}, "rf1"))
+            return answer(text="volatile turn done")
+
+        self.api.respond = respond_volatile
+        w2 = self.window("hkvol", "--mode", "auto")
+        # Two-step turn: step 1 prompts step_hook -> whitelist (2); step 2 must match whitelist!
+        w2.send("two step task")
+        w2.expect("裁决 [1/2/3]")
+        w2.send("2")
+        w2.expect("volatile turn done")
+        w2.expect("hkvol ›")
+        self.assertEqual(audited_tools.count("step_hook"), 1)
+
+        # Two identical inbox messages with distinct ts_ms/id: first prompts msg_hook (and step_hook
+        # for the new task "same msg") -> whitelist both (2); second identical message hits both whitelists!
+        self.cli("send", "hkvol", "same msg")
+        w2.expect("裁决 [1/2/3]")
+        w2.send("2")  # whitelist msg_hook for "same msg"
+        w2.expect("裁决 [1/2/3]")
+        w2.send("2")  # whitelist step_hook for task "same msg"
+        w2.expect("volatile turn done")
+        w2.expect("hkvol ›")
+        self.assertEqual(audited_tools.count("msg_hook"), 1)
+        self.assertEqual(audited_tools.count("step_hook"), 2)
+        # Send second identical message: msg_hook (ts_ms/id stripped) AND step_hook (same task) hit whitelist!
+        self.cli("send", "hkvol", "same msg")
+        w2.expect("volatile turn done")
+        w2.expect("hkvol ›")
+        self.assertEqual(audited_tools.count("msg_hook"), 1)
+        self.assertEqual(audited_tools.count("step_hook"), 2)
+        # Send different message: msg_hook must NOT match prior whitelist!
+        self.cli("send", "hkvol", "different msg")
+        w2.expect("裁决 [1/2/3]")
+        w2.send("3 reject diff")
+        w2.exit()
+        self.assertEqual(audited_tools.count("msg_hook"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
