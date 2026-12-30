@@ -13,20 +13,30 @@
 namespace kilncode {
 Json session_files(const Paths& paths) {
     Json result = Json::array();
-    if (!fs::exists(paths.sessions)) return result;
-    for (const auto& f : fs::recursive_directory_iterator(paths.sessions)) {
-        if (!f.is_regular_file() || f.is_symlink() || f.path().extension() != ".jsonl") continue;
+    std::error_code ec;
+    if (!fs::exists(paths.sessions, ec) || ec) return result;
+    for (fs::recursive_directory_iterator it(
+             paths.sessions, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code st_ec;
+        const auto& f = *it;
+        if (f.is_symlink(st_ec) || st_ec || !f.is_regular_file(st_ec) || st_ec ||
+            f.path().extension() != ".jsonl")
+            continue;
         try {
             uint64_t offset = 0;
             auto headers = lines(f.path(), offset, 1, LineLock::Session);
             if (headers.empty()) continue;
             auto& row = headers[0];
-            if (!row.contains("actor")) continue;
+            if (!row.contains("actor") || !row.contains("corps_id") || !row.contains("ts_ms"))
+                continue;
+            auto mt = f.last_write_time(st_ec);
+            if (st_ec) continue;
             result.push_back({{"actor", row.at("actor")},
                               {"corps_id", row.at("corps_id")},
                               {"start", row.at("ts_ms")},
                               {"file", f.path().string()},
-                              {"mtime", f.last_write_time().time_since_epoch().count()}});
+                              {"mtime", mt.time_since_epoch().count()}});
         } catch (const std::exception&) {
             continue;
         }
@@ -59,10 +69,26 @@ Json resolve(const Paths& p, const std::string& actor) {
             return lines(file.at("file").get<std::string>(), LineLock::Session);
     }
     if (actor == "last") {
+        std::string board_fallback;
         for (const auto& file : files) {
-            if (file.at("actor") == file.at("corps_id"))
-                return lines(file.at("file").get<std::string>(), LineLock::Session);
+            if (file.at("actor") != file.at("corps_id")) continue;
+            const auto path = file.at("file").get<std::string>();
+            bool is_board = false;
+            try {
+                uint64_t offset = 0;
+                auto headers = lines(path, offset, 1, LineLock::Session);
+                if (!headers.empty() && headers[0].contains("payload") &&
+                    headers[0]["payload"].is_object() &&
+                    headers[0]["payload"].value("mode", "") == "swarm_board") {
+                    is_board = true;
+                }
+            } catch (const std::exception&) {
+                continue;
+            }
+            if (!is_board) return lines(path, LineLock::Session);
+            if (board_fallback.empty()) board_fallback = path;
         }
+        if (!board_fallback.empty()) return lines(board_fallback, LineLock::Session);
     }
     throw Error("session not found in this workspace: " + actor);
 }
@@ -134,20 +160,25 @@ void count(Json& obj, const std::string& key, int64_t by = 1) {
 }
 void remove_log(const fs::path& path) {
     auto dir = path.parent_path();
-    if (!fs::exists(dir)) return;
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || ec) return;
     auto prefix = path.filename().string() + ".";
-    for (const auto& entry : fs::directory_iterator(dir)) {
-        auto name = entry.path().filename().string();
-        if (name.starts_with(prefix) && name.ends_with(".partial")) fs::remove(entry.path());
+    for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        auto name = it->path().filename().string();
+        if (name.starts_with(prefix) && name.ends_with(".partial")) fs::remove(it->path());
     }
     fs::remove(path);
 }
 void remove_wave_dirs(const fs::path& run, const std::string& cid) {
-    if (!fs::is_directory(run)) return;
+    std::error_code ec;
+    if (!fs::is_directory(run, ec) || ec) return;
     const std::string prefix = cid + ".wave-";
-    for (const auto& entry : fs::directory_iterator(run)) {
-        if (entry.is_symlink() || !entry.is_directory()) continue;
-        if (entry.path().filename().string().starts_with(prefix)) fs::remove_all(entry.path());
+    for (fs::directory_iterator it(run, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code st_ec;
+        if (it->is_symlink(st_ec) || st_ec || !it->is_directory(st_ec) || st_ec) continue;
+        if (it->path().filename().string().starts_with(prefix)) fs::remove_all(it->path());
     }
 }
 bool is_hex64(std::string_view s) {
@@ -155,29 +186,38 @@ bool is_hex64(std::string_view s) {
            s.find_first_not_of("0123456789abcdef") == std::string_view::npos;
 }
 void gc_objects(const Paths& paths) {
+    std::error_code check_ec;
     auto objects = paths.space / "objects";
-    if (!fs::is_directory(objects) || fs::is_symlink(objects)) return;
+    if (!fs::is_directory(objects, check_ec) || check_ec || fs::is_symlink(objects, check_ec) ||
+        check_ec)
+        return;
     auto leases = paths.run / "leases";
-    if (!fs::is_directory(leases) || fs::is_symlink(leases)) return;
+    if (!fs::is_directory(leases, check_ec) || check_ec || fs::is_symlink(leases, check_ec) ||
+        check_ec)
+        return;
     auto journal_lock = lock_file(leases / "journal.lock", LOCK_EX | LOCK_NB);
     if (!journal_lock) return;
     auto scan_lock = lock_file(leases / "scan.lock", LOCK_EX | LOCK_NB);
     if (!scan_lock) return;
-    if (fs::exists(paths.space / "file_journal.pending")) return;
+    if (fs::exists(paths.space / "file_journal.pending", check_ec) || check_ec) return;
     std::vector<Fd> held_locks;
     std::set<std::string> live_sessions;
-    if (fs::is_directory(paths.run)) {
-        for (const auto& entry : fs::directory_iterator(paths.run)) {
-            if (entry.is_symlink()) continue;
-            auto name = entry.path().filename().string();
+    if (fs::is_directory(paths.run, check_ec) && !check_ec) {
+        std::error_code dir_ec;
+        for (fs::directory_iterator it(paths.run, fs::directory_options::skip_permission_denied,
+                                       dir_ec);
+             !dir_ec && it != fs::directory_iterator(); it.increment(dir_ec)) {
+            std::error_code st_ec;
+            if (it->is_symlink(st_ec) || st_ec) continue;
+            auto name = it->path().filename().string();
             if (name.ends_with(".lock") && name != "journal.lock" && name != "scan.lock") {
-                auto lk = lock_file(entry.path(), LOCK_EX | LOCK_NB);
+                auto lk = lock_file(it->path(), LOCK_EX | LOCK_NB);
                 if (!lk) return;
                 held_locks.push_back(std::move(lk));
             }
             if (name.ends_with(".meta.json")) {
                 try {
-                    auto meta = load_json(entry.path());
+                    auto meta = load_json(it->path());
                     auto sid = meta.value("session_id", std::string{});
                     if (!sid.empty()) live_sessions.insert(sid);
                 } catch (...) {
@@ -185,19 +225,25 @@ void gc_objects(const Paths& paths) {
                 }
             }
         }
+        if (dir_ec) return;
     }
-    if (fs::is_directory(paths.swarms) && !fs::is_symlink(paths.swarms)) {
-        for (const auto& entry : fs::directory_iterator(paths.swarms)) {
-            if (entry.is_symlink()) continue;
-            auto name = entry.path().filename().string();
+    if (fs::is_directory(paths.swarms, check_ec) && !check_ec &&
+        !fs::is_symlink(paths.swarms, check_ec) && !check_ec) {
+        std::error_code dir_ec;
+        for (fs::directory_iterator it(paths.swarms, fs::directory_options::skip_permission_denied,
+                                       dir_ec);
+             !dir_ec && it != fs::directory_iterator(); it.increment(dir_ec)) {
+            std::error_code st_ec;
+            if (it->is_symlink(st_ec) || st_ec) continue;
+            auto name = it->path().filename().string();
             if (name.ends_with(".lock") && !name.ends_with(".policy.lock")) {
-                auto lk = lock_file(entry.path(), LOCK_EX | LOCK_NB);
+                auto lk = lock_file(it->path(), LOCK_EX | LOCK_NB);
                 if (!lk) return;
                 held_locks.push_back(std::move(lk));
             }
             if (name.ends_with(".meta.json")) {
                 try {
-                    auto meta = load_json(entry.path());
+                    auto meta = load_json(it->path());
                     auto sid = meta.value("session_id", std::string{});
                     if (!sid.empty()) live_sessions.insert(sid);
                 } catch (...) {
@@ -205,15 +251,20 @@ void gc_objects(const Paths& paths) {
                 }
             }
         }
+        if (dir_ec) return;
     }
-    if (fs::is_directory(paths.sessions)) {
-        for (const auto& entry : fs::directory_iterator(paths.sessions)) {
-            if (entry.is_symlink() || !entry.is_regular_file() ||
-                entry.path().extension() != ".jsonl")
+    if (fs::is_directory(paths.sessions, check_ec) && !check_ec) {
+        std::error_code dir_ec;
+        for (fs::directory_iterator it(paths.sessions,
+                                       fs::directory_options::skip_permission_denied, dir_ec);
+             !dir_ec && it != fs::directory_iterator(); it.increment(dir_ec)) {
+            std::error_code st_ec;
+            if (it->is_symlink(st_ec) || st_ec || !it->is_regular_file(st_ec) || st_ec ||
+                it->path().extension() != ".jsonl")
                 continue;
             try {
                 uint64_t offset = 0;
-                auto head = lines(entry.path(), offset, 1, LineLock::Session);
+                auto head = lines(it->path(), offset, 1, LineLock::Session);
                 if (!head.empty() && head[0].contains("payload") &&
                     head[0]["payload"].is_object()) {
                     auto sid = head[0]["payload"].value("session_id", std::string{});
@@ -223,13 +274,13 @@ void gc_objects(const Paths& paths) {
                 return;
             }
         }
+        if (dir_ec) return;
     }
     std::set<std::string> keep;
     try {
         for (const auto& row : lines(paths.space / "file_journal.jsonl")) {
             auto sid = row.value("session_id", std::string{});
-            auto actor = row.value("actor", std::string{});
-            if (!sid.empty() && !live_sessions.contains(sid) && actor != "operator") continue;
+            if (sid.empty() || !live_sessions.contains(sid)) continue;
             for (const char* key : {"before_hash", "after_hash"}) {
                 if (row.contains(key) && row.at(key).is_string()) {
                     auto h = row.at(key).get<std::string>();
@@ -241,13 +292,14 @@ void gc_objects(const Paths& paths) {
         return;
     }
     std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(objects, ec)) {
-        if (ec) break;
-        if (entry.is_symlink() || !entry.is_regular_file()) continue;
-        auto name = entry.path().filename().string();
+    for (fs::directory_iterator it(objects, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code st_ec;
+        if (it->is_symlink(st_ec) || st_ec || !it->is_regular_file(st_ec) || st_ec) continue;
+        auto name = it->path().filename().string();
         if (is_hex64(name) && !keep.contains(name)) {
             std::error_code rm_ec;
-            fs::remove(entry.path(), rm_ec);
+            fs::remove(it->path(), rm_ec);
         }
     }
 }
@@ -269,18 +321,29 @@ std::map<std::string, CleanTarget> clean_targets(const Paths& paths, const std::
             if (!all) throw Error("cannot clean an online corps: " + id);
             continue;
         }
-        targets[cid] = {true, field(row, "session_id"), fs::last_write_time(paths.meta(cid))};
+        std::error_code mt_ec;
+        auto mt = fs::last_write_time(paths.meta(cid), mt_ec);
+        if (mt_ec) continue;
+        targets[cid] = {true, field(row, "session_id"), mt};
     }
     // An interrupted startup can leave only the session log. Boards own their own logs.
-    if (fs::is_directory(paths.sessions)) {
-        for (const auto& entry : fs::directory_iterator(paths.sessions)) {
-            if (entry.is_symlink() || !entry.is_regular_file() ||
-                entry.path().extension() != ".jsonl")
+    std::error_code dir_ec;
+    if (fs::is_directory(paths.sessions, dir_ec) && !dir_ec) {
+        for (fs::directory_iterator it(paths.sessions,
+                                       fs::directory_options::skip_permission_denied, dir_ec);
+             !dir_ec && it != fs::directory_iterator(); it.increment(dir_ec)) {
+            std::error_code st_ec;
+            if (it->is_symlink(st_ec) || st_ec || !it->is_regular_file(st_ec) || st_ec ||
+                it->path().extension() != ".jsonl")
                 continue;
-            auto cid = entry.path().stem().string();
+            auto cid = it->path().stem().string();
             if ((!all && cid != id) || !identifier(cid) || targets.contains(cid)) continue;
-            if (fs::exists(paths.meta(cid)) || fs::exists(paths.swarm_meta(cid))) continue;
-            targets[cid] = {false, {}, entry.last_write_time()};
+            std::error_code ex1, ex2;
+            if (fs::exists(paths.meta(cid), ex1) || fs::exists(paths.swarm_meta(cid), ex2))
+                continue;
+            auto mt = it->last_write_time(st_ec);
+            if (st_ec) continue;
+            targets[cid] = {false, {}, mt};
         }
     }
     return targets;
@@ -299,7 +362,9 @@ Json clean(const Settings& cfg, const Options& opt, const std::function<bool()>&
         throw Error("use kilncode clean <corps_id> or kilncode clean --all");
     const auto id = all ? std::string{} : opt.args.front();
     Json removed = Json::array();
-    if (!fs::is_directory(paths.run) && !fs::is_directory(paths.sessions)) return removed;
+    std::error_code run_ec, sess_ec;
+    if (!fs::is_directory(paths.run, run_ec) && !fs::is_directory(paths.sessions, sess_ec))
+        return removed;
 
     // Match start()'s lock order. Release the naming lock while the user decides,
     // then revalidate the entire preview before removing even the first log.
@@ -322,7 +387,8 @@ Json clean(const Settings& cfg, const Options& opt, const std::function<bool()>&
 
     for (const auto& [cid, target] : targets) {
         Fd owner;
-        if (fs::is_directory(paths.run)) {
+        std::error_code dir_ec;
+        if (fs::is_directory(paths.run, dir_ec) && !dir_ec) {
             for (int attempt = 0; attempt < 5; ++attempt) {
                 owner = lock_file(paths.run / (cid + ".lock"), LOCK_EX | LOCK_NB);
                 if (owner) break;

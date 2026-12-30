@@ -654,11 +654,13 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
 
     def test_failed_first_snapshot_preserves_history_for_resume(self):
         run = self.prepare_startup()
-        # Block only the atomic temporary snapshot for this process.
-        p = subprocess.run(["/bin/sh", "-c", 'mkdir "$1/dev.meta.json.$$.1.tmp"; shift; exec "$@"',
-                            "sh", str(run), BIN, "run", "--name", "dev", "first"],
-                           cwd=self.root, env=self.env, capture_output=True, timeout=10)
-        self.assertEqual(p.returncode, 1, p.stderr)
+        # Block atomic rename onto the target snapshot path so the first publish fails.
+        blocker = run / "dev.meta.json"
+        blocker.mkdir()
+        try:
+            self.cli("run", "--name", "dev", "first", code=1)
+        finally:
+            blocker.rmdir()
         first, = self.events("dev")
         self.assertEqual(first["payload"]["kind"], "open")
         self.cli("run", "--name", "dev", "overwrite", code=1)
@@ -872,6 +874,82 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
         self.assertFalse((self.root / "denied.txt").exists())
         resolved = [e["payload"] for e in self.events("tui") if e["type"] == "approval_resolved"]
         self.assertEqual(resolved[-1]["decision"], "reject")
+
+    def test_gc_objects_reclaims_rolled_back_and_untagged_blobs(self):
+        # F-47: Cleaned session's operator rollback rows and legacy untagged rows must not pin blobs.
+        import hashlib
+        self.sequence(
+            answer(call("edit_file", {"path": "gone.txt", "new_str": "gone-payload"})),
+            answer(text="gone done"),
+            answer(call("edit_file", {"path": "keep.txt", "new_str": "keep-payload"})),
+            answer(text="keep done"),
+        )
+        self.cli("run", "--name", "rb", "create gone")
+        self.cli("rollback", "rb")
+        self.assertFalse((self.root / "gone.txt").exists())
+        self.cli("run", "--name", "keep", "create keep")
+
+        space = next(p for p in self.home.glob("workspaces/*") if p.is_dir())
+        objects = space / "objects"
+        gone_hash = hashlib.sha256(b"gone-payload").hexdigest()
+        keep_hash = hashlib.sha256(b"keep-payload").hexdigest()
+        legacy_hash = hashlib.sha256(b"legacy-payload").hexdigest()
+        (objects / legacy_hash).write_text("legacy-payload")
+        with (space / "file_journal.jsonl").open("a") as jf:
+            jf.write(json.dumps({
+                "actor": "legacy", "session_id": "", "turn_id": 1, "ts_ms": 1,
+                "path": "legacy.txt", "via": "edit_file", "before_hash": "",
+                "after_hash": legacy_hash, "before_mode": 420, "after_mode": 420,
+                "patch": "", "reversible": True,
+            }) + "\n")
+        self.assertTrue((objects / gone_hash).exists())
+        self.assertTrue((objects / legacy_hash).exists())
+
+        self.cli("clean", "rb")
+        self.assertFalse((objects / gone_hash).exists())
+        self.assertFalse((objects / legacy_hash).exists())
+        self.assertTrue((objects / keep_hash).exists())
+        self.cli("rollback", "keep")
+        self.assertFalse((self.root / "keep.txt").exists())
+
+    def test_resolve_last_prefers_commander_over_swarm_board_and_skips_unreadable_dir(self):
+        # F-49: resolve("last") prefers non-swarm_board sessions and tolerates unreadable dirs.
+        import time
+        self.sequence(answer(text="commander ok"))
+        self.cli("run", "--name", "lead", "commander task")
+        time.sleep(0.05)
+        self.cli("board", "open", "--name", "newerboard", "--task", "board task")
+
+        space = next(p for p in self.home.glob("workspaces/*") if p.is_dir())
+        locked = space / "sessions" / "locked.sub"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(lambda: locked.exists() and locked.chmod(0o700))
+
+        # Default `context` (resolves "last") must select `lead`, not the newer swarm board.
+        ctx = json.loads(self.cli("context").stdout)
+        self.assertIn("commander task", json.dumps(ctx))
+        listed = json.loads(self.cli("sessions", "--json").stdout)
+        self.assertTrue(any(r["actor"] == "lead" for r in listed))
+
+        # When only a swarm board session remains, `show` (resolve("last")) falls back to it.
+        self.cli("clean", "lead")
+        shown = self.cli("show").stdout
+        self.assertIn("board_state", shown)
+
+    def test_short_api_key_matching_tool_text_does_not_repeat_setup_meta(self):
+        # F-51: A short local dummy API key (>=4 chars) matching tool descriptions must not
+        # cause Log::setup() to append a duplicate session_meta on every model step.
+        (self.root / "a.txt").write_text("hello\n")
+        self.sequence(
+            answer(call("read_file", {"path": "a.txt"}, "r1")),
+            answer(call("read_file", {"path": "a.txt"}, "r2")),
+            answer(text="done"),
+        )
+        self.cli("run", "--name", "shortkey", "read twice", env={"KILNCODE_API_KEY": "test"})
+        setups = [e for e in self.events("shortkey")
+                  if e["type"] == "session_meta" and e["payload"].get("kind") == "setup"]
+        self.assertEqual(len(setups), 1)
 
 
 if __name__ == "__main__":

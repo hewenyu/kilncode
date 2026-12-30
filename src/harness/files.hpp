@@ -15,6 +15,8 @@ struct Result {
 
 bool is_private_name(std::string_view name);
 bool same_host_path(const fs::path& a, const fs::path& b);
+std::string normalize_glob(std::string glob);
+bool match_path_glob(const std::string& glob, const std::string& path);
 
 class Files {
     fs::path root_, home_;

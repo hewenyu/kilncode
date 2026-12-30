@@ -257,26 +257,6 @@ bool write_bootstrap(Fd& link, const std::string& payload, const Pump& pump,
     }
     return sent == payload.size();
 }
-
-void write_worker_best_effort(int fd, std::string_view data) noexcept {
-    if (fd < 0) return;
-    const auto deadline = Clock::now() + std::chrono::seconds(2);
-    while (!data.empty() && !interrupted && !terminating && Clock::now() < deadline) {
-        auto n = ::write(fd, data.data(), data.size());
-        if (n > 0) {
-            data.remove_prefix(static_cast<size_t>(n));
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            pollfd pfd{fd, POLLOUT, 0};
-            auto rc = ::poll(&pfd, 1, 25);
-            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return;
-            continue;
-        }
-        return;
-    }
-}
 } // namespace
 
 struct WaveScheduler::Job {
@@ -488,7 +468,7 @@ int run_wave_worker(int fd) {
                              {"summary", redact_fallback(e.what())},
                              {"changes", Json::array()},
                              {"risks", {"worker exception"}}}}};
-            write_worker_best_effort(fd, dump(result) + "\n");
+            write_all_bounded(fd, dump(result) + "\n", 2000, true);
         } catch (...) {
         }
         return 1;

@@ -990,6 +990,105 @@ class Collaboration(CLI):
         self.assertEqual(row["corps_id"], "ghost")
         self.assertTrue(row["socket"].endswith("ghost.sock"))
 
+    def test_seen_text_budget_archive_fallback_and_secret_not_retained(self):
+        # F-17: Enforce 8 MiB text budget in seen_ while keeping all 256 metadata entries,
+        # falling back to archived objects for CAS diffs, and dropping secret-bearing text.
+        (self.root / "target.txt").write_text("orig-line\n")
+        (self.root / "ext.txt").write_text("ext-before\n")
+        secret = "sk-seen-secret-token-778899"
+        (self.root / "sec.txt").write_text(f"token={secret}\n")
+        pad_body = ("p" * 1023 + "\n") * 900  # ~900 KiB each; 10 files > 8 MiB budget
+        for i in range(10):
+            (self.root / f"pad{i}.txt").write_text(pad_body)
+
+        self.sequence(
+            answer(call("read_file", {"path": "target.txt"}, "r_t"),
+                   call("read_file", {"path": "ext.txt"}, "r_e"),
+                   call("read_file", {"path": "sec.txt"}, "r_s"),
+                   *[call("read_file", {"path": f"pad{i}.txt"}, f"rp{i}") for i in range(10)]),
+            answer(text="reads done"),
+            answer(call("read_file", {"path": "target.txt"}, "bt_r"),
+                   call("edit_file", {"path": "target.txt", "old_str": "orig-line",
+                                      "new_str": "beta-line"}, "bt_e")),
+            answer(text="beta done"),
+            answer(call("edit_file", {"path": "target.txt", "old_str": "orig-line",
+                                      "new_str": "alpha-line"}, "e_t"),
+                   call("edit_file", {"path": "ext.txt", "old_str": "ext-before",
+                                      "new_str": "alpha-ext"}, "e_e"),
+                   call("edit_file", {"path": "sec.txt", "old_str": "token",
+                                      "new_str": "redacted"}, "e_s")),
+            answer(text="conflicts checked"),
+        )
+        env_with_secret = dict(self.env, OPENAI_API_KEY=secret)
+        old_env = self.env
+        self.env = env_with_secret
+        try:
+            alpha = self.window("alpha")
+            alpha.send("read all")
+            alpha.expect("reads done")
+            # Beta edits target.txt (archiving orig-line in objects/), while ext.txt and sec.txt
+            # are modified externally on disk without archiving.
+            self.cli("run", "--name", "beta", "update target")
+            (self.root / "ext.txt").write_text("ext-after\n")
+            (self.root / "sec.txt").write_text("token=changed\n")
+            alpha.send("try stale edits")
+            alpha.expect("conflicts checked")
+            alpha.exit()
+        finally:
+            self.env = old_env
+
+        results = {e["payload"]["call_id"]: e["payload"]
+                   for e in self.events("alpha") if e["type"] == "tool_result"}
+        # target.txt evicted from seen_ text cache, but metadata stayed and archive restored diff!
+        self.assertEqual(results["e_t"]["status"], "error")
+        for expected in ("CAS conflict", "last_actor=beta", "-orig-line", "+beta-line"):
+            self.assertIn(expected, results["e_t"]["content"])
+        # ext.txt evicted from seen_ text cache without archive -> still CAS conflict, not read_file required.
+        self.assertIn("CAS conflict", results["e_e"]["content"])
+        self.assertNotIn("read_file required", results["e_e"]["content"])
+        # sec.txt had secret text dropped on remember_seen -> CAS conflict with zero secret leakage.
+        self.assertIn("CAS conflict", results["e_s"]["content"])
+        self.assertNotIn(secret, results["e_s"]["content"])
+
+    def test_territory_globstar_matching(self):
+        # F-50: Harness::territory() uses segment-wise DP glob matching:
+        # src/**/*.cpp matches src/a.cpp (zero dirs), and src/**/sub/*.cpp does not match across '/'.
+        alpha = self.window("alpha")
+        alpha.send("/claim src/**/*.cpp")
+        alpha.expect("防区变更")
+        self.sequence(
+            answer(
+                call("edit_file", {"path": "src/a.cpp", "new_str": "1"}, "c1"),
+                call("edit_file", {"path": "src/x/y/c.cpp", "new_str": "2"}, "c2"),
+                call("edit_file", {"path": "src/a.hpp", "new_str": "3"}, "c3"),
+            ),
+            answer(text="phase1 done"),
+        )
+        self.cli("run", "--name", "beta1", "edit phase 1")
+        r1 = {e["payload"]["call_id"]: e["payload"]["content"]
+              for e in self.events("beta1") if e["type"] == "tool_result"}
+        self.assertIn("Territory:", r1["c1"])
+        self.assertIn("Territory:", r1["c2"])
+        self.assertNotIn("Territory:", r1["c3"])
+
+        alpha.send("/claim src/**/sub/*.cpp")
+        alpha.expect("防区变更")
+        self.sequence(
+            answer(
+                call("edit_file", {"path": "src/sub/b.cpp", "new_str": "4"}, "d1"),
+                call("edit_file", {"path": "src/x/sub/b.cpp", "new_str": "5"}, "d2"),
+                call("edit_file", {"path": "src/x/sub/a/b.cpp", "new_str": "6"}, "d3"),
+            ),
+            answer(text="phase2 done"),
+        )
+        self.cli("run", "--name", "beta2", "edit phase 2")
+        alpha.exit()
+        r2 = {e["payload"]["call_id"]: e["payload"]["content"]
+              for e in self.events("beta2") if e["type"] == "tool_result"}
+        self.assertIn("Territory:", r2["d1"])
+        self.assertIn("Territory:", r2["d2"])
+        self.assertNotIn("Territory:", r2["d3"])
+
 
 if __name__ == "__main__":
     unittest.main()

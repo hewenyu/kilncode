@@ -3,9 +3,9 @@
 #include <atomic>
 #include <dirent.h>
 #include <fcntl.h>
-#include <fnmatch.h>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <sys/file.h>
 #include <time.h>
@@ -39,13 +39,6 @@ std::string lower_ascii(std::string_view s) {
         return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
     });
     return out;
-}
-std::string normalize_glob(std::string glob) {
-    while (glob.starts_with("./"))
-        glob.erase(0, 2);
-    while (glob.size() > 1 && glob.ends_with('/'))
-        glob.pop_back();
-    return glob;
 }
 Fd lock_file_uninterruptible(const fs::path& path) {
     Fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
@@ -120,9 +113,15 @@ void keep(const fs::path& dir, const Version& v) {
         return;
     }
     static std::atomic<uint64_t> seq{0};
-    const auto tmp =
-        dir / (v.hash + "." + std::to_string(getpid()) + "." + std::to_string(++seq) + ".tmp");
-    Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    fs::path tmp;
+    Fd fd;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        tmp = dir / (v.hash + "." + std::to_string(getpid()) + "." + std::to_string(++seq) + "." +
+                     std::to_string(std::random_device{}()) + ".tmp");
+        fd = Fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (fd) break;
+        if (errno != EEXIST) system_error("archive file version");
+    }
     if (!fd) system_error("archive file version");
     try {
         write_all(fd.get(), v.text);
@@ -143,30 +142,48 @@ std::pair<std::string, std::string> resolve_owner_session(const Paths& paths,
     const auto slash = owner.find('/');
     const auto id = owner.substr(0, slash);
     check_id(id);
-    if (auto sid = load_json(paths.meta(id)).value("session_id", ""); !sid.empty())
-        return {owner, std::move(sid)};
-    if (auto sid = load_json(paths.swarm_meta(id)).value("session_id", ""); !sid.empty())
-        return {owner, std::move(sid)};
+    auto direct_sid = [](const fs::path& file) -> std::string {
+        try {
+            auto meta = load_json(file);
+            if (meta.is_object() && meta.contains("session_id") && meta.at("session_id").is_string())
+                return meta.at("session_id").get<std::string>();
+        } catch (const std::exception&) {
+        }
+        return {};
+    };
+    if (auto sid = direct_sid(paths.meta(id)); !sid.empty()) return {owner, std::move(sid)};
+    if (auto sid = direct_sid(paths.swarm_meta(id)); !sid.empty()) return {owner, std::move(sid)};
     std::error_code ec;
     if (fs::is_directory(paths.swarms, ec) && !ec) {
         std::string matched_sid;
-        for (fs::directory_iterator it(paths.swarms, ec); !ec && it != fs::directory_iterator();
-             it.increment(ec)) {
+        bool ambiguous = false;
+        for (fs::directory_iterator it(paths.swarms, fs::directory_options::skip_permission_denied,
+                                       ec);
+             !ec && it != fs::directory_iterator(); it.increment(ec)) {
             std::error_code st_ec;
             if (!it->path().string().ends_with(".meta.json") || it->is_symlink(st_ec) || st_ec)
                 continue;
             try {
                 auto meta = load_json(it->path());
-                if (meta.value("name", "") == id && !meta.value("session_id", "").empty()) {
-                    if (!matched_sid.empty())
-                        throw Error("ambiguous swarm board name; specify session_id: " + id);
-                    matched_sid = meta.at("session_id").get<std::string>();
+                if (!meta.is_object() || !meta.contains("kind") || !meta.at("kind").is_string() ||
+                    meta.at("kind").get<std::string>() != "swarm_board" ||
+                    !meta.contains("name") || !meta.at("name").is_string() ||
+                    !meta.contains("session_id") || !meta.at("session_id").is_string())
+                    continue;
+                const auto sid = meta.at("session_id").get<std::string>();
+                if (sid.empty() || sid != it->path().stem().stem().string()) continue;
+                if (meta.at("name").get<std::string>() == id) {
+                    if (!matched_sid.empty() && matched_sid != sid) {
+                        ambiguous = true;
+                        break;
+                    }
+                    matched_sid = sid;
                 }
-            } catch (const Error&) {
-                throw;
-            } catch (...) {
+            } catch (const std::exception&) {
+                continue;
             }
         }
+        if (ambiguous) throw Error("ambiguous swarm board name; specify session_id: " + id);
         if (!matched_sid.empty()) {
             auto canonical_owner =
                 slash == std::string::npos ? matched_sid : matched_sid + owner.substr(slash);
@@ -314,19 +331,41 @@ Harness::Harness(const Settings& cfg, std::string actor, std::string session)
 
 void Harness::remember_seen(const std::string& path, Version v) {
     constexpr size_t kSeenCap = 256;
+    constexpr size_t kSeenTextCap = 8 * 1024 * 1024;
+    if (v.stored && !v.text.empty() &&
+        (v.text.size() > kSeenTextCap || cfg_.clean(v.text) != v.text)) {
+        v.stored = false;
+        std::string().swap(v.text);
+    }
     auto pos = seen_pos_.find(path);
     if (pos != seen_pos_.end()) {
         seen_order_.erase(pos->second);
         seen_pos_.erase(pos);
     }
+    if (auto existing = seen_.find(path); existing != seen_.end()) {
+        seen_text_bytes_ -= existing->second.text.size();
+    }
     seen_order_.push_back(path);
     seen_pos_[path] = std::prev(seen_order_.end());
+    seen_text_bytes_ += v.text.size();
     seen_[path] = std::move(v);
     while (seen_order_.size() > kSeenCap) {
         auto oldest = seen_order_.front();
         seen_order_.pop_front();
         seen_pos_.erase(oldest);
-        seen_.erase(oldest);
+        if (auto it = seen_.find(oldest); it != seen_.end()) {
+            seen_text_bytes_ -= it->second.text.size();
+            seen_.erase(it);
+        }
+    }
+    for (auto it = seen_order_.begin(); seen_text_bytes_ > kSeenTextCap && it != seen_order_.end();
+         ++it) {
+        auto sit = seen_.find(*it);
+        if (sit != seen_.end() && !sit->second.text.empty()) {
+            seen_text_bytes_ -= sit->second.text.size();
+            sit->second.stored = false;
+            std::string().swap(sit->second.text);
+        }
     }
 }
 
@@ -336,7 +375,10 @@ void Harness::forget_seen(const std::string& path) {
         seen_order_.erase(pos->second);
         seen_pos_.erase(pos);
     }
-    seen_.erase(path);
+    if (auto it = seen_.find(path); it != seen_.end()) {
+        seen_text_bytes_ -= it->second.text.size();
+        seen_.erase(it);
+    }
 }
 
 std::string Harness::checked(const std::string& path) const {
@@ -467,8 +509,17 @@ std::string Harness::conflict(const std::string& path, const Version& a, const V
         break;
     }
     auto clean = [this](std::string s) { return cfg_.clean(std::move(s)); };
+    const Version* base = &a;
+    Version archived;
+    if (!a.stored && a.present()) {
+        try {
+            archived = load_archived_version(cfg_.paths, a.hash, a.mode);
+            base = &archived;
+        } catch (const std::exception&) {
+        }
+    }
     return "CAS conflict: " + path + "; last_actor=" + who + "; re-read before editing\n" +
-           cfg_.clean(patch(path, a, b, clean));
+           cfg_.clean(patch(path, *base, b, clean));
 }
 
 Json Harness::prepare(const std::string& path, const Version& a, const Version& b,
@@ -647,94 +698,107 @@ Changes Harness::scan(std::map<fs::path, bool>& nonfiles, const Changes* prev,
                       int64_t prev_scan_wall_ns) const {
     constexpr size_t kStoreCap = 64 * 1024 * 1024;
     constexpr int64_t kRacyMarginNs = 1000000000LL;
-    const int64_t now_ns = wall_now_ns();
-    const int64_t safe_cutoff_ns =
-        prev_scan_wall_ns > 0 ? std::min(prev_scan_wall_ns, now_ns) - kRacyMarginNs
-                              : now_ns - kRacyMarginNs;
-    Changes changes;
     auto& root = cfg_.paths.root;
-    size_t stored = 0;
-    std::error_code ec;
-    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied,
-                                             ec),
-         end;
-         !ec && it != end; it.increment(ec)) {
-        const auto entry_path = it->path();
-        auto rel = entry_path.lexically_relative(root).string();
-        auto name = entry_path.filename().string();
-        if (skip_dir_or_file(name) || same_host_path(entry_path, cfg_.paths.home)) {
-            it.disable_recursion_pending();
-            continue;
-        }
-        std::error_code st_ec;
-        auto fst = fs::symlink_status(entry_path, st_ec);
-        if (st_ec) continue;
-        if (fs::is_symlink(fst) || !fs::is_regular_file(fst)) {
-            // Every non-file occupies its own path. Opaque entries also hide
-            // descendants. Keep that information even if the second scan can enter.
-            if (fs::is_symlink(fst) || !fs::is_directory(fst) ||
-                access(entry_path.c_str(), R_OK | X_OK) != 0) {
-                nonfiles[rel] = true;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const int64_t now_ns = wall_now_ns();
+        const int64_t safe_cutoff_ns =
+            prev_scan_wall_ns > 0 ? std::min(prev_scan_wall_ns, now_ns) - kRacyMarginNs
+                                  : now_ns - kRacyMarginNs;
+        Changes changes;
+        auto attempt_nonfiles = nonfiles;
+        size_t stored = 0;
+        std::error_code ec;
+        if (access(root.c_str(), R_OK | X_OK) != 0) ec = {errno, std::generic_category()};
+        for (fs::recursive_directory_iterator it =
+                 ec ? fs::recursive_directory_iterator()
+                    : fs::recursive_directory_iterator(
+                          root, fs::directory_options::skip_permission_denied, ec),
+             end;
+             !ec && it != end; it.increment(ec)) {
+            const auto entry_path = it->path();
+            auto rel = entry_path.lexically_relative(root).string();
+            auto name = entry_path.filename().string();
+            if (skip_dir_or_file(name) || same_host_path(entry_path, cfg_.paths.home)) {
                 it.disable_recursion_pending();
-            } else
-                nonfiles.try_emplace(rel, false);
-            continue;
-        }
-        struct stat st{};
-        const bool known = lstat(entry_path.c_str(), &st) == 0;
-        if (known && !S_ISREG(st.st_mode)) continue;
-        Version v;
-        bool unchanged_from_prev = false;
-        if (prev && known) {
-            auto found = prev->find(rel);
-            const int64_t mt = mtime(st);
-            const int64_t ct = ctime_ns(st);
-            if (found != prev->end() && found->second.mtime == mt && found->second.ctime == ct &&
-                found->second.ino == static_cast<uint64_t>(st.st_ino) &&
-                found->second.size == static_cast<uint64_t>(st.st_size) &&
-                found->second.mode == (st.st_mode & 0777) && mt < safe_cutoff_ns &&
-                ct < safe_cutoff_ns) {
-                const auto& old = found->second;
-                v = {old.hash, {}, mt, ct, old.ino, old.size, old.mode, false};
-                unchanged_from_prev = true;
+                continue;
             }
-        }
-        if (!v.present()) {
-            try {
-                v = snapshot(rel, false);
-            } catch (const Error&) {
-                // An empty hash means absent. Keep unreadable or oversized entries
-                // in the diff so a later readable version cannot be undone as a creation.
-                v.hash = "unknown";
-                v.stored = false;
-                v.mtime = mtime(st);
-                v.ctime = ctime_ns(st);
-                v.ino = static_cast<uint64_t>(st.st_ino);
-                v.size = static_cast<uint64_t>(st.st_size);
-                v.mode = st.st_mode & 0777;
+            std::error_code st_ec;
+            auto fst = fs::symlink_status(entry_path, st_ec);
+            if (st_ec) continue;
+            if (fs::is_symlink(fst) || !fs::is_regular_file(fst)) {
+                // Every non-file occupies its own path. Opaque entries also hide
+                // descendants. Keep that information even if the second scan can enter.
+                if (fs::is_symlink(fst) || !fs::is_directory(fst) ||
+                    access(entry_path.c_str(), R_OK | X_OK) != 0) {
+                    attempt_nonfiles[rel] = true;
+                    it.disable_recursion_pending();
+                } else
+                    attempt_nonfiles.try_emplace(rel, false);
+                continue;
             }
-        }
-        if (!v.present()) continue;
-        if (prev && !unchanged_from_prev) {
-            auto found = prev->find(rel);
-            if (found != prev->end() && found->second.hash == v.hash &&
-                found->second.mode == v.mode && found->second.size == v.size) {
-                v.stored = false;
-                std::string().swap(v.text);
-                unchanged_from_prev = true;
+            struct stat st{};
+            const bool known = lstat(entry_path.c_str(), &st) == 0;
+            if (known && !S_ISREG(st.st_mode)) continue;
+            Version v;
+            bool unchanged_from_prev = false;
+            if (prev && known) {
+                auto found = prev->find(rel);
+                const int64_t mt = mtime(st);
+                const int64_t ct = ctime_ns(st);
+                if (found != prev->end() && found->second.mtime == mt &&
+                    found->second.ctime == ct &&
+                    found->second.ino == static_cast<uint64_t>(st.st_ino) &&
+                    found->second.size == static_cast<uint64_t>(st.st_size) &&
+                    found->second.mode == (st.st_mode & 0777) && mt < safe_cutoff_ns &&
+                    ct < safe_cutoff_ns) {
+                    const auto& old = found->second;
+                    v = {old.hash, {}, mt, ct, old.ino, old.size, old.mode, false};
+                    unchanged_from_prev = true;
+                }
             }
-        }
-        if (!unchanged_from_prev) {
-            if (stored + v.text.size() <= kStoreCap)
-                stored += v.text.size();
-            else {
-                v.stored = false;
-                std::string().swap(v.text);
+            if (!v.present()) {
+                try {
+                    v = snapshot(rel, false);
+                } catch (const Error&) {
+                    // An empty hash means absent. Keep unreadable or oversized entries
+                    // in the diff so a later readable version cannot be undone as a creation.
+                    v.hash = "unknown";
+                    v.stored = false;
+                    v.mtime = mtime(st);
+                    v.ctime = ctime_ns(st);
+                    v.ino = static_cast<uint64_t>(st.st_ino);
+                    v.size = static_cast<uint64_t>(st.st_size);
+                    v.mode = st.st_mode & 0777;
+                }
             }
+            if (!v.present()) continue;
+            if (prev && !unchanged_from_prev) {
+                auto found = prev->find(rel);
+                if (found != prev->end() && found->second.hash == v.hash &&
+                    found->second.mode == v.mode && found->second.size == v.size) {
+                    v.stored = false;
+                    std::string().swap(v.text);
+                    unchanged_from_prev = true;
+                }
+            }
+            if (!unchanged_from_prev) {
+                if (stored + v.text.size() <= kStoreCap)
+                    stored += v.text.size();
+                else {
+                    v.stored = false;
+                    std::string().swap(v.text);
+                }
+            }
+            changes.emplace(rel, std::move(v));
         }
-        changes.emplace(rel, std::move(v));
+        if (!ec) {
+            nonfiles = std::move(attempt_nonfiles);
+            return changes;
+        }
+        if (attempt == 0 && ec == std::errc::no_such_file_or_directory) continue;
+        throw Error("workspace scan incomplete: " + ec.message());
     }
-    return changes;
+    throw Error("workspace scan incomplete");
 }
 
 Result Harness::track(const std::string& name, const std::function<Result()>& invoke) {
@@ -1100,9 +1164,7 @@ std::string Harness::territory(const std::string& path) const {
                 if (!claim.is_string()) continue;
                 auto pat = normalize_glob(claim.get<std::string>());
                 if (pat.empty()) continue;
-                const int flags = pat.find("**") == std::string::npos ? FNM_PATHNAME : 0;
-                if (pat == "." || path == pat || path.starts_with(pat + "/") ||
-                    fnmatch(pat.c_str(), path.c_str(), flags) == 0) {
+                if (match_path_glob(pat, path)) {
                     warning += "Territory: " + path + " belongs to " + id +
                                ". Coordinate before further changes.\n";
                     break;
