@@ -63,7 +63,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
     auto& panel = frame.panel;
     const bool running = frame.running;
     auto& mentions = frame.mentions;
-    Menu menu(slash_commands());
+    Menu menu(commands_);
     bool help = false, dismissed = running, cleared = false;
     Frame::Clock::time_point quit_until{};
     auto& [pasting, overflow, paste_cr, paste_room, paste] = paste_state_;

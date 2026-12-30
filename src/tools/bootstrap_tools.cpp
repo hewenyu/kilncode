@@ -1,8 +1,13 @@
-#include "corps/commander.hpp"
+#include "tools/dispatcher.hpp"
+#include "core/schema.hpp"
+#include "event/log.hpp"
+#include "harness/harness.hpp"
+#include "ipc/uds.hpp"
+#include "plugin/registry.hpp"
 #include "swarm/swarm_board.hpp"
+#include "swarm/wave_scheduler.hpp"
 #include <algorithm>
 #include <iostream>
-#include <sys/file.h>
 
 namespace kilncode {
 namespace {
@@ -18,39 +23,33 @@ Json object(Json properties, std::vector<std::string> required = {}) {
             {"required", required},
             {"additionalProperties", false}};
 }
-bool matches_type(std::string_view type, const Json& data) {
-    return (type == "object" && data.is_object()) || (type == "array" && data.is_array()) ||
-           (type == "boolean" && data.is_boolean()) || (type == "number" && data.is_number()) ||
-           (type == "string" && data.is_string()) ||
-           (type == "integer" && data.is_number_integer()) || (type == "null" && data.is_null());
-}
-Result run_shell(Corps& corps, Harness& files, const Json& a, bool direct_exec) {
-    const auto& cfg = corps.settings();
+Result run_shell(ToolHost& host, Harness& files, const Json& a, bool direct_exec) {
+    const auto& cfg = host.settings();
     const auto inferred = lease_for(a.at("command").get<std::string>());
     auto lease_name = a.value("lease", inferred);
     if (inferred != "build-test" && lease_name == "build-test") lease_name = inferred;
-    auto lease = acquire_lease(cfg.paths, lease_name, [&] { corps.check(); });
+    auto lease = acquire_lease(cfg.paths, lease_name, [&] { host.check(); });
     const size_t max_secret = cfg.secret_values.empty() ? 0 : cfg.secret_values.front().size();
     return files.track("shell", [&] {
         return execute_shell(
-            a, [&] { corps.check(); }, corps.unit().channel,
-            [&](std::string s) { return corps.settings().clean(std::move(s)); }, max_secret,
+            a, [&] { host.check(); }, host.unit().channel,
+            [&](std::string s) { return host.settings().clean(std::move(s)); }, max_secret,
             direct_exec);
     });
 }
-Result run_plugin(Corps& corps, Harness& files, Registry& plugins, const std::string& name,
+Result run_plugin(ToolHost& host, Harness& files, Registry& plugins, const std::string& name,
                   const Json& a, const std::optional<std::string>& expected_fp) {
     const auto* plugin = plugins.find(name);
     if (!plugin) throw Error("unknown tool: " + name);
     const bool is_global = plugins.global(name);
     const auto h = plugin->value("harness", Json::object());
     const bool mutates = !is_global || h.value("mutates_files", true);
-    if (corps.unit().active() && corps.unit().restricted && (!is_global || mutates))
+    if (host.unit().active() && host.unit().restricted && (!is_global || mutates))
         return {"workspace or mutating plugin tool not available to restricted executor: " + name,
                 "denied"};
     auto lease =
-        acquire_lease(corps.settings().paths, h.value("lease", ""), [&] { corps.check(); });
-    auto run = [&] { return plugins.invoke(name, a, [&] { corps.check(); }, expected_fp); };
+        acquire_lease(host.settings().paths, h.value("lease", ""), [&] { host.check(); });
+    auto run = [&] { return plugins.invoke(name, a, [&] { host.check(); }, expected_fp); };
     return mutates ? files.track(name, run) : run();
 }
 
@@ -101,106 +100,17 @@ Json board_for_tool(const Json& raw, const Settings& cfg, size_t limit, size_t b
 
 void ToolDispatcher::validate(const Json& schema, const Json& data, const std::string& at,
                               bool enforce_max_items) {
-    if (!schema.is_object()) throw Error("invalid schema at " + at);
-    if (schema.contains("type")) {
-        const auto& t = schema.at("type");
-        if (t.is_string()) {
-            auto expected = t.get<std::string>();
-            if (!matches_type(expected, data))
-                throw Error("invalid " + at + ": expected " + expected);
-        } else if (t.is_array()) {
-            bool ok = false;
-            std::string names;
-            for (const auto& entry : t) {
-                if (!entry.is_string()) continue;
-                auto expected = entry.get<std::string>();
-                if (!names.empty()) names += "|";
-                names += expected;
-                if (matches_type(expected, data)) {
-                    ok = true;
-                    break;
-                }
-            }
-            if (!ok) throw Error("invalid " + at + ": expected " + names);
-        }
-    }
-    if (schema.contains("enum")) {
-        if (!schema.at("enum").is_array()) throw Error("invalid schema enum at " + at);
-        if (std::find(schema["enum"].begin(), schema["enum"].end(), data) == schema["enum"].end())
-            throw Error("unsupported " + at);
-    }
-    if (data.is_string() && data.get_ref<const std::string&>().find('\0') != std::string::npos)
-        throw Error("NUL character in " + at);
-    if (data.is_number()) {
-        if (schema.contains("minimum")) {
-            if (!schema.at("minimum").is_number()) throw Error("invalid schema minimum at " + at);
-            if (data < schema.at("minimum")) throw Error("out of range: " + at);
-        }
-        if (schema.contains("maximum")) {
-            if (!schema.at("maximum").is_number()) throw Error("invalid schema maximum at " + at);
-            if (data > schema.at("maximum")) throw Error("out of range: " + at);
-        }
-    }
-    if (data.is_object()) {
-        const auto required = schema.value("required", Json::array());
-        if (!required.is_array()) throw Error("invalid schema required at " + at);
-        for (const auto& k : required)
-            if (!k.is_string() || !data.contains(k.get<std::string>()))
-                throw Error("missing argument " +
-                            (k.is_string() ? k.get<std::string>() : dump(k)));
-        const auto fields = schema.value("properties", Json::object());
-        if (!fields.is_object()) throw Error("invalid schema properties at " + at);
-        for (const auto& [key, v] : data.items()) {
-            if (key.find('\0') != std::string::npos)
-                throw Error("NUL character in key of " + at);
-            if (fields.contains(key))
-                validate(fields.at(key), v, at + "." + key, enforce_max_items);
-            else if (schema.contains("additionalProperties")) {
-                if (!schema.at("additionalProperties").is_boolean())
-                    throw Error("invalid schema additionalProperties at " + at);
-                if (!schema.at("additionalProperties").get<bool>())
-                    throw Error("unknown argument " + key);
-                validate(Json::object(), v, at + "." + key, enforce_max_items);
-            } else {
-                validate(Json::object(), v, at + "." + key, enforce_max_items);
-            }
-        }
-    }
-    if (data.is_array()) {
-        auto non_negative_count = [&](const char* field) -> std::optional<size_t> {
-            if (!schema.contains(field)) return std::nullopt;
-            const auto& raw = schema.at(field);
-            if (!raw.is_number_integer()) throw Error(std::string("invalid schema ") + field);
-            if (raw.is_number_unsigned()) return raw.get<size_t>();
-            auto v = raw.get<int64_t>();
-            if (v < 0) throw Error(std::string("negative schema ") + field);
-            return static_cast<size_t>(v);
-        };
-        if (auto min_items = non_negative_count("minItems"); min_items && data.size() < *min_items)
-            throw Error("too few items in " + at);
-        if (enforce_max_items) {
-            if (auto max_items = non_negative_count("maxItems");
-                max_items && data.size() > *max_items)
-                throw Error("too many items in " + at);
-        }
-        if (schema.contains("items")) {
-            for (const auto& v : data)
-                validate(schema["items"], v, at + "[]", enforce_max_items);
-        } else {
-            for (const auto& v : data)
-                validate(Json::object(), v, at + "[]", enforce_max_items);
-        }
-    }
+    validate_json_schema(schema, data, at, enforce_max_items);
 }
 
 Json ToolDispatcher::schemas() const {
-    auto& unit = corps_.unit();
-    auto& cfg = corps_.settings();
+    auto& unit = host_.unit();
+    auto& cfg = host_.settings();
     auto& plugins = plugins_;
     auto defs = Json::array();
     auto add = [&](const std::string& name, const std::string& description, Json params) {
         if (!unit.permits(name)) return;
-        if (corps_.options().swarm && (name == "read_file" || name == "shell"))
+        if (host_.options().swarm && (name == "read_file" || name == "shell"))
             params["properties"]["verify_wave"] =
                 str("Wave ID (e.g. wave-01) whose failed or missing results this check verifies");
         defs.push_back(
@@ -308,7 +218,7 @@ Json ToolDispatcher::schemas() const {
 }
 
 std::string ToolDispatcher::instructions() const {
-    auto& unit = corps_.unit();
+    auto& unit = host_.unit();
     std::string text = R"(You are kilncode, a terminal coding agent. Respond in the user's language.
 Inspect relevant code, make requested edits, test them when possible, and report what actually happened.
 Use relative paths and read existing files before editing them. Never retry a denied operation by another route.
@@ -317,7 +227,7 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
     auto rules = files_.instructions();
     if (!rules.empty()) text += "\nProject conventions in AGENTS.md:\n" + rules;
     if (unit.active()) {
-        text += "\nYou are " + corps_.actor() + " (" + unit.name +
+        text += "\nYou are " + host_.actor() + " (" + unit.name +
                 "). No delegation or external messaging. Report conclusions, remaining risks and "
                 "any need to split the task.";
         if (unit.restricted)
@@ -327,7 +237,7 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
                 "and what the commander must do.";
         text += "\n" + unit.system;
     } else {
-        text += "\nYour commander ID is " + corps_.options().id +
+        text += "\nYour commander ID is " + host_.options().id +
                 ". Coordinate across projects with corps_list(all=true), corps_inspect and "
                 "corps_send. Use the blackboard sparingly. Inspect public commanderless swarm "
                 "boards read-only with board_read."
@@ -336,19 +246,19 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
         text += "\nInstalled presets: ";
         for (auto& item : plugins_.list())
             if (item.at("kind") == "preset") text += item.value("name", "") + " ";
-        if (corps_.options().swarm && corps_.outcome() == WaveOutcome::Succeeded)
+        if (host_.options().swarm && host_.outcome() == WaveOutcome::Succeeded)
             text += "\nA worker wave has completed successfully for this goal. Review the results "
                     "and verify the changes. Do not repeat completed work.";
-        else if (corps_.options().swarm && corps_.outcome() == WaveOutcome::Verified)
+        else if (host_.options().swarm && host_.outcome() == WaveOutcome::Verified)
             text += "\nChecks ran for the failed or interrupted waves. Explain the original failures, "
                     "the checks and remaining uncertainty. Do not claim the workers succeeded.";
-        else if (corps_.options().swarm && (corps_.outcome() == WaveOutcome::Incomplete ||
-                                      corps_.outcome() == WaveOutcome::Failed))
+        else if (host_.options().swarm && (host_.outcome() == WaveOutcome::Incomplete ||
+                                      host_.outcome() == WaveOutcome::Failed))
             text += "\nVerify failed or missing results and side effects. For each affected wave, "
                     "read an actual file or run a shell check with visible output, setting "
                     "verify_wave to its wave ID. Directory listings and silent commands don't count. "
                     "Do not repeat completed assignments.";
-        else if (corps_.options().swarm)
+        else if (host_.options().swarm)
             text += "\nFor this goal you MUST call spawn_unit with a parallel units array. Split "
                     "the work into clear assignments. Review their structured results, inspect the "
                     "changed files and run checks yourself.";
@@ -358,21 +268,21 @@ Do not disclose secrets. Do not use git worktrees. Preserve others' edits. On a 
 
 std::string ToolDispatcher::hooks(const std::string& point, Json data) {
     std::string note;
-    data["actor"] = corps_.actor();
+    data["actor"] = host_.actor();
     data["hook_point"] = point;
-    corps_.settings().scrub(data);
+    host_.settings().scrub(data);
     for (auto& name : plugins_.hooks(point)) {
         const auto& m = *plugins_.find(name, "hook");
         auto h = m.value("harness", Json::object());
         const bool is_global = plugins_.global(name);
-        if (corps_.unit().active() && corps_.unit().restricted && !is_global)
+        if (host_.unit().active() && host_.unit().restricted && !is_global)
             continue;
         const bool mutates = !is_global || h.value("mutates_files", false);
-        if (corps_.unit().active() && corps_.unit().restricted && mutates)
+        if (host_.unit().active() && host_.unit().restricted && mutates)
             continue;
         std::optional<std::string> expected_fp;
-        if (corps_.settings().permission == PermissionMode::Auto && !is_global) {
-            auto gate = corps_.authorize(name, data);
+        if (host_.settings().permission == PermissionMode::Auto && !is_global) {
+            auto gate = host_.authorize(name, data);
             if (!gate.at("allowed").get<bool>())
                 throw Error("Permission rejected for workspace hook " + name + ": " +
                             gate.value("reason", ""));
@@ -380,15 +290,15 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
                 expected_fp = gate.at("fingerprint").get<std::string>();
         }
         auto run = [&] {
-            return plugins_.invoke(name, data, [this] { corps_.check(); }, expected_fp);
+            return plugins_.invoke(name, data, [this] { host_.check(); }, expected_fp);
         };
-        auto lease = acquire_lease(corps_.settings().paths, h.value("lease", ""), [this] { corps_.check(); });
+        auto lease = acquire_lease(host_.settings().paths, h.value("lease", ""), [this] { host_.check(); });
         auto result = mutates ? files_.track(name, run) : run();
         if (result.status != "ok")
-            throw Error("hook failed: " + clip(corps_.settings().clean(result.content), 500));
+            throw Error("hook failed: " + clip(host_.settings().clean(result.content), 500));
         auto response = Json::parse(result.content);
         auto action = response.at("action").get<std::string>();
-        auto message = corps_.settings().clean(response.value("message", ""));
+        auto message = host_.settings().clean(response.value("message", ""));
         if (action == "block") throw Error("blocked by hook " + name + ": " + message);
         if (action == "inject")
             note += "\n" + clip(message, 3072);
@@ -399,8 +309,8 @@ std::string ToolDispatcher::hooks(const std::string& point, Json data) {
 }
 
 Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
-    auto& cfg = corps_.settings();
-    auto& unit = corps_.unit();
+    auto& cfg = host_.settings();
+    auto& unit = host_.unit();
     auto& files = files_;
     auto& plugins = plugins_;
     if (name == "read_file") return files.read(a);
@@ -415,7 +325,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
         result.content = warning + result.content;
         return result;
     }
-    if (name == "shell") return run_shell(corps_, files_, a, false);
+    if (name == "shell") return run_shell(host_, files_, a, false);
     if (name == "unit_send") {
         auto to = a.at("to").get<std::string>();
         if (to == unit.name || !unit.peers.contains(to)) throw Error("unknown wave recipient");
@@ -440,7 +350,7 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
                 unit_mail_ = next;
             }
             if (!messages.empty() || Clock::now() >= until) return {dump(messages)};
-            nap(60, [this] { corps_.check(); });
+            nap(60, [this] { host_.check(); });
         }
     }
     if (unit.active() && reserved_tool(name))
@@ -487,9 +397,9 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
             throw Error("snapshot too large; inspect with kilncode status");
         return {dump(target)};
     }
-    if (name == "corps_send") return corps_.send_tool(a);
+    if (name == "corps_send") return host_.send_tool(a);
     if (name == "blackboard_post") {
-        corps_.post_board(a.at("content"), a.value("kind", "notice"));
+        host_.post_board(a.at("content"), a.value("kind", "notice"));
         return {"posted"};
     }
     if (name == "board_read") {
@@ -564,17 +474,17 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
             page.erase("next_offset");
         return {dump(page)};
     }
-    return run_plugin(corps_, files, plugins, name, a, std::nullopt);
+    return run_plugin(host_, files, plugins, name, a, std::nullopt);
 }
 
 Result ToolDispatcher::dispatch(const Json& call, const Json& table,
                                 std::vector<std::string> spawn_ids) {
     auto name = call.value("name", "");
-    const auto before = corps_.log().seq();
+    const auto before = host_.log().seq();
     auto collect_changed = [&] {
         Json changed = Json::array();
-        for (auto i = before; i < corps_.log().seq(); ++i) {
-            const auto& event = corps_.log().event(i);
+        for (auto i = before; i < host_.log().seq(); ++i) {
+            const auto& event = host_.log().event(i);
             if (event.at("type") == "file_mutation")
                 changed.push_back(event.at("payload").at("path"));
         }
@@ -627,7 +537,7 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
             }
             if (!resolved.empty()) auth_args["resolved_presets"] = std::move(resolved);
         }
-        auto gate = corps_.authorize(name, auth_args);
+        auto gate = host_.authorize(name, auth_args);
         if (!gate.at("allowed").get<bool>()) {
             Result denied{"Permission rejected: " + gate.value("reason", "") + " " +
                               gate.value("note", ""),
@@ -652,15 +562,15 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
                 return denied;
             }
         }
-        corps_.check();
+        host_.check();
         if (name == "spawn_unit" && spawn_ids.empty()) spawn_ids.push_back(call.at("id"));
         std::optional<std::string> expected_fp;
         if (gate.contains("fingerprint") && gate.at("fingerprint").is_string())
             expected_fp = gate.at("fingerprint").get<std::string>();
         const bool direct_exec = gate.value("direct_exec", false);
         auto result = name == "spawn_unit"  ? scheduler_.spawn(args, spawn_ids)
-                      : name == "shell"     ? run_shell(corps_, files_, args, direct_exec)
-                      : plugins_.find(name) ? run_plugin(corps_, files_, plugins_, name, args, expected_fp)
+                      : name == "shell"     ? run_shell(host_, files_, args, direct_exec)
+                      : plugins_.find(name) ? run_plugin(host_, files_, plugins_, name, args, expected_fp)
                                             : invoke(name, args);
         auto changed = collect_changed();
         if (!changed.empty()) {
@@ -671,7 +581,7 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
                 note += hooks("post_file_edit", data);
             } catch (const std::exception& e) {
                 // The primary action has committed. Do not suggest repeating it.
-                auto error = clip(corps_.settings().clean(e.what()), 1000);
+                auto error = clip(host_.settings().clean(e.what()), 1000);
                 result.details.update({{"operation_status", result.status},
                                        {"changes", changed}, {"hook_error", error}});
                 result.content = "Files changed: " + clip(dump(changed), 1500) +
@@ -682,10 +592,10 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
         }
         // Keep JSON tool results machine-readable when a hook also supplied context.
         if (!note.empty() && Json::accept(result.content)) {
-            corps_.hook_note(note);
+            host_.hook_note(note);
             note.clear();
         }
-        result.content = corps_.settings().clean(result.content + note);
+        result.content = host_.settings().clean(result.content + note);
         if (result.content.size() > output_limit && Json::accept(result.content)) {
             // Escaping a prefix inside the preview can nearly double its wire size.
             size_t end = 16384;
@@ -707,7 +617,7 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception& e) {
-        Result err{clip(corps_.settings().clean(e.what())), "error"};
+        Result err{clip(host_.settings().clean(e.what())), "error"};
         auto changed = collect_changed();
         if (!changed.empty()) {
             err.changed = true;

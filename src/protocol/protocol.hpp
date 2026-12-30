@@ -1,5 +1,7 @@
 #pragma once
+#include "core/auth_spec.hpp"
 #include "core/common.hpp"
+#include <map>
 
 namespace kilncode {
 struct AuthenticationError : Error {
@@ -7,9 +9,11 @@ struct AuthenticationError : Error {
 };
 struct Settings;
 struct ModelProfile;
-struct AuthSpec;
-std::string api_key_endpoint(const std::string& url, ProtocolKind protocol, const AuthSpec& auth);
-void validate_base_url(const std::string& url);
+std::vector<std::string> discover_models(const std::string& url, const std::string& key,
+                                         const std::function<void()>& tick,
+                                         std::map<std::string, uint32_t>& advertised,
+                                         ProtocolKind protocol = ProtocolKind::OpenAIResponses,
+                                         std::string_view key_env = {});
 Json request_body(const Events& events, size_t request_index);
 Json complete(const TransportOptions& config, const Json& body, const TextSink& output);
 void post(const TransportOptions& config, const Json& body,
@@ -22,4 +26,4 @@ Json http_get_json(const std::string& url,
 Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json& body,
                     const std::function<void()>& pump, const TextSink& delta,
                     const std::function<void(const Json&)>& on_retry);
-}
+} // namespace kilncode

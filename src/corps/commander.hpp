@@ -1,6 +1,6 @@
 #pragma once
-#include "corps/uds.hpp"
 #include "event/log.hpp"
+#include "ipc/uds.hpp"
 #include "plugin/registry.hpp"
 #include "security/security.hpp"
 #include "swarm/wave_scheduler.hpp"
@@ -17,11 +17,9 @@ struct MailItem {
     uint64_t through = 0;
 };
 
-enum class WaveOutcome { Required, Failed, Incomplete, Verified, Succeeded };
-
 class Foreground;
 
-class Corps : public WaveHost {
+class Corps : public WaveHost, public ToolHost {
     Settings cfg_;
     Options opt_;
     Unit unit_;
@@ -82,24 +80,24 @@ class Corps : public WaveHost {
 
     // Shared observations are immutable. Only the commander commits session transitions.
     const Settings& settings() const override { return cfg_; }
-    const Options& options() const { return opt_; }
+    const Options& options() const override { return opt_; }
     const std::string& host_id() const override { return opt_.id; }
     const std::string& session_id() const override { return opt_.session_id; }
-    const Unit& unit() const { return unit_; }
+    const Unit& unit() const override { return unit_; }
     bool is_unit() const override { return unit_.active(); }
     bool is_headless() const override { return opt_.headless; }
     const std::string& actor() const override { return actor_; }
-    const Log& log() const { return *log_; }
+    const Log& log() const override { return *log_; }
     uint64_t turn_id() const override { return turn_id_; }
     uint64_t wave() const override { return wave_; }
-    WaveOutcome outcome() const { return outcome_; }
+    WaveOutcome outcome() const override { return outcome_; }
     bool cancelled() const override { return interrupted || terminating || paused_ || stop_; }
     bool paused() const override { return paused_; }
     fs::path wave_parent_dir() const override { return cfg_.paths.run; }
     fs::path policy_dir() const override { return cfg_.paths.run; }
 
-    Result send_tool(const Json& args);
-    void hook_note(const std::string& text);
+    Result send_tool(const Json& args) override;
+    void hook_note(const std::string& text) override;
     void worker_event(const Json& event) override;
     Json& active_units() override { return meta_.at("active_units"); }
     void begin_wave() override;
@@ -110,13 +108,13 @@ class Corps : public WaveHost {
     void refresh(bool notify = true) override;
     void pulse(const std::function<void()>& before_snapshot = {}) override;
     void check() override;
-    void post_board(const std::string& text, const std::string& type = "notice");
-    Json authorize(const std::string& name, const Json& args);
+    void post_board(const std::string& text, const std::string& type = "notice") override;
+    Json authorize(const std::string& name, const Json& args) override;
     void close_pending(const std::string& actor) override;
+    void render_progress() override;
 };
 
+const std::vector<MenuItem>& slash_commands();
 int start(Settings cfg, Options options);
 int run_wave_worker(int fd);
-int web(Settings cfg, Options options, const fs::path& binary);
-int web_overview(Settings cfg, Options options);
 } // namespace kilncode

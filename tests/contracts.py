@@ -1,5 +1,6 @@
 """Source-level invariants with no distinct runtime output."""
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +23,7 @@ class Contracts(unittest.TestCase):
         fields = wave.partition("struct WaveScheduler::WaveContext {")[2].partition("\n};")[0]
         self.assertNotIn("call_id", fields)
         self.assertNotRegex(read("src/protocol/auth.hpp"), r"AuthSpec parse\([^)]*ProtocolKind\)")
+        self.assertNotRegex(read("src/core/auth_spec.hpp"), r"AuthSpec parse\([^)]*ProtocolKind\)")
 
     def test_dispatch_checks_the_schema_already_built_for_the_model_step(self):
         # A response can contain many calls. Rebuilding every tool definition for each
@@ -35,7 +37,7 @@ class Contracts(unittest.TestCase):
 
     def test_only_harness_owns_rollback_operation_id(self):
         # The CLI and TUI pass the target turn. Neither may retag the active tool turn.
-        for file, begin, end in (("event/history.cpp", 'cmd == "rollback"', "h.rollback("),
+        for file, begin, end in (("ops/history.cpp", 'cmd == "rollback"', "h.rollback("),
                                  ("corps/control.cpp", 'cmd == "/rollback"', "files_.rollback(")):
             with self.subTest(file=file):
                 code = read("src/" + file)
@@ -93,9 +95,65 @@ class Contracts(unittest.TestCase):
         for private_key in ('"lease_token_hash"', '"socket"', '"pid"', '"provider_opaque"'):
             self.assertNotIn(private_key, out_block)
 
-        uds = read("src/corps/uds.cpp")
+        uds = read("src/ipc/uds.cpp")
         discover_fn = uds.split("Json discover(", 1)[1].split("Json find_corps(", 1)[0]
         self.assertNotIn('"swarms"', discover_fn)
+
+    def test_module_dependency_boundaries(self):
+        # Strict 8-layer acyclic module dependency DAG (downward #include edges only).
+        allowed = {
+            "core": set(),
+            "ipc": {"core"},
+            "protocol": {"core"},
+            "harness": {"core"},
+            "event": {"core", "protocol"},
+            "plugin": {"core", "harness"},
+            "tui": {"core"},
+            "security": {"core", "ipc", "protocol", "harness", "event", "plugin"},
+            "ops": {"core", "ipc", "harness", "event", "plugin"},
+            "swarm": {"core", "ipc", "harness", "event", "plugin", "security"},
+            "tools": {"core", "ipc", "harness", "event", "plugin", "swarm"},
+            "corps": {"core", "ipc", "protocol", "harness", "event", "plugin", "tui", "security", "ops", "swarm", "tools"},
+            "web": {"core", "ipc", "harness", "event", "swarm"},
+        }
+        # Verify the allowlist itself is strictly acyclic.
+        visiting, visited = set(), set()
+        def dfs(mod):
+            visiting.add(mod)
+            for dep in allowed[mod]:
+                self.assertIn(dep, allowed, f"unknown layer dependency {mod} -> {dep}")
+                self.assertNotIn(dep, visiting, f"cycle in module DAG involving {mod} -> {dep}")
+                if dep not in visited:
+                    dfs(dep)
+            visiting.remove(mod)
+            visited.add(mod)
+        for mod in allowed:
+            if mod not in visited:
+                dfs(mod)
+
+        include_re = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+        src_root = ROOT / "src"
+        violations = []
+        for path in sorted(src_root.rglob("*")):
+            if not path.is_file() or path.suffix not in (".hpp", ".cpp"):
+                continue
+            rel = path.relative_to(src_root)
+            if len(rel.parts) < 2:
+                continue  # Top-level CLI entry point (src/main.cpp) may include any layer.
+            mod = rel.parts[0]
+            if mod not in allowed:
+                violations.append(f"src/{rel}: undeclared module directory '{mod}'")
+                continue
+            text = path.read_text(encoding="utf-8")
+            for inc in include_re.findall(text):
+                if "/" not in inc:
+                    continue  # Generated headers like "assets.hpp".
+                target_mod = inc.split("/", 1)[0]
+                if target_mod == mod:
+                    continue
+                if target_mod not in allowed[mod]:
+                    violations.append(f"src/{rel}: forbidden include \"{inc}\" ({mod} -> {target_mod})")
+        self.assertEqual(violations, [], "Module dependency boundary violations:\n" + "\n".join(violations))
 
     def test_single_file_line_limit(self):
         limit = 1000

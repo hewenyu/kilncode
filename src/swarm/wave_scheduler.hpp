@@ -40,6 +40,7 @@ struct WaveHost {
     virtual void check() = 0;
     virtual void worker_event(const Json& event) = 0;
     virtual void close_pending(const std::string& actor) = 0;
+    virtual void render_progress() {}
 };
 
 class WaveScheduler {

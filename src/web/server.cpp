@@ -1,4 +1,7 @@
 #include "web/server_internal.hpp"
+#include "event/log.hpp"
+#include "harness/harness.hpp"
+#include "ipc/uds.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <fcntl.h>

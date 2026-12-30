@@ -1,6 +1,6 @@
 #pragma once
+#include "core/auth_spec.hpp"
 #include "core/common.hpp"
-#include "protocol/auth.hpp"
 #include <chrono>
 #include <map>
 #include <optional>
@@ -85,10 +85,6 @@ struct ProviderSetup {
 };
 bool valid_provider_model(const std::string& id);
 void validate_provider_key(const std::string& key);
-std::vector<std::string> discover_models(const std::string& url, const std::string& key,
-                                         const Pump& tick, std::map<std::string, uint32_t>& advertised,
-                                         ProtocolKind protocol = ProtocolKind::OpenAIResponses,
-                                         std::string_view key_env = {});
 struct Settings {
     Paths paths;
     Json data;
@@ -125,7 +121,6 @@ struct Settings {
     Json worker_route(const std::string& name) const;
     void restore_worker_route(const std::string& name, const Json& route);
     bool project_pins(const std::string& role) const { return project_candidates_.contains(role); }
-    TransportOptions wire(const ModelProfile& profile, const Pump& pump = {}) const;
     std::string clean(std::string text) const;
     void scrub(Json& value) const;
     void rebuild_secret_values();
@@ -150,6 +145,13 @@ struct Options {
     bool clean_all = false;
     int steps = 32, port = 0, step = 0;
     std::vector<std::string> args;
+};
+
+struct ApprovalConsoleHooks {
+    std::function<bool()> interactive;
+    std::function<void(const Json&)> show;
+    std::function<void(const std::string&, const std::string&)> clear;
+    std::function<bool(std::string&, std::string&)> poll_input;
 };
 
 struct Unit {

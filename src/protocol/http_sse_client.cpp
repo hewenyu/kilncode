@@ -2,7 +2,6 @@
 #include "protocol/protocol.hpp"
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -57,43 +56,6 @@ std::string redact_many(std::string text, const std::string& primary,
 
 bool is_retryable_status(long status) {
     return status == 408 || status == 429 || (status >= 500 && status != 501 && status != 505);
-}
-
-void validate_url(const std::string& url, bool allow_internal_http, bool allow_query = false) {
-    if (url.empty() || url.find_first_of("#\r\n\t ") != url.npos ||
-        (!allow_query && url.find('?') != url.npos))
-        throw Error("invalid base_url");
-    std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> parsed(curl_url(), curl_url_cleanup);
-    if (!parsed || curl_url_set(parsed.get(), CURLUPART_URL, url.c_str(), 0) != CURLUE_OK)
-        throw Error("invalid base_url");
-    auto get_part = [&](CURLUPart which) -> std::string {
-        char* val = nullptr;
-        if (curl_url_get(parsed.get(), which, &val, 0) != CURLUE_OK || !val) return {};
-        std::string out(val);
-        curl_free(val);
-        return out;
-    };
-    if (!get_part(CURLUPART_USER).empty() || !get_part(CURLUPART_PASSWORD).empty())
-        throw Error("invalid base_url");
-    auto scheme = lower_ascii(get_part(CURLUPART_SCHEME));
-    auto host = lower_ascii(get_part(CURLUPART_HOST));
-    if (host.empty()) throw Error("invalid base_url");
-    // Validate optional port explicitly.
-    char* port_ptr = nullptr;
-    auto port_rc = curl_url_get(parsed.get(), CURLUPART_PORT, &port_ptr, 0);
-    if (port_rc == CURLUE_OK && port_ptr) {
-        std::string_view pv(port_ptr);
-        int port_num = 0;
-        auto pr = std::from_chars(pv.data(), pv.data() + pv.size(), port_num);
-        curl_free(port_ptr);
-        if (pr.ec != std::errc{} || pr.ptr != pv.data() + pv.size() || port_num < 1 ||
-            port_num > 65535)
-            throw Error("invalid base_url");
-    }
-    bool loopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
-    bool internal = allow_internal_http && is_internal_http_host(host);
-    if (scheme != "https" && !(scheme == "http" && (loopback || internal)))
-        throw Error("base_url must use HTTPS (except localhost)");
 }
 
 std::string endpoint(const TransportOptions& config) {
@@ -395,22 +357,6 @@ bool drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc
     return false;
 }
 } // namespace
-
-// Preview the same request path without resolving credentials or adding a query.
-std::string api_key_endpoint(const std::string& url, ProtocolKind protocol, const AuthSpec& auth) {
-    ensure_curl_init();
-    TransportOptions target;
-    target.base_url = url;
-    target.protocol = protocol;
-    target.endpoint_path = auth.endpoint_path;
-    target.append_v1 = auth.append_v1;
-    return endpoint(target);
-}
-
-void validate_base_url(const std::string& url) {
-    ensure_curl_init();
-    validate_url(url, false);
-}
 
 Json http_get_json(const std::string& url,
                    const std::vector<std::pair<std::string, std::string>>& extra_headers,

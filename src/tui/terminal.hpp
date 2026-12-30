@@ -7,7 +7,6 @@ namespace kilncode {
 struct MenuItem {
     std::string value, label, description;
 };
-const std::vector<MenuItem>& slash_commands();
 int pick_option(const std::string& title, const std::vector<MenuItem>& items, size_t current,
                 const std::function<void()>& tick, bool mark_current = true,
                 const std::vector<std::string>& previous = {}, bool tab_advances = false,
@@ -54,6 +53,7 @@ class Terminal {
     void remember(Draft&& draft, const std::string& prompt);
     std::function<std::string()> status_;
     std::function<bool()> needs_key_;
+    std::vector<MenuItem> commands_;
 
   public:
     // Scoped to one exchange. Release the TTY before tool approvals or dispatch.
@@ -81,6 +81,7 @@ class Terminal {
     bool take_queued(std::string& prompt);
     void set_status(std::function<std::string()> status) { status_ = std::move(status); }
     void set_onboarding(std::function<bool()> needs_key) { needs_key_ = std::move(needs_key); }
+    void set_commands(std::vector<MenuItem> commands) { commands_ = std::move(commands); }
     void clear_screen(const std::string& notice);
     void refresh_screen();
     Input next(std::string& prompt, const std::function<bool()>& tick = {});

@@ -19,12 +19,5 @@ void render_unit(const Json& unit);
 void render_wave_totals(const Json& units);
 void show_status(const Json& rows, bool json);
 
-struct ApprovalConsoleHooks {
-    std::function<bool()> interactive;
-    std::function<void(const Json&)> show;
-    std::function<void(const std::string&, const std::string&)> clear;
-    std::function<bool(std::string&, std::string&)> poll_input;
-};
-
 ApprovalConsoleHooks terminal_approval_hooks(bool headless);
 } // namespace kilncode

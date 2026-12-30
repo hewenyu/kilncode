@@ -1,4 +1,5 @@
 #include "corps/commander.hpp"
+#include "ops/history.hpp"
 #include "swarm/swarm_board.hpp"
 #include "tui/terminal.hpp"
 #include <algorithm>

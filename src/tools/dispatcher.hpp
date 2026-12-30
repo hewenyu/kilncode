@@ -1,13 +1,32 @@
 #pragma once
 #include "core/types.hpp"
+#include "harness/files.hpp"
 
 namespace kilncode {
-class Corps;
+class Log;
 class Registry;
 class Harness;
 class WaveScheduler;
+
+enum class WaveOutcome { Required, Failed, Incomplete, Verified, Succeeded };
+
+struct ToolHost {
+    virtual ~ToolHost() = default;
+    virtual const Settings& settings() const = 0;
+    virtual const Options& options() const = 0;
+    virtual const Unit& unit() const = 0;
+    virtual const std::string& actor() const = 0;
+    virtual const Log& log() const = 0;
+    virtual WaveOutcome outcome() const = 0;
+    virtual void check() = 0;
+    virtual Json authorize(const std::string& name, const Json& args) = 0;
+    virtual void hook_note(const std::string& text) = 0;
+    virtual Result send_tool(const Json& args) = 0;
+    virtual void post_board(const std::string& text, const std::string& type = "notice") = 0;
+};
+
 class ToolDispatcher {
-    Corps& corps_;
+    ToolHost& host_;
     Harness& files_;
     Registry& plugins_;
     WaveScheduler& scheduler_;
@@ -15,8 +34,8 @@ class ToolDispatcher {
     Result invoke(const std::string& name, const Json& args);
 
   public:
-    ToolDispatcher(Corps& corps, Harness& files, Registry& plugins, WaveScheduler& scheduler)
-        : corps_(corps), files_(files), plugins_(plugins), scheduler_(scheduler) {}
+    ToolDispatcher(ToolHost& host, Harness& files, Registry& plugins, WaveScheduler& scheduler)
+        : host_(host), files_(files), plugins_(plugins), scheduler_(scheduler) {}
     Json schemas() const;
     std::string instructions() const;
     std::string hooks(const std::string& point, Json data);

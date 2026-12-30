@@ -1,5 +1,9 @@
 #include "corps/commander.hpp"
+#include "ipc/uds.hpp"
+#include "ops/history.hpp"
 #include "swarm/board_cli.hpp"
+#include "tui/app_ui.hpp"
+#include "web/server.hpp"
 #include <numeric>
 #include <charconv>
 #include <cstdlib>

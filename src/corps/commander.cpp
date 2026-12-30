@@ -1,5 +1,6 @@
 #include "corps/commander.hpp"
 #include "corps/session_lifecycle.hpp"
+#include "protocol/protocol.hpp"
 #include "tui/delivery.hpp"
 #include "tui/screen.hpp"
 #include <algorithm>
@@ -126,6 +127,10 @@ void Corps::finish_wave() {
     meta_["active_units"] = Json::array();
     if (!opt_.headless) render_wave_totals(meta_.at("last_units"));
     refresh();
+}
+
+void Corps::render_progress() {
+    if (!is_headless()) render_units(active_units());
 }
 
 Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbound) {
@@ -516,6 +521,7 @@ int Corps::run() {
     SessionScreen screen(meta_, interactive_);
     if (interactive_) {
         terminal_.emplace(opt_.id);
+        terminal_->set_commands(slash_commands());
         terminal_->set_mentions(cfg_.paths.root, [this] {
             std::vector<std::string> peers;
             for (const auto& row : discover(cfg_.paths, true, /*reap=*/false))

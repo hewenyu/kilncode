@@ -1,10 +1,9 @@
 #include "swarm/wave_scheduler_internal.hpp"
-#include "corps/uds.hpp"
 #include "event/log.hpp"
 #include "harness/harness.hpp"
+#include "ipc/uds.hpp"
 #include "plugin/registry.hpp"
 #include "security/security.hpp"
-#include "tui/app_ui.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -595,7 +594,7 @@ Result WaveScheduler::spawn(const Json& args, const std::vector<std::string>& ca
             host_.assign_unit(row, route);
         }
         host_.refresh();
-        if (!host_.is_headless()) render_units(host_.active_units());
+        host_.render_progress();
         spawn_wave_jobs(ctx);
         drive_wave_loop(ctx);
     } catch (...) {

@@ -1,5 +1,5 @@
 #include "swarm/swarm_board_internal.hpp"
-#include "tools/dispatcher.hpp"
+#include "core/schema.hpp"
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -99,7 +99,7 @@ Json parse_units_input(const BoardOptions& opt, const Settings& cfg) {
         // Never allow per-task dispatch hints to override the user's configured executor route.
         task.erase("profile");
         task.erase("reasoning_level");
-        ToolDispatcher::validate(schema, task, "unit", true);
+        validate_json_schema(schema, task, "unit", true);
     }
     return raw_units;
 }
