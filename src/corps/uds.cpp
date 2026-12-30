@@ -189,9 +189,9 @@ Json discover(const Paths& paths, bool all, bool reap, size_t* omitted) {
               [](const Json& a, const Json& b) { return a.at("corps_id") < b.at("corps_id"); });
     return rows;
 }
-Json find_corps(const Paths& paths, const std::string& id, bool for_resume) {
+Json find_corps(const Paths& paths, const std::string& id, bool for_resume, bool reap) {
     check_id(id);
-    for (auto& row : discover(paths))
+    for (auto& row : discover(paths, true, reap))
         if (row.at("corps_id") == id) return row;
     if (for_resume) {
         // A failed initial snapshot can leave just the startup header(s). Rebuild
@@ -521,8 +521,12 @@ Server::Server(const fs::path& path) : listener_(new_socket()), path_(path) {
     nonblocking(listener_.get());
     unlink(path.c_str());
     address(listener_.get(), path, true);
-    if (chmod(path.c_str(), 0600) < 0 || listen(listener_.get(), 48) < 0)
+    if (chmod(path.c_str(), 0600) < 0 || listen(listener_.get(), 48) < 0) {
+        int err = errno;
+        unlink(path_.c_str());
+        errno = err;
         system_error("start corps control socket");
+    }
 }
 Server::~Server() { unlink(path_.c_str()); }
 

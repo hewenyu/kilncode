@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 
-from support import BIN, CLI, answer, call, outputs, profiles
+from support import BIN, CLI, KEY, answer, call, outputs, profiles
 
 
 class Collaboration(CLI):
@@ -1088,6 +1088,123 @@ class Collaboration(CLI):
         self.assertIn("Territory:", r2["d1"])
         self.assertIn("Territory:", r2["d2"])
         self.assertNotIn("Territory:", r2["d3"])
+
+    def test_urgent_mail_inbox_and_blackboard_scrub_secrets_and_control_checks(self):
+        # Covers F-20 (urgent stderr/SSE, /inbox, /board, sync_board scrubbing),
+        # F-28 (read-only corps_list/corps_inspect do not reap stale corps),
+        # F-57 (slash command trailing tokens & /abort <corps>), and F-60 (foreground shutdown msg).
+        rcv = self.window("rcv")
+        sock_path = self.rows("rcv")[0]["socket"]
+        sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sub.settimeout(5)
+        sub.connect(sock_path)
+        sub.sendall(b'{"op":"subscribe"}\n')
+        sub_file = sub.makefile("rb")
+        self.addCleanup(sub_file.close)
+        self.addCleanup(sub.close)
+        self.assertEqual(json.loads(sub_file.readline()).get("type"), "subscribed")
+
+        # F-60: foreground shutdown returns a clear message instead of "unknown control action".
+        err = self.cli("rpc", "rcv", json.dumps({"op": "control", "action": "shutdown"}), code=1).stderr
+        self.assertIn("background sessions", err)
+
+        # F-57: bare /abort and trailing tokens on control/info slash commands are rejected.
+        for bad_cmd, expect in (
+            ("/abort", "用法 /abort <代号>"),
+            ("/abort rcv extra", "用法 /abort <代号>"),
+            ("/corps extra", "用法 /corps"),
+            ("/board extra", "用法 /board"),
+            ("/status rcv extra", "用法 /status"),
+            ("/inbox extra", "用法 /inbox"),
+            ("/pause rcv extra", "用法 /pause"),
+            ("/resume rcv extra", "用法 /resume"),
+        ):
+            rcv.send(bad_cmd)
+            rcv.expect(expect)
+            rcv.expect("rcv ›")
+
+        # F-20: write raw secret directly into inbox & blackboard (simulating offline send).
+        space = Path(sock_path).parent.parent
+        with (space / "run" / "rcv.inbox.jsonl").open("a") as f:
+            f.write(json.dumps({
+                "id": "urg_f20", "ts_ms": 1, "from": "operator", "to": "rcv",
+                "sender_kind": "operator", "priority": "urgent", "kind": "note",
+                "content": f"urgent leak {KEY}",
+            }) + "\n")
+        with (space / "blackboard.jsonl").open("a") as f:
+            f.write(json.dumps({
+                "actor": "peer", "ts_ms": 1, "kind": "notice",
+                "content": f"board leak {KEY}",
+            }) + "\n")
+
+        # Urgent UDS event must be scrubbed.
+        urgent_evt = None
+        for _ in range(30):
+            evt = json.loads(sub_file.readline())
+            if evt.get("type") == "urgent":
+                urgent_evt = evt
+                break
+        self.assertIsNotNone(urgent_evt)
+        self.assertNotIn(KEY, json.dumps(urgent_evt))
+        self.assertIn("[REDACTED]", urgent_evt["payload"]["content"])
+
+        # /inbox and /board output must scrub secrets.
+        rcv.send("/inbox")
+        inbox_out = rcv.expect("urgent leak [REDACTED]")
+        rcv.expect("rcv ›")
+        self.assertNotIn(KEY, inbox_out)
+
+        rcv.send("/board")
+        board_out = rcv.expect("board leak [REDACTED]")
+        rcv.expect("rcv ›")
+        self.assertNotIn(KEY, board_out)
+
+        # sync_board context_note must scrub secrets.
+        self.sequence(answer(text="sync checked"))
+        rcv.send("check board sync")
+        rcv.expect("sync checked")
+        rcv.expect("rcv ›")
+        notes = [e["payload"]["text"] for e in self.events("rcv")
+                 if e["type"] == "context_note" and e["payload"].get("source") == "blackboard"]
+        self.assertTrue(notes)
+        self.assertNotIn(KEY, notes[-1])
+        self.assertIn("[REDACTED]", notes[-1])
+        rcv.exit()
+
+        # F-28: corps_list and corps_inspect must NOT reap crashed corps metadata/socket,
+        # while `kilncode status` still does.
+        reader = self.window("reader", "--mode", "auto")
+        stale = self.window("stale")
+        stale_meta = Path(self.rows("stale")[0]["socket"]).with_name("stale.meta.json")
+        stale_sock = stale_meta.with_name("stale.sock")
+        stale.p.kill()
+        stale.p.wait()
+        self.assertTrue(stale_sock.exists())
+        before_bytes = stale_meta.read_bytes()
+        self.assertTrue(json.loads(before_bytes)["online"])
+
+        self.sequence(
+            answer(call("corps_list", {"all": True}, "cl"),
+                   call("corps_inspect", {"corps_id": "stale"}, "ci")),
+            answer(text="read-only inspected"),
+        )
+        reader.send("inspect stale")
+        reader.expect("read-only inspected")
+        reader.expect("reader ›")
+        tool_out = outputs(self.api.requests[-1][2])
+        listed = json.loads(tool_out[0])
+        inspected = json.loads(tool_out[1])
+        stale_row = next(r for r in listed if r["corps_id"] == "stale")
+        self.assertFalse(stale_row["online"])
+        self.assertFalse(inspected["online"])
+        self.assertEqual(stale_meta.read_bytes(), before_bytes)
+        self.assertTrue(stale_sock.exists())
+        reader.exit()
+
+        # `kilncode status` still reaps stale corps.
+        reaped = self.rows("stale")[0]
+        self.assertFalse(reaped["online"])
+        self.assertFalse(stale_sock.exists())
 
 
 if __name__ == "__main__":

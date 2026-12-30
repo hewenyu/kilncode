@@ -85,6 +85,51 @@ class Resume(CLI):
         self.assertEqual("open", self.board("resume", *result["retry"])["state"])
         self.assertEqual([], self.api.requests)
 
+    def test_resume_honors_global_auto_and_validates_session_windows_and_moved_repo(self):
+        # F-05: board opened under full must not silently downgrade global permission_mode: auto on resume.
+        sid = self.closed("auto-upgrade")
+        auto_cfg = profiles(self.env["KILNCODE_BASE_URL"])
+        auto_cfg["corps_defaults"] = {"permission_mode": "auto"}
+        self.config(auto_cfg)
+        resumed = self.board("resume", sid)
+        self.assertEqual(resumed["permission_mode"], "auto")
+        self.board("close", sid)
+        # Explicit --mode full still overrides when requested.
+        self.assertEqual(self.board("resume", sid, "--mode", "full")["permission_mode"], "full")
+        self.config(self.routes)
+
+        # F-43: corrupt session_windows fail with a clear error instead of a raw JSON exception.
+        bad_sid = self.closed("bad-win")
+        meta_path = next(self.home.rglob(f"{bad_sid}.meta.json"))
+        orig = json.loads(meta_path.read_text())
+        pair_target = orig["routing"]["executor"]["target"]
+        for bad_windows, expect in (
+            (["not-an-object"], "invalid saved session_windows"),
+            ({"pair": "bad"}, "invalid saved session_windows"),
+            ({"pair": {"target": pair_target}}, "invalid saved context_limit"),
+            ({"pair": {"target": pair_target, "context_limit": 8192, "compact_ratio": "bad"}},
+             "invalid saved compact_ratio"),
+        ):
+            with self.subTest(bad_windows=bad_windows):
+                meta_path.write_text(json.dumps({**orig, "session_windows": bad_windows}))
+                err = self.cli("board", "resume", bad_sid, code=1).stderr
+                self.assertIn(expect, err)
+        meta_path.write_text(json.dumps(orig))
+
+        # F-27: resuming a board whose repo was moved/replaced fails cleanly without orphan locks.
+        other = self.base / "other-res"
+        other.mkdir()
+        moved_repo = self.base / "moved-res"
+        moved_repo.mkdir()
+        moved_sid = self.board("open", "--repo", str(moved_repo))["session_id"]
+        self.board("close", moved_sid)
+        moved_repo.rename(self.base / "relocated-res")
+        moved_repo.symlink_to(other, target_is_directory=True)
+        err = self.cli("board", "resume", moved_sid, code=1).stderr
+        self.assertIn("project directory moved or changed", err)
+        other_locks = list(self.home.rglob(f"{moved_sid}.lock"))
+        self.assertEqual(len(other_locks), 1)  # Only original workspace lock, never in other.
+
 
 if __name__ == "__main__":
     unittest.main()

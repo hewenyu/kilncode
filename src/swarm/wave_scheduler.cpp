@@ -23,6 +23,7 @@ namespace kilncode {
 namespace {
 constexpr size_t kMaxWorkerGroups = 64;
 constexpr size_t kMaxWorkerOutBuf = 1024 * 1024;
+constexpr size_t kMaxRowChanges = 200;
 constexpr auto kWorkerOutStallTimeout = std::chrono::seconds(10);
 
 void wipe_string(std::string& s) {
@@ -51,83 +52,6 @@ void wipe_json_secrets(Json& value) {
 
 void signal_group(pid_t pid, int sig) {
     if (kill(-pid, sig) < 0 && errno == ESRCH) kill(pid, sig);
-}
-
-struct ProcInfo {
-    pid_t ppid = 0;
-    pid_t pgid = 0;
-    uint64_t start_us = 0;
-    bool zombie = false;
-};
-
-bool read_proc_info(pid_t pid, ProcInfo& out) {
-    if (pid <= 0) return false;
-#ifdef __APPLE__
-    proc_bsdinfo info{};
-    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
-        out.ppid = static_cast<pid_t>(info.pbi_ppid);
-        out.pgid = static_cast<pid_t>(info.pbi_pgid);
-        out.start_us = static_cast<uint64_t>(info.pbi_start_tvsec) * 1000000ULL +
-                       static_cast<uint64_t>(info.pbi_start_tvusec);
-#ifdef SZOMB
-        out.zombie = (info.pbi_status == SZOMB);
-#else
-        out.zombie = false;
-#endif
-        return true;
-    }
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-    kinfo_proc kp{};
-    size_t len = sizeof(kp);
-    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == 0 && len == sizeof(kp)) {
-        out.ppid = kp.kp_eproc.e_ppid;
-        out.pgid = kp.kp_eproc.e_pgid;
-        out.start_us = static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_sec) * 1000000ULL +
-                       static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_usec);
-#ifdef SZOMB
-        out.zombie = (kp.kp_proc.p_stat == SZOMB);
-#else
-        out.zombie = false;
-#endif
-        return true;
-    }
-    return false;
-#elif defined(__linux__)
-    std::string path = "/proc/" + std::to_string(pid) + "/stat";
-    Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC));
-    if (!fd) return false;
-    char buf[4096];
-    ssize_t n = read(fd.get(), buf, sizeof(buf) - 1);
-    if (n <= 0) return false;
-    buf[n] = '\0';
-    std::string_view sv(buf, static_cast<size_t>(n));
-    auto rparen = sv.rfind(')');
-    if (rparen == std::string_view::npos || rparen + 2 >= sv.size()) return false;
-    std::string_view rest = sv.substr(rparen + 2);
-    std::vector<std::string_view> fields;
-    size_t pos = 0;
-    while (pos < rest.size() && fields.size() < 20) {
-        while (pos < rest.size() && rest[pos] == ' ') ++pos;
-        if (pos >= rest.size()) break;
-        size_t end = rest.find(' ', pos);
-        if (end == std::string_view::npos) end = rest.size();
-        fields.push_back(rest.substr(pos, end - pos));
-        pos = end;
-    }
-    if (fields.size() < 20) return false;
-    try {
-        out.zombie = (fields[0] == "Z" || fields[0] == "X");
-        out.ppid = static_cast<pid_t>(std::stoll(std::string(fields[1])));
-        out.pgid = static_cast<pid_t>(std::stoll(std::string(fields[2])));
-        out.start_us = std::stoull(std::string(fields[19]));
-        return true;
-    } catch (...) {
-        return false;
-    }
-#else
-    (void)out;
-    return false;
-#endif
 }
 
 // Use the same snapshot for PGID and parentage. A short-lived shell may be
@@ -199,12 +123,22 @@ bool is_string_array(const Json& arr) {
     return true;
 }
 
+bool allowed_worker_status(std::string_view status) {
+    return status == "idle" || status == "thinking" || status == "tool_running" ||
+           status == "auditing" || status == "awaiting_approval" || status == "running" ||
+           status == "paused" || status == "halted";
+}
+
 // Repeated state updates (approval, mutations) belong to the same invocation.
 // Only a result or worker exit closes it. Never copy arguments or output here.
 void start_tool(Json& row, const Json& state) {
     if (!state.contains("tool") || !row.value("tool", "").empty()) return;
-    auto name = state.at("tool").get<std::string>();
-    auto path = state.value("path", "");
+    if (!state.at("tool").is_string()) return;
+    auto name = one_line(state.at("tool").get<std::string>(), 64);
+    if (name.empty()) return;
+    std::string path;
+    if (state.contains("path") && state.at("path").is_string())
+        path = one_line(state.at("path").get<std::string>(), 256);
     row["tool"] = name;
     if (!path.empty()) row["path"] = path;
     auto& recent = row["recent_tools"];
@@ -258,6 +192,76 @@ bool write_bootstrap(Fd& link, const std::string& payload, const Pump& pump,
     return sent == payload.size();
 }
 } // namespace
+
+bool read_proc_info(pid_t pid, ProcInfo& out) {
+    if (pid <= 0) return false;
+#ifdef __APPLE__
+    proc_bsdinfo info{};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
+        out.ppid = static_cast<pid_t>(info.pbi_ppid);
+        out.pgid = static_cast<pid_t>(info.pbi_pgid);
+        out.start_us = static_cast<uint64_t>(info.pbi_start_tvsec) * 1000000ULL +
+                       static_cast<uint64_t>(info.pbi_start_tvusec);
+#ifdef SZOMB
+        out.zombie = (info.pbi_status == SZOMB);
+#else
+        out.zombie = false;
+#endif
+        return true;
+    }
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    kinfo_proc kp{};
+    size_t len = sizeof(kp);
+    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == 0 && len == sizeof(kp)) {
+        out.ppid = kp.kp_eproc.e_ppid;
+        out.pgid = kp.kp_eproc.e_pgid;
+        out.start_us = static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_sec) * 1000000ULL +
+                       static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_usec);
+#ifdef SZOMB
+        out.zombie = (kp.kp_proc.p_stat == SZOMB);
+#else
+        out.zombie = false;
+#endif
+        return true;
+    }
+    return false;
+#elif defined(__linux__)
+    std::string path = "/proc/" + std::to_string(pid) + "/stat";
+    Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!fd) return false;
+    char buf[4096];
+    ssize_t n = read(fd.get(), buf, sizeof(buf) - 1);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    std::string_view sv(buf, static_cast<size_t>(n));
+    auto rparen = sv.rfind(')');
+    if (rparen == std::string_view::npos || rparen + 2 >= sv.size()) return false;
+    std::string_view rest = sv.substr(rparen + 2);
+    std::vector<std::string_view> fields;
+    size_t pos = 0;
+    while (pos < rest.size() && fields.size() < 20) {
+        while (pos < rest.size() && rest[pos] == ' ') ++pos;
+        if (pos >= rest.size()) break;
+        size_t end = rest.find(' ', pos);
+        if (end == std::string_view::npos) end = rest.size();
+        fields.push_back(rest.substr(pos, end - pos));
+        pos = end;
+    }
+    if (fields.size() < 20) return false;
+    try {
+        out.zombie = (fields[0] == "Z" || fields[0] == "X");
+        out.ppid = static_cast<pid_t>(std::stoll(std::string(fields[1])));
+        out.pgid = static_cast<pid_t>(std::stoll(std::string(fields[2])));
+        out.start_us = std::stoull(std::string(fields[19]));
+        return true;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)out;
+    return false;
+#endif
+}
 
 struct WaveScheduler::Job {
     Unit unit;
@@ -513,7 +517,6 @@ bool WaveScheduler::validate_wave_units(const Json& args, WaveContext& ctx, Resu
             if (ctx_text.size() > 65536) throw Error("execution context exceeds 64 KiB");
             unit.task += "\nRelevant context:\n" + ctx_text;
         }
-        if (unit.task.size() > 128 * 1024) throw Error("execution brief exceeds 128 KiB");
         if (task.contains("preset")) {
             auto preset = plugins.find(task.at("preset"), "preset");
             if (!preset) throw Error("unknown executor preset");
@@ -644,6 +647,8 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                     !event.contains("context_tokens") ||
                     !event.at("context_tokens").is_number_integer())
                     throw Error("invalid unit_state frame");
+                const auto st = event.at("status").get<std::string>();
+                if (!allowed_worker_status(st)) throw Error("invalid unit_state status");
                 if (event.contains("actor") &&
                     (!event.at("actor").is_string() ||
                      event.at("actor").get<std::string>() != job.unit.actor))
@@ -656,7 +661,7 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                     host_.start_unit(row, with_effort(model, job.unit.effort));
                 }
                 if (cleanup) continue;
-                row["status"] = event.at("status");
+                row["status"] = st;
                 row["context_tokens"] = event.at("context_tokens");
                 start_tool(row, event);
             } else if (type == "tool_result") {
@@ -690,8 +695,15 @@ void WaveScheduler::consume_job_frames(Job& job, Json& row, std::set<std::string
                     !event.at("payload").contains("path") ||
                     !event.at("payload").at("path").is_string())
                     throw Error("invalid file_mutation payload");
-                auto file = event.at("payload").at("path").get<std::string>();
-                row["changes"].push_back(file);
+                auto file = one_line(event.at("payload").at("path").get<std::string>(), 1024);
+                auto& row_changes = row["changes"];
+                if (!row_changes.is_array()) row_changes = Json::array();
+                if (std::find(row_changes.begin(), row_changes.end(), file) == row_changes.end()) {
+                    if (row_changes.size() < kMaxRowChanges)
+                        row_changes.push_back(std::move(file));
+                    else
+                        row["changes_omitted"] = row.value("changes_omitted", size_t{}) + 1;
+                }
             } else if (type == "subagent_result") {
                 if (job.has_result) throw Error("duplicate subagent_result");
                 if (!event.contains("payload") || !event.at("payload").is_object())
@@ -916,9 +928,11 @@ void WaveScheduler::cleanup_wave_dir(const WaveContext& ctx) {
 
 void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
     for (size_t i = 0; i < ctx.jobs.size(); ++i) {
-        try {
-            consume_job_frames(ctx.jobs[i], host_.active_units()[i], ctx.seen_approvals, true);
-        } catch (...) {
+        if (i < host_.active_units().size()) {
+            try {
+                consume_job_frames(ctx.jobs[i], host_.active_units()[i], ctx.seen_approvals, true);
+            } catch (...) {
+            }
         }
         ctx.jobs[i].cancel("cancelled");
     }
@@ -928,17 +942,21 @@ void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
             for (;;) {
                 auto done = waitpid(job.pid, nullptr, WNOHANG);
                 if (done == job.pid || (done < 0 && errno != EINTR)) break;
-                try {
-                    consume_job_frames(job, host_.active_units()[i], ctx.seen_approvals, true);
-                } catch (...) {
+                if (i < host_.active_units().size()) {
+                    try {
+                        consume_job_frames(job, host_.active_units()[i], ctx.seen_approvals, true);
+                    } catch (...) {
+                    }
                 }
                 job.check_timeout();
                 poll(nullptr, 0, 20);
             }
             job.pid = -1;
-            try {
-                consume_job_frames(job, host_.active_units()[i], ctx.seen_approvals, true);
-            } catch (...) {
+            if (i < host_.active_units().size()) {
+                try {
+                    consume_job_frames(job, host_.active_units()[i], ctx.seen_approvals, true);
+                } catch (...) {
+                }
             }
         }
         job.out_buf.clear();
@@ -947,18 +965,20 @@ void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
             host_.close_pending(job.unit.actor);
         } catch (...) {
         }
-        try {
-            // An exception between launches leaves some assignments without
-            // a process. Settle those too, without duplicating closed members.
-            auto& row = host_.active_units().at(i);
-            if (row.contains("summary")) continue;
-            finish_tool(row, host_.cancelled() ? "interrupted" : "error");
-            Json report = {{"ok", false}, {"process_ok", false}, {"interrupted", host_.cancelled()},
-                           {"summary", job.stop_reason}, {"changes", row.at("changes")},
-                           {"risks", {"incomplete dispatch"}}};
-            const auto& model = host_.settings().profiles.at(job.unit.profile);
-            host_.complete_unit(row, report, with_effort(model, job.unit.effort));
-        } catch (...) {
+        if (i < host_.active_units().size()) {
+            try {
+                // An exception between launches leaves some assignments without
+                // a process. Settle those too, without duplicating closed members.
+                auto& row = host_.active_units().at(i);
+                if (row.contains("summary")) continue;
+                finish_tool(row, host_.cancelled() ? "interrupted" : "error");
+                Json report = {{"ok", false}, {"process_ok", false}, {"interrupted", host_.cancelled()},
+                               {"summary", job.stop_reason}, {"changes", row.at("changes")},
+                               {"risks", {"incomplete dispatch"}}};
+                const auto& model = host_.settings().profiles.at(job.unit.profile);
+                host_.complete_unit(row, report, with_effort(model, job.unit.effort));
+            } catch (...) {
+            }
         }
     }
     try {
@@ -968,6 +988,23 @@ void WaveScheduler::cleanup_aborted_wave(WaveContext& ctx) {
 }
 
 Result WaveScheduler::finalize_wave_report(WaveContext& ctx) {
+    struct WaveDirCleanup {
+        WaveScheduler& self;
+        const WaveContext& ctx;
+        bool done = false;
+        void run() {
+            if (done) return;
+            done = true;
+            self.cleanup_wave_dir(ctx);
+        }
+        ~WaveDirCleanup() {
+            try {
+                run();
+            } catch (...) {
+            }
+        }
+    } cleanup{*this, ctx};
+
     Json report = {{"wave", ctx.wave}, {"reports", Json::array()}, {"messages", Json::array()}};
     bool ok = true;
     for (auto& job : ctx.jobs) {
@@ -976,14 +1013,20 @@ Result WaveScheduler::finalize_wave_report(WaveContext& ctx) {
             job.result["summary"] = clip(job.result.value("summary", ""), 10240 / ctx.jobs.size());
         report["reports"].push_back(job.result);
     }
-    for (auto& message : lines(ctx.dir / "leader.inbox.jsonl")) {
-        if (dump(report).size() + dump(message).size() < output_limit - 200)
-            report["messages"].push_back(message);
-        else
-            report["messages_omitted"] = report.value("messages_omitted", 0) + 1;
+    try {
+        for (auto& message : lines(ctx.dir / "leader.inbox.jsonl")) {
+            if (dump(report).size() + dump(message).size() < output_limit - 200)
+                report["messages"].push_back(message);
+            else
+                report["messages_omitted"] = report.value("messages_omitted", 0) + 1;
+        }
+    } catch (const std::exception& e) {
+        report["messages_omitted"] = report.value("messages_omitted", 0) + 1;
+        std::cerr << "  波次信箱读取失败  "
+                  << printable(host_.settings().clean(e.what())) << "\n";
     }
     auto encoded = encode_wave_report(report);
-    cleanup_wave_dir(ctx);
+    cleanup.run();
     // Do not throw Cancelled after cleanup_wave_dir() has already removed leader.inbox.jsonl;
     // Corps::turn checks cancellation right after committing this tool_result.
     try {
@@ -1004,40 +1047,53 @@ Result WaveScheduler::spawn(const Json& args, const std::vector<std::string>& ca
         std::error_code ec;
         fs::remove_all(ctx.dir, ec);
     }
+    bool wave_begun = false;
+    struct PreBeginDirGuard {
+        const fs::path& dir;
+        bool& wave_begun;
+        ~PreBeginDirGuard() {
+            if (!wave_begun) {
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        }
+    } dir_guard{ctx.dir, wave_begun};
+
     private_dir(ctx.dir);
     private_dir(cfg.paths.sessions / (actor + ".sub"));
     host_.begin_wave();
-    for (size_t i = 0; i < ctx.jobs.size(); ++i) {
-        auto& job = ctx.jobs[i];
-        const auto& call_id = call_ids.at(call_ids.size() == 1 ? 0 : i);
-        auto& u = job.unit;
-        u.peers = ctx.mailboxes;
-        auto route = with_effort(cfg.profiles.at(u.profile), u.effort);
-        Json row = {{"actor", u.actor},
-                    {"call_id", call_id},
-                    {"wave_index", host_.wave()},
-                    {"wave_size", ctx.jobs.size()},
-                    {"turn_id", u.turn_id},
-                    {"route_source", "user_executor"},
-                    {"started", false},
-                    {"name", cfg.clean(u.name)},
-                    {"task", job.brief},
-                    {"files", u.files},
-                    {"changes", Json::array()},
-                    {"profile", route.name},
-                    {"model", route.model},
-                    {"provider", route.provider},
-                    {"reasoning_level", route.level()},
-                    {"protocol", route.origin()},
-                    {"status", "assigned"},
-                    {"max_turns", job.steps},
-                    {"timeout_sec", u.timeout}};
-        cfg.scrub(row.at("files"));
-        host_.assign_unit(row, route);
-    }
-    host_.refresh();
-    if (!host_.is_headless()) render_units(host_.active_units());
+    wave_begun = true;
     try {
+        for (size_t i = 0; i < ctx.jobs.size(); ++i) {
+            auto& job = ctx.jobs[i];
+            const auto& call_id = call_ids.at(call_ids.size() == 1 ? 0 : i);
+            auto& u = job.unit;
+            u.peers = ctx.mailboxes;
+            auto route = with_effort(cfg.profiles.at(u.profile), u.effort);
+            Json row = {{"actor", u.actor},
+                        {"call_id", call_id},
+                        {"wave_index", host_.wave()},
+                        {"wave_size", ctx.jobs.size()},
+                        {"turn_id", u.turn_id},
+                        {"route_source", "user_executor"},
+                        {"started", false},
+                        {"name", cfg.clean(u.name)},
+                        {"task", job.brief},
+                        {"files", u.files},
+                        {"changes", Json::array()},
+                        {"profile", route.name},
+                        {"model", route.model},
+                        {"provider", route.provider},
+                        {"reasoning_level", route.level()},
+                        {"protocol", route.origin()},
+                        {"status", "assigned"},
+                        {"max_turns", job.steps},
+                        {"timeout_sec", u.timeout}};
+            cfg.scrub(row.at("files"));
+            host_.assign_unit(row, route);
+        }
+        host_.refresh();
+        if (!host_.is_headless()) render_units(host_.active_units());
         spawn_wave_jobs(ctx);
         drive_wave_loop(ctx);
     } catch (...) {

@@ -14,7 +14,7 @@ struct RpcRejected : Error {
 enum class FrameStatus { Frame, WouldBlock, Eof, TooLarge };
 
 Json discover(const Paths& paths, bool all = true, bool reap = true, size_t* omitted = nullptr);
-Json find_corps(const Paths& paths, const std::string& id, bool for_resume = false);
+Json find_corps(const Paths& paths, const std::string& id, bool for_resume = false, bool reap = true);
 bool operator_message(const Json& message);
 std::string enqueue(const fs::path& run, const std::string& to, const Json& message);
 Json notify_peer(const Paths& paths, const std::string& to, const Json& message, const Pump& pump);

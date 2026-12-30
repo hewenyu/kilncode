@@ -94,7 +94,6 @@ class Corps : public WaveHost {
     uint64_t wave() const override { return wave_; }
     WaveOutcome outcome() const { return outcome_; }
     bool cancelled() const override { return interrupted || terminating || paused_ || stop_; }
-    bool interactive() const { return interactive_; }
     bool paused() const override { return paused_; }
     fs::path wave_parent_dir() const override { return cfg_.paths.run; }
     fs::path policy_dir() const override { return cfg_.paths.run; }

@@ -57,7 +57,7 @@ void Corps::emit(const Json& event) {
     if (unit_.active()) {
         auto type = event.value("type", "");
         if (type == "model_request" || type == "session_meta" || type == "assistant_output" ||
-            type == "user_input")
+            type == "user_input" || type == "approval_resolved")
             return;
         write_all_bounded(unit_.channel, dump(event) + "\n", 10000, true);
     } else if (server_) {
@@ -231,7 +231,8 @@ Json Corps::control(const Json& req) {
             } else {
                 throw Error("no active task");
             }
-        } else if (action == "shutdown" && opt_.headless) {
+        } else if (action == "shutdown") {
+            if (!opt_.headless) throw Error("shutdown is only available for background sessions");
             stop_ = true;
             interrupted = 1;
         } else
@@ -1164,22 +1165,38 @@ bool Corps::command(const std::string& line) {
         auto arg = next_word(input);
         if ((!arg.empty() && arg != "--all") || !next_word(input).empty())
             throw Error("用法 /boards [--all]");
-        auto raw_rows = discover_swarms(cfg_.paths, arg == "--all", /*reap=*/false);
-        if (raw_rows.empty()) {
-            std::cout << "没有无指挥官蜂群看板。\n";
-        } else {
-            for (const auto& row : raw_rows)
-                print_board_line(sanitize_swarm_public(row, &cfg_, 5, /*include_pending_ids=*/false));
+        size_t omitted = 0;
+        auto raw_rows = discover_swarms(cfg_.paths, arg == "--all", /*reap=*/false, &omitted);
+        size_t shown = 0;
+        for (const auto& row : raw_rows) {
+            try {
+                print_board_line(
+                    sanitize_swarm_public(row, &cfg_, 5, /*include_pending_ids=*/false));
+                ++shown;
+            } catch (const Json::exception&) {
+                ++omitted;
+            }
         }
+        if (!shown) std::cout << "没有无指挥官蜂群看板。\n";
+        if (omitted)
+            std::cerr << "  已跳过 " << omitted << " 条损坏的蜂群看板记录。\n";
     } else if (cmd == "/corps" || cmd == "/board") {
-        if (cmd == "/corps") show_status(discover(cfg_.paths, next_word(input) == "--all"), false);
+        if (cmd == "/corps") {
+            auto arg = next_word(input);
+            if ((!arg.empty() && arg != "--all") || !next_word(input).empty())
+                throw Error("用法 /corps [--all]");
+            show_status(discover(cfg_.paths, arg == "--all"), false);
+        } else if (!next_word(input).empty()) {
+            throw Error("用法 /board");
+        }
         auto board = lines(cfg_.paths.space / "blackboard.jsonl");
         if (board.size() > 8) board.erase(board.begin(), board.end() - 8);
         for (auto& entry : board)
-            std::cout << "  @" << printable(entry.value("actor", "")) << "  "
-                      << printable(one_line(entry.value("content", ""), 300)) << "\n";
+            std::cout << "  @" << printable(cfg_.clean(entry.value("actor", ""))) << "  "
+                      << printable(one_line(cfg_.clean(entry.value("content", "")), 300)) << "\n";
     } else if (cmd == "/status") {
         auto id = next_word(input);
+        if (!next_word(input).empty()) throw Error("用法 /status [代号]");
         show_status(Json::array({id.empty() ? meta_ : find_corps(cfg_.paths, id)}), false);
     } else if (cmd == "/post") {
         post_board(rest_line(input));
@@ -1204,11 +1221,15 @@ bool Corps::command(const std::string& line) {
         std::cerr << "  → @" << printable(to)
                   << (result.at("online") == true ? " 已送达" : " 离线，已排队") << "\n";
     } else if (cmd == "/inbox") {
+        if (!next_word(input).empty()) throw Error("用法 /inbox");
         for (auto& e : lines(cfg_.paths.run / (opt_.id + ".inbox.jsonl")))
-            std::cerr << "  @" << printable(e.value("from", "")) << "  "
-                      << printable(e.value("content", "")) << "\n";
+            std::cerr << "  @" << printable(cfg_.clean(e.value("from", ""))) << "  "
+                      << printable(cfg_.clean(e.value("content", ""))) << "\n";
     } else if (cmd == "/pause" || cmd == "/resume" || cmd == "/abort") {
         auto to = next_word(input);
+        if (!next_word(input).empty())
+            throw Error(cmd == "/abort" ? "用法 /abort <代号>" : ("用法 " + cmd + " [代号]"));
+        if (cmd == "/abort" && to.empty()) throw Error("用法 /abort <代号>");
         Json req = {{"op", "control"}, {"action", cmd == "/abort" ? "abort_tool" : cmd.substr(1)}};
         auto result = to.empty() || to == opt_.id
                           ? control(req)

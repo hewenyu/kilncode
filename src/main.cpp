@@ -124,7 +124,7 @@ int cli(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (!literal && arg.starts_with('-') && arg != "--" && !flags.insert(arg).second &&
-            arg != "--unit" && arg != "--repo")
+            arg != "--unit" && arg != "--repo" && arg != "-c" && arg != "--config")
             duplicate = arg;
         auto value = [&]() -> std::string {
             std::string_view next = ++i < argc ? argv[i] : "";
@@ -236,6 +236,9 @@ int cli(int argc, char** argv) {
         } else if (arg == "--keep-open") {
             bopt.keep_open = true;
             board_flag_used = true;
+        } else if (arg == "--show") {
+            bopt.show = true;
+            board_flag_used = true;
         } else if (arg == "--approval-timeout") {
             bopt.approval_timeout = number(value(), 1, 3600);
             board_flag_used = true;
@@ -255,7 +258,7 @@ int cli(int argc, char** argv) {
     auto cmd = opt.command;
     const bool run_cmd = cmd.empty() || cmd == "run" || cmd == "swarm" || cmd == "resume";
     const bool board_cmd = cmd == "board";
-    if ((board_cmd || cmd == "clean") && !duplicate.empty()) throw Error("duplicate option: " + duplicate);
+    if (!duplicate.empty()) throw Error("duplicate option: " + duplicate);
     if (literal && a.empty()) throw Error("expected a task or argument after --");
     if ((cmd == "run" || cmd.empty()) && !opt.headless &&
         (a.empty() ? cmd == "run" && isatty(STDIN_FILENO) : trim(join(a)).empty()))
@@ -275,7 +278,7 @@ int cli(int argc, char** argv) {
     opt.clean_all = cmd == "clean" && all;
     if (urgent && cmd != "send") throw Error("--urgent requires send");
     if (port_set && cmd != "ui" && cmd != "overview") throw Error("--port requires ui or overview");
-    if (opt.headless && !run_cmd) throw Error("--headless requires run, swarm, or resume");
+    if (opt.headless && (!run_cmd || cmd == "swarm")) throw Error("--headless requires run or resume");
     if (steps_set && !run_cmd) throw Error("--max-steps requires run, swarm, or resume");
     if (slots && !run_cmd && !board_cmd)
         throw Error("--max-concurrent-units requires run, swarm, resume, or board");

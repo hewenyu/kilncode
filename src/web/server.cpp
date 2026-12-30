@@ -152,7 +152,7 @@ struct DiscoveryCache {
                 return rows;
             }
         }
-        auto fresh = discover(paths);
+        auto fresh = discover(paths, true, /*reap=*/false);
         auto now = Clock::now();
         std::lock_guard lock(mu);
         rows = std::move(fresh);
@@ -339,7 +339,8 @@ int web(Settings cfg, Options options, const fs::path& program) {
     };
     server.Get("/api/corps", [&](const Req&, Res& res) {
         try {
-            scrubbed_reply(res, {{"root", cfg.paths.root.string()}, {"corps", discover(cfg.paths)}});
+            scrubbed_reply(res, {{"root", cfg.paths.root.string()},
+                                 {"corps", discover(cfg.paths, true, /*reap=*/false)}});
         } catch (const std::exception& e) {
             reply(res, {{"error", cfg.clean(e.what())}}, 409);
         }

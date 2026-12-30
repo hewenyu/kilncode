@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
@@ -21,6 +22,28 @@ namespace {
 
 constexpr int kDefaultApprovalTimeoutSec = 60;
 constexpr size_t kMaxStoredReports = 200;
+constexpr size_t kMaxStoredChanges = 500;
+constexpr size_t kMaxRowChanges = 200;
+
+uint64_t meta_start_us(const Json& obj) {
+    if (!obj.is_object() || !obj.contains("pid_start_us")) return 0;
+    const auto& v = obj.at("pid_start_us");
+    if (v.is_number_unsigned()) return v.get<uint64_t>();
+    if (v.is_number_integer() && v.get<int64_t>() > 0)
+        return static_cast<uint64_t>(v.get<int64_t>());
+    return 0;
+}
+
+bool matches_board_process(pid_t pid, uint64_t expected_start_us) {
+    if (pid <= 0 || pid == getpid()) return false;
+    ProcInfo info{};
+    if (expected_start_us > 0) {
+        if (!read_proc_info(pid, info) || info.zombie) return false;
+        return info.start_us == expected_start_us;
+    }
+    if (read_proc_info(pid, info) && info.zombie) return false;
+    return true;
+}
 
 bool constant_time_eq(std::string_view a, std::string_view b) {
     if (a.size() != b.size() || a.empty()) return false;
@@ -48,19 +71,33 @@ bool board_alive(Json& row, const fs::path& swarms_dir, bool reap) {
     const auto pid = row.value("pid", 0);
     if (!row.value("online", false) && pid <= 0) return false;
     const auto lock_path = swarms_dir / (sid + ".lock");
+    auto pid_running = [&] { return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM); };
     if (!reap) {
         Fd fd(open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
         if (!fd) return false;
+        struct stat st{};
+        if (fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode)) return false;
         if (flock(fd.get(), LOCK_SH | LOCK_NB) == 0) return false;
-        return (errno == EWOULDBLOCK || errno == EAGAIN) && pid > 0 &&
-               (kill(pid, 0) == 0 || errno == EPERM);
+        return (errno == EWOULDBLOCK || errno == EAGAIN) && pid_running();
     }
-    auto shared = lock_file(lock_path, LOCK_SH | LOCK_NB);
-    if (!shared && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
+    struct stat st{};
+    if (lstat(lock_path.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) return pid_running();
+    Fd shared;
+    try {
+        shared = lock_file(lock_path, LOCK_SH | LOCK_NB);
+    } catch (const std::exception&) {
+        return pid_running();
+    }
+    if (!shared && pid_running()) return true;
     if (shared && row.value("online", false)) {
         shared = Fd();
-        auto owned = lock_file(lock_path, LOCK_EX | LOCK_NB);
-        if (!owned && pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)) return true;
+        Fd owned;
+        try {
+            owned = lock_file(lock_path, LOCK_EX | LOCK_NB);
+        } catch (const std::exception&) {
+            return pid_running();
+        }
+        if (!owned && pid_running()) return true;
         if (!owned) return false;
         const auto file = swarms_dir / (sid + ".meta.json");
         auto latest = load_json(file);
@@ -70,6 +107,7 @@ bool board_alive(Json& row, const fs::path& swarms_dir, bool reap) {
             latest["updated_ms"] = now_ms();
             latest["online"] = false;
             latest["pid"] = 0;
+            latest.erase("pid_start_us");
             latest["pending_approvals"] = Json::array();
             latest["active_units"] = Json::array();
             if (latest.value("board_state", "") == "running") {
@@ -130,17 +168,27 @@ void restore_saved_executor(Settings& cfg, const Json& saved, const std::string&
             }
         }
     }
-    if (saved.contains("session_windows") && saved.at("session_windows").is_object()) {
-        for (const auto& [name, w] : saved.at("session_windows").items()) {
+    if (saved.contains("session_windows") && !saved.at("session_windows").is_null()) {
+        const auto& windows = saved.at("session_windows");
+        if (!windows.is_object()) throw Error("invalid saved session_windows");
+        for (const auto& [name, w] : windows.items()) {
+            if (!w.is_object() || !w.contains("target") || !w.at("target").is_string())
+                throw Error("invalid saved session_windows");
             auto found = cfg.profiles.find(name);
-            if (found == cfg.profiles.end() || !w.is_object() ||
-                w.value("target", "") != found->second.target_id())
+            if (found == cfg.profiles.end() ||
+                w.at("target").get<std::string>() != found->second.target_id())
                 continue;
-            const auto& limit = w.at("context_limit");
-            if (!limit.is_number_integer() || limit < 64 || limit > 16000000)
+            if (!w.contains("context_limit") || !w.at("context_limit").is_number_integer())
                 throw Error("invalid saved context_limit");
-            cfg.set_context(name, limit.get<uint32_t>(), w.at("compact_ratio").get<double>(),
-                            false);
+            const auto limit = w.at("context_limit").get<int64_t>();
+            if (limit < 64 || limit > 16000000)
+                throw Error("invalid saved context_limit");
+            if (!w.contains("compact_ratio") || !w.at("compact_ratio").is_number())
+                throw Error("invalid saved compact_ratio");
+            const double ratio = w.at("compact_ratio").get<double>();
+            if (!std::isfinite(ratio) || ratio <= 0 || ratio > 1)
+                throw Error("invalid saved compact_ratio");
+            cfg.set_context(name, static_cast<uint32_t>(limit), ratio, false);
         }
     }
     if (!cli_executor.empty() || !cli_executor_effort.empty()) {
@@ -261,11 +309,18 @@ std::set<uint64_t> reconcile_board_workers(Json& meta, Log& log, const Settings&
                                            const ModelProfile& used) {
     std::map<std::string, Json> pending;
     std::set<uint64_t> waves;
-    auto changes = meta.value("changes", std::set<std::string>{});
+    std::set<std::string> all_changes;
+    if (meta.contains("changes") && meta.at("changes").is_array()) {
+        for (const auto& c : meta.at("changes"))
+            if (c.is_string()) all_changes.insert(c.get<std::string>());
+    }
+    size_t prev_changes_count = 0;
+    if (meta.contains("changes_count") && meta.at("changes_count").is_number_unsigned())
+        prev_changes_count = meta.at("changes_count").get<size_t>();
     Json reports = Json::array();
     auto record = [&](const Json& result) {
         for (const auto& path : result.value("changes", Json::array()))
-            if (path.is_string()) changes.insert(path.get<std::string>());
+            if (path.is_string()) all_changes.insert(path.get<std::string>());
         reports.push_back(compact_report(result, cfg));
         if (reports.size() > kMaxStoredReports) reports.erase(reports.begin());
     };
@@ -314,7 +369,13 @@ std::set<uint64_t> reconcile_board_workers(Json& meta, Log& log, const Settings&
     }
     meta["wave"] = std::max(meta.value("wave", uint64_t{}), *waves.rbegin());
     meta["reports"] = std::move(reports);
-    meta["changes"] = changes;
+    Json stored_changes = Json::array();
+    for (const auto& path : all_changes) {
+        if (stored_changes.size() >= kMaxStoredChanges) break;
+        stored_changes.push_back(path);
+    }
+    meta["changes"] = std::move(stored_changes);
+    meta["changes_count"] = std::max(prev_changes_count, all_changes.size());
     return waves;
 }
 
@@ -386,6 +447,8 @@ class SwarmBoardRunner final : public WaveHost {
     int approval_timeout_sec_;
     Json meta_;
     std::set<std::string> changes_;
+    std::set<std::string> overflow_changes_;
+    size_t changes_count_ = 0;
     std::unique_ptr<Log> log_;
     std::unique_ptr<Server> server_;
     Harness files_;
@@ -422,11 +485,44 @@ class SwarmBoardRunner final : public WaveHost {
         }
     }
 
+    void record_change(const std::string& path) {
+        if (path.empty() || changes_.contains(path)) return;
+        if (changes_.size() < kMaxStoredChanges) {
+            changes_.insert(path);
+            ++changes_count_;
+            if (changes_count_ < changes_.size()) changes_count_ = changes_.size();
+            return;
+        }
+        if (overflow_changes_.insert(path).second) ++changes_count_;
+    }
+
     Json control(const Json& req) {
         const auto op = req.at("op").get<std::string>();
         if (req.contains("target_session_id") && req.at("target_session_id") != session_id_)
             throw Error("session changed: " + session_id_);
         if (op == "snapshot") return sanitize_swarm_public(meta_, &cfg_, 20, true);
+        if (op == "approval_detail") {
+            const auto id = req.at("approval_id").get<std::string>();
+            auto detail = approvals_.pending_detail(id);
+            if (!detail) throw Error("approval is already resolved or unknown");
+            Json out = {{"approval_id", detail->value("approval_id", id)},
+                        {"actor", detail->value("actor", "")},
+                        {"tool_name", cfg_.clean(detail->value("tool_name", ""))},
+                        {"target_path", one_line(cfg_.clean(detail->value("target_path", "")), 1024)},
+                        {"audit_reason", clip(cfg_.clean(detail->value("audit_reason", "")), 600)},
+                        {"arguments", detail->value("arguments", Json::object())},
+                        {"fingerprint", detail->value("fingerprint", "")},
+                        {"allow_whitelist", detail->value("allow_whitelist", false)},
+                        {"arguments_truncated", detail->value("arguments_truncated", false)},
+                        {"arguments_redacted", detail->value("arguments_redacted", false)}};
+            if (detail->contains("local") && detail->at("local").is_boolean())
+                out["local"] = detail->at("local");
+            if (detail->contains("executable_preview") && detail->at("executable_preview").is_string())
+                out["executable_preview"] =
+                    clip(cfg_.clean(detail->at("executable_preview").get<std::string>()), 4000);
+            cfg_.scrub(out);
+            return out;
+        }
         if (op == "resolve_approval") {
             const auto id = req.at("approval_id").get<std::string>();
             if (!approvals_.decide(
@@ -458,8 +554,16 @@ class SwarmBoardRunner final : public WaveHost {
           approvals_(cfg_, session_id_, session_id_, -1, {}, cfg_.paths.swarms),
           scheduler_(*this, files_, plugins_, approvals_) {
         plugins_.reload();
-        for (const auto& c : meta_.value("changes", Json::array()))
-            if (c.is_string()) changes_.insert(c.get<std::string>());
+        for (const auto& c : meta_.value("changes", Json::array())) {
+            if (!c.is_string()) continue;
+            if (changes_.size() < kMaxStoredChanges)
+                changes_.insert(c.get<std::string>());
+            else
+                overflow_changes_.insert(c.get<std::string>());
+        }
+        changes_count_ = changes_.size() + overflow_changes_.size();
+        if (meta_.contains("changes_count") && meta_.at("changes_count").is_number_unsigned())
+            changes_count_ = std::max(changes_count_, meta_.at("changes_count").get<size_t>());
         wave_ = meta_.value("wave", uint64_t{});
         log_ = std::make_unique<Log>(cfg_, session_id_, session_id_,
                                      cfg_.paths.sessions / (session_id_ + ".jsonl"), true,
@@ -482,16 +586,28 @@ class SwarmBoardRunner final : public WaveHost {
     fs::path wave_parent_dir() const override { return cfg_.paths.swarms; }
     fs::path policy_dir() const override { return cfg_.paths.swarms; }
     Json& active_units() override { return meta_.at("active_units"); }
-    bool wave_started() const { return wave_started_; }
     bool closed_by_stop() const { return close_on_exit_; }
     const Json& meta() const { return meta_; }
 
     void begin_wave() override {
+        auto srv = std::make_unique<Server>(cfg_.paths.swarm_socket(session_id_));
+        const uint64_t next_wave = wave_ + 1;
+        const pid_t self_pid = getpid();
+        ProcInfo self_info{};
+        const uint64_t self_start_us = read_proc_info(self_pid, self_info) ? self_info.start_us : 0;
+        log_->append("board_state", {{"state", "running"},
+                                     {"controller", pending_controller_},
+                                     {"permission_mode", cfg_.mode()},
+                                     {"task", pending_task_}});
+        server_ = std::move(srv);
+        wave_ = next_wave;
         wave_started_ = true;
-        ++wave_;
-        server_ = std::make_unique<Server>(cfg_.paths.swarm_socket(session_id_));
         meta_["online"] = true;
-        meta_["pid"] = getpid();
+        meta_["pid"] = self_pid;
+        if (self_start_us > 0)
+            meta_["pid_start_us"] = self_start_us;
+        else
+            meta_.erase("pid_start_us");
         meta_["board_state"] = "running";
         meta_["status"] = "running";
         meta_["controller"] = pending_controller_;
@@ -507,10 +623,6 @@ class SwarmBoardRunner final : public WaveHost {
         meta_["wave"] = wave_;
         meta_["active_units"] = Json::array();
         meta_["pending_approvals"] = Json::array();
-        log_->append("board_state", {{"state", "running"},
-                                     {"controller", meta_.value("controller", "")},
-                                     {"permission_mode", cfg_.mode()},
-                                     {"task", meta_.value("task", "")}});
     }
 
     void assign_unit(const Json& row, const ModelProfile& route) override {
@@ -546,12 +658,19 @@ class SwarmBoardRunner final : public WaveHost {
         log_->append("subagent_result", report, nullptr, &route);
         row["started"] = report.value("started", true);
         row["status"] = status;
-        row["changes"] = report.value("changes", Json::array());
-        row["summary"] = clip(cfg_.clean(report.value("summary", "")), 400);
+        Json capped_changes = Json::array();
+        std::set<std::string> seen_row;
         if (report.contains("changes") && report.at("changes").is_array()) {
-            for (const auto& c : report.at("changes"))
-                if (c.is_string()) changes_.insert(c.get<std::string>());
+            for (const auto& c : report.at("changes")) {
+                if (!c.is_string()) continue;
+                auto path = cfg_.clean(c.get<std::string>());
+                if (seen_row.insert(path).second && capped_changes.size() < kMaxRowChanges)
+                    capped_changes.push_back(path);
+                record_change(path);
+            }
         }
+        row["changes"] = std::move(capped_changes);
+        row["summary"] = clip(cfg_.clean(report.value("summary", "")), 400);
         if (!meta_.contains("reports") || !meta_.at("reports").is_array())
             meta_["reports"] = Json::array();
         meta_["reports"].push_back(compact_report(report, cfg_));
@@ -583,6 +702,7 @@ class SwarmBoardRunner final : public WaveHost {
         meta_["status"] = status;
         meta_["wave"] = wave_;
         meta_["changes"] = changes_;
+        meta_["changes_count"] = std::max(changes_count_, changes_.size());
         meta_["seq"] = log_->seq();
         auto pending = approvals_.pending_array();
         cfg_.scrub(pending);
@@ -628,7 +748,7 @@ class SwarmBoardRunner final : public WaveHost {
         if (event.value("type", "") == "file_mutation" && event.contains("payload") &&
             event.at("payload").is_object() && event.at("payload").contains("path") &&
             event.at("payload").at("path").is_string()) {
-            changes_.insert(event.at("payload").at("path").get<std::string>());
+            record_change(event.at("payload").at("path").get<std::string>());
         }
         emit(event);
     }
@@ -662,6 +782,7 @@ class SwarmBoardRunner final : public WaveHost {
 
         meta_["online"] = false;
         meta_["pid"] = 0;
+        meta_.erase("pid_start_us");
         meta_["active_units"] = Json::array();
         meta_["pending_approvals"] = Json::array();
         meta_.erase("socket");
@@ -703,6 +824,27 @@ Paths discovered_board_paths(const Paths& base, const Json& row) {
                              row.value("root", ""));
 }
 
+Paths require_board_workspace(const Paths& base_paths, const Json& found) {
+    auto discovered = discovered_board_paths(base_paths, found);
+    if (!found.contains("root") || !found.at("root").is_string())
+        throw Error("project directory moved or changed");
+    const auto root = found.at("root").get<std::string>();
+    if (root.empty()) throw Error("project directory moved or changed");
+    std::error_code ec;
+    if (!fs::is_directory(root, ec) || ec)
+        throw Error("project directory moved or changed");
+    try {
+        Paths p(root);
+        if (p.space != discovered.space)
+            throw Error("project directory moved or changed");
+        return p;
+    } catch (const Error&) {
+        throw;
+    } catch (const std::exception&) {
+        throw Error("project directory moved or changed");
+    }
+}
+
 void signal_shutdown_if_online(const Paths& base_paths, const Json& row) {
     if (!row.value("online", false)) return;
     const auto sid = row.at("session_id").get<std::string>();
@@ -717,13 +859,17 @@ void signal_shutdown_if_online(const Paths& base_paths, const Json& row) {
         }
     }
     const auto pid = row.value("pid", 0);
-    if (pid <= 0 || pid == getpid()) return;
+    const auto start_us = meta_start_us(row);
+    if (!matches_board_process(pid, start_us)) return;
     try {
         auto lock_path = discovered_board_paths(base_paths, row).swarm_lock(sid);
         Fd fd(open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
         if (!fd) return;
+        struct stat st{};
+        if (fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode)) return;
         if (flock(fd.get(), LOCK_SH | LOCK_NB) == 0) return; // Runner already exited cleanly.
-        if (errno == EWOULDBLOCK || errno == EAGAIN) kill(pid, SIGTERM);
+        if ((errno == EWOULDBLOCK || errno == EAGAIN) && matches_board_process(pid, start_us))
+            kill(pid, SIGTERM);
     } catch (...) {
     }
 }
@@ -747,15 +893,17 @@ Json stop_and_close_one(const Paths& base_paths, const Json& initial_row) {
         if (!lock) {
             auto cur = load_json(meta_path);
             const auto pid = cur.value("pid", initial_row.value("pid", 0));
-            if (pid > 0 && pid != getpid()) {
+            const auto start_us = cur.contains("pid_start_us") ? meta_start_us(cur)
+                                                               : meta_start_us(initial_row);
+            if (matches_board_process(pid, start_us)) {
                 kill(pid, SIGTERM);
-                auto term_end = Clock::now() + std::chrono::milliseconds(1500);
+                auto term_end = Clock::now() + std::chrono::milliseconds(3500);
                 while (!lock && Clock::now() < term_end) {
                     lock = lock_file(lock_path, LOCK_EX | LOCK_NB);
                     if (lock) break;
                     poll(nullptr, 0, 25);
                 }
-                if (!lock) {
+                if (!lock && matches_board_process(pid, start_us)) {
                     kill(pid, SIGKILL);
                     auto kill_end = Clock::now() + std::chrono::milliseconds(1500);
                     while (!lock && Clock::now() < kill_end) {
@@ -780,6 +928,7 @@ Json stop_and_close_one(const Paths& base_paths, const Json& initial_row) {
         meta["status"] = "closed";
         meta["online"] = false;
         meta["pid"] = 0;
+        meta.erase("pid_start_us");
         meta["controller"] = "";
         meta["lease_token_hash"] = "";
         meta["active_units"] = Json::array();
@@ -820,8 +969,7 @@ PreparedResume prepare_resume(const Paths& base_paths, const std::string& id_or_
     if (!found) throw Error("unknown swarm board: " + id_or_name);
     const auto sid = found->at("session_id").get<std::string>();
     if (!seen.insert(sid).second) throw Error("duplicate swarm board: " + sid);
-    const auto root = found->at("root").get<std::string>();
-    Paths p(root);
+    Paths p = require_board_workspace(base_paths, *found);
     p.init();
     auto lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
     if (!lock) throw Error("swarm board is currently running: " + sid);
@@ -835,9 +983,15 @@ PreparedResume prepare_resume(const Paths& base_paths, const std::string& id_or_
     std::string saved_mode = meta.value("permission_mode", "full");
     if (saved_mode != "full" && saved_mode != "auto")
         throw Error("invalid saved permission_mode");
-    const std::string effective_mode = !cli_permission.empty() ? cli_permission : saved_mode;
-    Settings cfg(p, effective_mode);
-    cfg.set_permission(effective_mode);
+    if (!cli_permission.empty() && cli_permission != "full" && cli_permission != "auto")
+        throw Error("permission mode must be full or auto");
+    const std::string effective_cli_mode =
+        !cli_permission.empty() ? cli_permission : (saved_mode == "auto" ? "auto" : std::string{});
+    Settings cfg(p, effective_cli_mode);
+    if (!cli_permission.empty())
+        cfg.set_permission(cli_permission);
+    else if (saved_mode == "auto")
+        cfg.set_permission("auto");
     if (!cfg.configured() && (!cli_executor.empty() || !cli_executor_effort.empty()))
         throw Error("仅支持为已配置的模型设置执行路由，请先运行 kilncode 并用 /provider 配置。");
     restore_saved_executor(cfg, meta, cli_executor, cli_executor_effort);
@@ -875,6 +1029,7 @@ Json apply_resume(PreparedResume& plan, const std::string& task) {
     meta["status"] = "open";
     meta["online"] = false;
     meta["pid"] = 0;
+    meta.erase("pid_start_us");
     meta["controller"] = "";
     meta["lease_token_hash"] = "";
     meta["permission_mode"] = cfg.mode();
@@ -960,6 +1115,7 @@ Json discover_swarms(const Paths& paths, bool all, bool reap, size_t* omitted) {
                     row["online"] = live;
                     if (!live) {
                         row["pid"] = 0;
+                        row.erase("pid_start_us");
                         row["active_units"] = Json::array();
                         row["pending_approvals"] = Json::array();
                         if (!reap && was_online && row.value("board_state", "") == "running") {
@@ -1021,9 +1177,15 @@ std::optional<Json> find_swarm_board(const Paths& paths, const std::string& id_o
 Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t report_limit,
                            bool include_pending_ids) {
     auto clean_str = [&](std::string s) { return scrubber ? scrubber->clean(std::move(s)) : s; };
-    const auto state = raw.value("board_state", "open");
-    const auto status = raw.value("status", state);
-    const auto owner = clean_str(raw.value("controller", ""));
+    auto safe_level = [&](const Json& obj) -> Json {
+        if (!obj.contains("reasoning_level") || obj.at("reasoning_level").is_null())
+            return nullptr;
+        if (!obj.at("reasoning_level").is_string()) return nullptr;
+        return one_line(clean_str(obj.at("reasoning_level").get<std::string>()), 64);
+    };
+    const auto state = one_line(raw.value("board_state", "open"), 64);
+    const auto status = one_line(raw.value("status", state), 64);
+    const auto owner = one_line(clean_str(raw.value("controller", "")), 128);
     const bool taken_over = !owner.empty() && state == "running";
     const bool lease_active = taken_over && !raw.value("lease_token_hash", "").empty();
 
@@ -1032,12 +1194,12 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
     if (raw.contains("routing") && raw.at("routing").is_object() &&
         raw.at("routing").contains("executor") && raw.at("routing").at("executor").is_object()) {
         const auto& e = raw.at("routing").at("executor");
-        exec_model = clean_str(e.value("model", e.value("profile", "")));
-        exec_route = {{"profile", clean_str(e.value("profile", ""))},
-                      {"provider", clean_str(e.value("provider", ""))},
+        exec_model = one_line(clean_str(e.value("model", e.value("profile", ""))), 128);
+        exec_route = {{"profile", one_line(clean_str(e.value("profile", "")), 128)},
+                      {"provider", one_line(clean_str(e.value("provider", "")), 128)},
                       {"model", exec_model},
-                      {"reasoning_level", e.value("reasoning_level", Json(nullptr))},
-                      {"protocol", e.value("protocol", "")}};
+                      {"reasoning_level", safe_level(e)},
+                      {"protocol", one_line(e.value("protocol", ""), 64)}};
     }
 
     Json active_units = Json::array();
@@ -1045,21 +1207,21 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
     if (raw.contains("active_units") && raw.at("active_units").is_array()) {
         for (const auto& u : raw.at("active_units")) {
             if (!u.is_object()) continue;
-            const auto ust = u.value("status", "assigned");
+            const auto ust = one_line(u.value("status", "assigned"), 64);
             if (unit_finished(ust)) continue;
             const bool started = u.value("started", false);
             if (started) ++active_workers;
             active_units.push_back(
-                {{"unit_id", u.value("actor", "")},
-                 {"name", clean_str(u.value("name", ""))},
+                {{"unit_id", one_line(u.value("actor", ""), 160)},
+                 {"name", one_line(clean_str(u.value("name", "")), 128)},
                  {"wave_index", u.value("wave_index", uint64_t{})},
                  {"status", ust},
                  {"role", "executor"},
                  {"started", started},
                  {"active", started},
-                 {"model", clean_str(u.value("model", u.value("profile", "")))},
-                 {"reasoning_level", u.value("reasoning_level", Json(nullptr))},
-                 {"tool", clean_str(u.value("tool", ""))},
+                 {"model", one_line(clean_str(u.value("model", u.value("profile", ""))), 128)},
+                 {"reasoning_level", safe_level(u)},
+                 {"tool", one_line(clean_str(u.value("tool", "")), 64)},
                  {"path", one_line(clean_str(u.value("path", "")), 256)},
                  {"task", one_line(clean_str(u.value("task", "")), 240)}});
         }
@@ -1090,7 +1252,7 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
             if (r.contains("changes") && r.at("changes").is_array()) {
                 for (const auto& c : r.at("changes")) {
                     if (!c.is_string() || changes.size() >= 20) continue;
-                    changes.push_back(clean_str(c.get<std::string>()));
+                    changes.push_back(one_line(clean_str(c.get<std::string>()), 1024));
                 }
             }
             Json risks = Json::array();
@@ -1101,11 +1263,11 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
                 }
             }
             reports.push_back(
-                {{"unit_id", r.value("unit_id", r.value("actor", ""))},
-                 {"name", clean_str(r.value("name", ""))},
+                {{"unit_id", one_line(r.value("unit_id", r.value("actor", "")), 160)},
+                 {"name", one_line(clean_str(r.value("name", "")), 128)},
                  {"wave_index", r.value("wave_index", uint64_t{})},
                  {"turn_id", r.value("turn_id", uint64_t{})},
-                 {"status", r.value("status", r.value("ok", false) ? "done" : "error")},
+                 {"status", one_line(r.value("status", r.value("ok", false) ? "done" : "error"), 64)},
                  {"ok", r.value("ok", false)},
                  {"process_ok", r.value("process_ok", false)},
                  {"started", r.value("started", true)},
@@ -1127,9 +1289,11 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
         changes_count = raw.at("changes").size();
         for (const auto& c : raw.at("changes")) {
             if (!c.is_string() || changes.size() >= 50) continue;
-            changes.push_back(clean_str(c.get<std::string>()));
+            changes.push_back(one_line(clean_str(c.get<std::string>()), 1024));
         }
     }
+    if (raw.contains("changes_count") && raw.at("changes_count").is_number_unsigned())
+        changes_count = std::max(changes_count, raw.at("changes_count").get<size_t>());
 
     size_t pending_count = 0;
     Json pending = Json::array();
@@ -1139,9 +1303,9 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
             for (const auto& p : raw.at("pending_approvals")) {
                 if (!p.is_object()) continue;
                 pending.push_back(
-                    {{"approval_id", p.value("approval_id", "")},
-                     {"actor", p.value("actor", "")},
-                     {"tool_name", clean_str(p.value("tool_name", ""))},
+                    {{"approval_id", one_line(p.value("approval_id", ""), 128)},
+                     {"actor", one_line(p.value("actor", ""), 160)},
+                     {"tool_name", one_line(clean_str(p.value("tool_name", "")), 128)},
                      {"target_path", one_line(clean_str(p.value("target_path", "")), 256)},
                      {"audit_reason", clip(clean_str(p.value("audit_reason", "")), 300)}});
             }
@@ -1156,17 +1320,17 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
         progress += " · done=" + std::to_string(completed_workers) +
                     " failed=" + std::to_string(failed_workers);
 
-    Json out = {{"session_id", raw.value("session_id", "")},
-                {"name", clean_str(raw.value("name", ""))},
-                {"root", clean_str(raw.value("root", ""))},
+    Json out = {{"session_id", one_line(raw.value("session_id", ""), 128)},
+                {"name", one_line(clean_str(raw.value("name", "")), 128)},
+                {"root", one_line(clean_str(raw.value("root", "")), 1024)},
                 {"state", state},
                 {"status", status},
                 {"active", state == "open" || state == "running"},
                 {"online", raw.value("online", false)},
-                {"permission_mode", raw.value("permission_mode", "full")},
+                {"permission_mode", one_line(raw.value("permission_mode", "full"), 32)},
                 {"controller",
                  {{"taken_over", taken_over}, {"owner", owner}, {"lease_active", lease_active}}},
-                {"last_controller", clean_str(raw.value("last_controller", ""))},
+                {"last_controller", one_line(clean_str(raw.value("last_controller", "")), 128)},
                 {"executor_model", exec_model},
                 {"executor", std::move(exec_route)},
                 {"max_concurrent_units", raw.value("max_concurrent_units", 4)},
@@ -1180,7 +1344,7 @@ Json sanitize_swarm_public(const Json& raw, const Settings* scrubber, size_t rep
                 {"changes_count", changes_count},
                 {"changes", std::move(changes)},
                 {"goal", clip(clean_str(raw.value("task", "")), 300)},
-                {"label", clean_str(raw.value("label", ""))},
+                {"label", one_line(clean_str(raw.value("label", "")), 160)},
                 {"progress_summary", one_line(clean_str(progress), 300)},
                 {"active_units", std::move(active_units)},
                 {"pending_approvals_count", pending_count},
@@ -1214,8 +1378,8 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
         std::vector<fs::path> targets =
             opt.repos.empty() ? std::vector<fs::path>{base_paths.root} : opt.repos;
         if (!opt.name.empty()) check_id(opt.name);
-        const std::string mode = opt.permission.empty() ? "full" : opt.permission;
-        if (mode != "full" && mode != "auto") throw Error("permission mode must be full or auto");
+        if (!opt.permission.empty() && opt.permission != "full" && opt.permission != "auto")
+            throw Error("permission mode must be full or auto");
         const int approval_timeout =
             opt.approval_timeout > 0 ? opt.approval_timeout : kDefaultApprovalTimeoutSec;
 
@@ -1226,8 +1390,8 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
         target_cfgs.reserve(targets.size());
         for (const auto& repo : targets) {
             Paths p(repo);
-            Settings cfg(p, mode);
-            cfg.set_permission(mode);
+            Settings cfg(p, opt.permission);
+            if (!opt.permission.empty()) cfg.set_permission(opt.permission);
             if (opt.slots) cfg.slots = opt.slots;
             if (!opt.executor.empty() || !opt.executor_effort.empty()) {
                 if (!cfg.configured())
@@ -1302,6 +1466,7 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
                          {"last_units", Json::array()},
                          {"reports", Json::array()},
                          {"changes", Json::array()},
+                         {"changes_count", size_t{0}},
                          {"pending_approvals", Json::array()},
                          {"seq", log.seq()},
                          {"revision", uint64_t{1}},
@@ -1322,20 +1487,32 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     }
 
     if (sub == "list") {
-        auto raw_rows = discover_swarms(base_paths, opt.all, false);
+        size_t omitted = 0;
+        auto raw_rows = discover_swarms(base_paths, opt.all, false, &omitted);
         Json out = Json::array();
         for (const auto& row : raw_rows) {
-            auto scrubber = make_scrubber(base_paths, row.value("root", ""));
-            out.push_back(sanitize_swarm_public(row, scrubber.get(),
-                                                static_cast<size_t>(opt.limit), true));
+            try {
+                const auto root = row.contains("root") && row.at("root").is_string()
+                                      ? row.at("root").get<std::string>()
+                                      : std::string{};
+                auto scrubber = make_scrubber(base_paths, root);
+                out.push_back(sanitize_swarm_public(row, scrubber.get(),
+                                                    static_cast<size_t>(opt.limit), true));
+            } catch (const Json::exception&) {
+                ++omitted;
+            }
         }
         if (opt.json) {
-            std::cout << dump({{"boards", out}}, 2) << "\n";
+            Json reply = {{"boards", out}};
+            if (omitted) reply["omitted"] = omitted;
+            std::cout << dump(reply, 2) << "\n";
         } else {
             if (out.empty())
                 std::cout << "没有无指挥官蜂群看板。\n";
             else
                 for (const auto& b : out) print_board_line(b);
+            if (omitted)
+                std::cerr << "  已跳过 " << omitted << " 条损坏的蜂群看板记录。\n";
         }
         return 0;
     }
@@ -1343,9 +1520,17 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     if (sub == "read") {
         auto found = find_swarm_board(base_paths, opt.args.front(), false);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
-        auto scrubber = make_scrubber(base_paths, found->value("root", ""));
-        auto pub = sanitize_swarm_public(*found, scrubber.get(), static_cast<size_t>(opt.limit),
-                                         true);
+        Json pub;
+        try {
+            const auto root = found->contains("root") && found->at("root").is_string()
+                                  ? found->at("root").get<std::string>()
+                                  : std::string{};
+            auto scrubber = make_scrubber(base_paths, root);
+            pub = sanitize_swarm_public(*found, scrubber.get(), static_cast<size_t>(opt.limit),
+                                        true);
+        } catch (const Json::exception&) {
+            throw Error("damaged swarm board metadata: " + opt.args.front());
+        }
         if (opt.json)
             std::cout << dump(pub, 2) << "\n";
         else
@@ -1358,14 +1543,14 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
         auto found = find_swarm_board(base_paths, opt.args.front(), true);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
         const auto sid = found->at("session_id").get<std::string>();
-        const auto root = found->at("root").get<std::string>();
-        Paths p(root);
+        Paths p = require_board_workspace(base_paths, *found);
         p.init();
         auto lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
         if (!lock)
             throw Error("swarm board already taken over and running: " +
                         found->value("controller", sid));
         auto meta = load_json(p.swarm_meta(sid));
+        if (meta.empty()) throw Error("swarm board disappeared: " + sid);
         const auto state = meta.value("board_state", "");
         if (state == "running")
             throw Error("swarm board already taken over by " +
@@ -1407,12 +1592,12 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
         auto found = find_swarm_board(base_paths, opt.args.front(), true);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
         const auto sid = found->at("session_id").get<std::string>();
-        const auto root = found->at("root").get<std::string>();
-        Paths p(root);
+        auto p = discovered_board_paths(base_paths, *found);
         p.init();
         auto lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
         if (!lock) throw Error("swarm board is currently running a wave: " + sid);
         auto meta = load_json(p.swarm_meta(sid));
+        if (meta.empty()) throw Error("swarm board disappeared: " + sid);
         if (meta.value("board_state", "") != "running")
             throw Error("swarm board is not running: " + meta.value("board_state", ""));
         if (meta.value("controller", "") != opt.controller ||
@@ -1427,7 +1612,7 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
         meta["lease_token_hash"] = "";
         meta["revision"] = meta.value("revision", uint64_t{}) + 1;
         meta["updated_ms"] = now_ms();
-        Settings cfg(p, meta.value("permission_mode", "full"));
+        Settings cfg(p, meta.value("permission_mode", "full"), /*global_only=*/true);
         Log log(cfg, sid, sid, p.sessions / (sid + ".jsonl"), true, RoleKind::Executor);
         ModelProfile empty, scratch;
         log.append("board_state",
@@ -1449,8 +1634,7 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
         auto found = find_swarm_board(base_paths, opt.args.front(), true);
         if (!found) throw Error("unknown swarm board: " + opt.args.front());
         const auto sid = found->at("session_id").get<std::string>();
-        const auto root = found->at("root").get<std::string>();
-        Paths p(root);
+        Paths p = require_board_workspace(base_paths, *found);
         p.init();
 
         auto lock = lock_file(p.swarm_lock(sid), LOCK_EX | LOCK_NB);
@@ -1458,6 +1642,7 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
             throw Error("swarm board already taken over and running: " +
                         found->value("controller", sid));
         auto meta = load_json(p.swarm_meta(sid));
+        if (meta.empty()) throw Error("swarm board disappeared: " + sid);
         const auto state = meta.value("board_state", "");
         std::string issued_token;
         std::string next_controller = opt.controller;
@@ -1476,12 +1661,18 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
             throw Error("swarm board is " + state + "; resume with kilncode resume " + sid);
         }
 
-        const std::string effective_mode =
-            !opt.permission.empty() ? opt.permission : meta.value("permission_mode", "full");
-        if (effective_mode != "full" && effective_mode != "auto")
+        const std::string saved_mode = meta.value("permission_mode", "full");
+        if (saved_mode != "full" && saved_mode != "auto")
+            throw Error("invalid saved permission_mode");
+        if (!opt.permission.empty() && opt.permission != "full" && opt.permission != "auto")
             throw Error("permission mode must be full or auto");
-        Settings cfg(p, effective_mode);
-        cfg.set_permission(effective_mode);
+        const std::string effective_cli_mode =
+            !opt.permission.empty() ? opt.permission : (saved_mode == "auto" ? "auto" : std::string{});
+        Settings cfg(p, effective_cli_mode);
+        if (!opt.permission.empty())
+            cfg.set_permission(opt.permission);
+        else if (saved_mode == "auto")
+            cfg.set_permission("auto");
         if (!cfg.configured()) {
             const auto* key = std::getenv("KILNCODE_API_KEY");
             std::string detail = key && !*key ? "missing KILNCODE_API_KEY · " : "";
@@ -1574,15 +1765,51 @@ int swarm_board_cli(const Paths& base_paths, BoardOptions opt) {
     if (sub == "approve") {
         const auto& target = opt.args[0];
         const auto& approval_id = opt.args[1];
-        const auto& decision = opt.args[2];
-        if (decision != "allow_once" && decision != "allow_and_whitelist" && decision != "reject")
-            throw Error("decision must be allow_once, allow_and_whitelist, or reject");
+        if (!opt.show) {
+            const auto& decision = opt.args[2];
+            if (decision != "allow_once" && decision != "allow_and_whitelist" &&
+                decision != "reject")
+                throw Error("decision must be allow_once, allow_and_whitelist, or reject");
+        }
         auto found = find_swarm_board(base_paths, target, true);
         if (!found) throw Error("unknown swarm board: " + target);
         if (!found->value("online", false))
             throw Error("swarm board is not running: " + found->at("session_id").get<std::string>());
         const auto sid = found->at("session_id").get<std::string>();
         const auto sock = fs::path(found->at("socket").get<std::string>());
+        if (opt.show) {
+            auto res = rpc(sock,
+                           {{"op", "approval_detail"},
+                            {"target_session_id", sid},
+                            {"approval_id", approval_id}},
+                           3000);
+            if (opt.json) {
+                std::cout << dump(res, 2) << "\n";
+            } else {
+                std::cout << "approval_id: " << printable(res.value("approval_id", approval_id))
+                          << "\nactor: " << printable(res.value("actor", ""))
+                          << "\ntool: " << printable(res.value("tool_name", "")) << "\n";
+                if (!res.value("target_path", "").empty())
+                    std::cout << "target_path: " << printable(res.value("target_path", "")) << "\n";
+                if (!res.value("fingerprint", "").empty())
+                    std::cout << "fingerprint: " << printable(res.value("fingerprint", "")) << "\n";
+                std::cout << "allow_whitelist: "
+                          << (res.value("allow_whitelist", false) ? "true" : "false")
+                          << "  truncated: "
+                          << (res.value("arguments_truncated", false) ? "true" : "false")
+                          << "  redacted: "
+                          << (res.value("arguments_redacted", false) ? "true" : "false") << "\n";
+                if (!res.value("audit_reason", "").empty())
+                    std::cout << "audit_reason: " << printable(res.value("audit_reason", "")) << "\n";
+                std::cout << "arguments: "
+                          << printable(dump(res.value("arguments", Json::object()), 2)) << "\n";
+                if (!res.value("executable_preview", "").empty())
+                    std::cout << "executable_preview:\n"
+                              << printable(res.value("executable_preview", "")) << "\n";
+            }
+            return 0;
+        }
+        const auto& decision = opt.args[2];
         auto res = rpc(sock,
                        {{"op", "resolve_approval"},
                         {"target_session_id", sid},

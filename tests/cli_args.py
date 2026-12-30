@@ -1,6 +1,6 @@
 """Command parsing must never turn malformed argv into an inference request."""
 import unittest
-from support import CLI
+from support import CLI, profiles
 
 
 class Arguments(CLI):
@@ -46,6 +46,24 @@ class Arguments(CLI):
         self.assertNotIn("kilncode board", usage)
         self.assertIn("missing value", self.cli("run", "--model", "--json", code=1).stderr)
         self.assertEqual([], self.api.requests)
+
+    def test_swarm_headless_and_duplicate_options_rejected_while_config_repeats(self):
+        for args in (("swarm", "--headless", "goal"), ("swarm", "--headless")):
+            with self.subTest(args=args):
+                err = self.cli(*args, code=1).stderr
+                self.assertIn("--headless requires run or resume", err)
+        for args in (
+            ("run", "--mode", "full", "--mode", "auto", "hi"),
+            ("status", "--all", "--all"),
+            ("run", "--max-steps", "1", "--max-steps", "2", "hi"),
+        ):
+            with self.subTest(args=args):
+                err = self.cli(*args, code=1).stderr
+                self.assertIn("duplicate option", err)
+        # Repeatable -c / --config overrides must remain accepted.
+        self.config(profiles(self.env["KILNCODE_BASE_URL"]))
+        self.cli("run", "-c", "model=pair", "-c", "model_reasoning_effort=high", "ok")
+        self.assertEqual(len(self.api.requests), 1)
 
 
 if __name__ == "__main__":

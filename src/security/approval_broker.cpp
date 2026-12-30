@@ -44,6 +44,11 @@ Json ApprovalBroker::pending_array() const {
     return out;
 }
 
+std::optional<Json> ApprovalBroker::pending_detail(const std::string& id) const {
+    if (!pending_.contains(id)) return std::nullopt;
+    return pending_.at(id);
+}
+
 void ApprovalBroker::enqueue_external(const Json& request) {
     const auto id = request.at("approval_id").get<std::string>();
     Json req = request;
@@ -290,6 +295,17 @@ Json ApprovalBroker::wait_for_decision(const Json& request, Log& log, const Pump
         return result;
     } catch (const Cancelled&) {
         cancelled = true;
+        if (in_unit) {
+            try {
+                log.append("approval_resolved", {{"approval_id", id},
+                                                 {"actor", request.at("actor")},
+                                                 {"decision", "reject"},
+                                                 {"allowed", false},
+                                                 {"reason", request.value("audit_reason", "")},
+                                                 {"note", "cancelled"}});
+            } catch (...) {
+            }
+        }
         throw;
     }
 }
