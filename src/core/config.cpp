@@ -103,7 +103,7 @@ void validate_untrusted_workspace_layer(const Json& data, const Json& layer,
             if (auth.contains("api_key") || auth.contains("access_token") || auth.contains("token"))
                 throw Error(id + ": inline secrets are forbidden in auth; use env var names");
             if (auth.contains("kind") && auth["kind"].is_string() &&
-                !has_auth_provider(auth["kind"].get<std::string>()))
+                !is_supported_auth_kind(auth["kind"].get<std::string>()))
                 throw Error("unsupported auth kind: " + auth["kind"].get<std::string>() +
                             " for profile " + id);
         }
@@ -411,15 +411,6 @@ void Settings::set_permission(const std::string& name) {
         throw Error("permission mode must be full or auto");
     if (data.is_object() && data.contains("corps_defaults") && data.at("corps_defaults").is_object())
         data["corps_defaults"]["permission_mode"] = name;
-}
-
-TransportOptions Settings::wire(const ModelProfile& p, const Pump& pump) const {
-    TransportOptions io;
-    io.protocol = p.protocol;
-    io.pump = pump;
-    AuthContext ctx{p.name, p.base_url, p.protocol, secrets, explicitly_cleared, secret_values, pump};
-    resolve_auth(p.auth, ctx, io);
-    return io;
 }
 
 void Settings::rebuild_secret_values() {

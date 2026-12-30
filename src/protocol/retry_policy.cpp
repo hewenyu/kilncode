@@ -1,4 +1,5 @@
 #include "core/types.hpp"
+#include "protocol/auth.hpp"
 #include "protocol/protocol.hpp"
 #include <algorithm>
 #include <optional>
@@ -40,7 +41,7 @@ Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json
         };
         try {
             // Discovery uses the same retry budget. Reuse a resolved endpoint for later POSTs.
-            if (!io) io = cfg.wire(profile, pump);
+            if (!io) io = wire_transport(cfg, profile, pump);
             auto reply = complete(*io, body, stream);
             cfg.scrub(reply);
             if (!pending.empty()) delta(pending);

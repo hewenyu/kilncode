@@ -1,3 +1,4 @@
+#include "ipc/uds.hpp"
 #include "swarm/swarm_board.hpp"
 #include "web/server_internal.hpp"
 #include <algorithm>

@@ -2,7 +2,6 @@
 #include "core/types.hpp"
 #include "harness/harness.hpp"
 #include "plugin/registry.hpp"
-#include "tui/app_ui.hpp"
 
 namespace kilncode {
 class Log;

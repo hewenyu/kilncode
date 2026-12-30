@@ -1,7 +1,7 @@
 #pragma once
-#include "corps/uds.hpp"
 #include "event/log.hpp"
 #include "harness/harness.hpp"
+#include "ipc/uds.hpp"
 #include "plugin/registry.hpp"
 #include "security/security.hpp"
 #include "swarm/swarm_board.hpp"

@@ -1,6 +1,5 @@
 #pragma once
 #include "core/types.hpp"
-#include "protocol/protocol.hpp"
 #include <deque>
 
 namespace kilncode {
@@ -51,5 +50,5 @@ Json compile_request(const Json& events, size_t index);
 std::string encode_wave_report(Json& report);
 Json tail_turns(const Json& events, int count);
 Json session_files(const Paths& paths);
-int history(const Settings& cfg, const Options& opt, const std::function<bool()>& confirm_clean = {});
+Json resolve_session(const Paths& paths, const std::string& actor);
 }

@@ -1,7 +1,8 @@
 #pragma once
 
 #include "assets.hpp"
-#include "corps/commander.hpp"
+#include "core/types.hpp"
+#include "web/server.hpp"
 #include <atomic>
 #include <httplib.h>
 #include <string>
