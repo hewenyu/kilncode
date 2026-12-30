@@ -17,14 +17,14 @@ const std::vector<MenuItem>& slash_commands() {
     static const std::vector<MenuItem> items = {
         {"/model", "/model [角色|模型] [强度]", "选择主力与执行模型、推理强度"},
         {"/provider", "/provider [提供商]", "选择提供商、添加地址或更新密钥"},
-        {"/window", "/window [角色]", "按模型设置上下文窗口与自动压缩比例"},
-        {"/clear", "/clear", "清屏并开始新对话，保留历史和文件"},
-        {"/help", "/help", "查看命令与用法"},
-        {"/exit", "/exit", "退出会话"},
         {"/effort", "/effort [强度]", "调整推理强度"},
-        {"/status", "/status [代号]", "查看会话状态"},
-        {"/swarm", "/swarm <目标>", "并行派工"},
+        {"/rollback", "/rollback [轮次]", "撤销文件改动"},
         {"/compact", "/compact", "压缩上下文"},
+        {"/clear", "/clear", "清屏并开始新对话，保留历史和文件"},
+        {"/swarm", "/swarm <目标>", "并行派工"},
+        {"/help", "/help", "查看命令与用法"},
+        {"/window", "/window [角色]", "按模型设置上下文窗口与自动压缩比例"},
+        {"/status", "/status [代号]", "查看会话状态"},
         {"/models", "/models", "查看所有候选模型"},
         {"/use", "/use <角色> <配置> [强度]", "切换指挥官或执行者模型"},
         {"/corps", "/corps [--all]", "列出兵团和战情板"},
@@ -36,6 +36,7 @@ const std::vector<MenuItem>& slash_commands() {
         {"/boards", "/boards [--all]", "只读查看公开的无指挥官蜂群看板"},
         {"/claim", "/claim <路径…>", "声明防区"},
         {"/plugins", "/plugins", "列出插件"},
+        {"/skills", "/skills", "列出工作区技能"},
         {"/reload", "/reload", "重新加载插件"},
         {"/context", "/context [步骤]", "查看模型输入"},
         {"/show", "/show", "查阅会话历史"},
@@ -43,12 +44,12 @@ const std::vector<MenuItem>& slash_commands() {
         {"/stats", "/stats", "查看使用情况"},
         {"/scripts", "/scripts [关键词]", "查看历史脚本"},
         {"/candidates", "/candidates", "发现重复的操作"},
-        {"/forge", "/forge <哈希> <名称>", "生成插件"},
+        {"/forge", "/forge [--skill] <哈希> <名称>", "生成插件或技能"},
         {"/pause", "/pause [代号]", "暂停执行"},
         {"/resume", "/resume [代号]", "解除暂停"},
         {"/abort", "/abort <代号>", "中止当前操作"},
-        {"/rollback", "/rollback [轮次]", "撤销文件改动"},
         {"/clean", "/clean <代号> | /clean --all", "清理本工作区离线历史，批量需确认"},
+        {"/exit", "/exit", "退出会话"},
         {"/quit", "/quit", "退出会话"},
     };
     return items;
@@ -329,6 +330,20 @@ TelemetrySnapshot Corps::telemetry_snapshot() const {
 
 void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used) {
     const auto now = Clock::now();
+    auto rel_ms = [&]() -> int64_t {
+        if (telemetry_.attempt_started == LiveTelemetry::TimePoint{}) return -1;
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      now - telemetry_.attempt_started)
+                      .count();
+        return ms >= 0 ? ms : 0;
+    };
+    auto append_utf8_capped = [](std::string& dst, std::string_view src, size_t max_bytes) {
+        if (src.empty() || dst.size() >= max_bytes) return;
+        size_t room = max_bytes - dst.size();
+        if (src.size() > room)
+            while (room > 0 && (static_cast<unsigned char>(src[room]) & 0xc0) == 0x80) --room;
+        dst.append(src.data(), room);
+    };
     auto update_rate = [&] {
         if (!telemetry_.has_delta) return;
         double elapsed = std::chrono::duration<double>(now - telemetry_.first_delta_at).count();
@@ -339,9 +354,34 @@ void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used
         double rate = std::round((out_tok / elapsed) * 10.0) / 10.0;
         if (std::isfinite(rate) && rate >= 0.0) telemetry_.tok_s = rate;
     };
+    if ((p.kind == StreamProgress::Kind::Phase || p.kind == StreamProgress::Kind::Delta ||
+         p.kind == StreamProgress::Kind::Usage) &&
+        telemetry_.timing.first_byte_ms < 0) {
+        if (auto ms = rel_ms(); ms >= 0) telemetry_.timing.first_byte_ms = ms;
+    }
     if (p.kind == StreamProgress::Kind::Phase) {
-        bool changed = telemetry_.phase != p.phase || telemetry_.tool_name != p.tool_name;
+        bool target_changed = false;
+        if (p.phase == StreamPhase::PreparingTool) {
+            if (telemetry_.timing.first_tool_arg_ms < 0)
+                if (auto ms = rel_ms(); ms >= 0) telemetry_.timing.first_tool_arg_ms = ms;
+            if (!p.tool_target.empty() &&
+                (telemetry_.tool_name != p.tool_name || telemetry_.tool_target.empty() ||
+                 telemetry_.tool_target != p.tool_target)) {
+                telemetry_.tool_target = p.tool_target;
+                target_changed = true;
+            } else if (telemetry_.tool_name != p.tool_name && p.tool_target.empty()) {
+                target_changed = !telemetry_.tool_target.empty();
+                telemetry_.tool_target.clear();
+            }
+        } else if (!telemetry_.tool_target.empty()) {
+            telemetry_.tool_target.clear();
+            target_changed = true;
+        }
+        bool changed = telemetry_.phase != p.phase || telemetry_.tool_name != p.tool_name ||
+                       target_changed;
         if (p.phase == StreamPhase::Thinking) {
+            if (telemetry_.timing.first_thinking_ms < 0)
+                if (auto ms = rel_ms(); ms >= 0) telemetry_.timing.first_thinking_ms = ms;
             if (!telemetry_.in_thinking) {
                 telemetry_.in_thinking = true;
                 telemetry_.thinking_started = now;
@@ -350,7 +390,10 @@ void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used
             auto extra = std::chrono::duration_cast<std::chrono::milliseconds>(
                              now - telemetry_.thinking_started)
                              .count();
-            if (extra > 0) telemetry_.thinking_ms += extra;
+            if (extra > 0) {
+                telemetry_.thinking_ms += extra;
+                telemetry_.timing.thinking_ms += extra;
+            }
             telemetry_.in_thinking = false;
             telemetry_.thinking_started = {};
             if (!unit_.active() && p.phase != StreamPhase::Retrying && telemetry_.thinking_ms > 0) {
@@ -374,6 +417,8 @@ void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used
                 screen->refresh();
         }
     } else if (p.kind == StreamProgress::Kind::Delta) {
+        if (p.is_visible_text && telemetry_.timing.first_visible_text_ms < 0)
+            if (auto ms = rel_ms(); ms >= 0) telemetry_.timing.first_visible_text_ms = ms;
         if (!telemetry_.has_delta) {
             telemetry_.has_delta = true;
             telemetry_.first_delta_at = now;
@@ -423,6 +468,8 @@ void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used
             telemetry_.thinking_started = {};
             telemetry_.thinking_ms = 0;
         }
+        telemetry_.timing.thinking_ms = 0;
+        telemetry_.tool_target.clear();
         bool phase_changed = telemetry_.phase != StreamPhase::Retrying;
         telemetry_.phase = StreamPhase::Retrying;
         telemetry_.retry_attempt = p.attempt;
@@ -437,6 +484,13 @@ void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used
                 refresh(true);
         } else if ((phase_changed || sec_changed) && SessionScreen::current()) {
             SessionScreen::current()->refresh();
+        }
+    }
+    if (!p.reasoning_summary.empty()) {
+        append_utf8_capped(telemetry_.reasoning_summary, p.reasoning_summary, 2048);
+        if (!unit_.active()) {
+            if (auto* screen = SessionScreen::current())
+                screen->record_reasoning_summary(p.reasoning_summary);
         }
     }
 }
@@ -505,12 +559,13 @@ bool Corps::command(const std::string& line) {
             const char* extra;
         };
         static const Group groups[] = {
-            {"日常与模型", {"/model", "/provider", "/effort", "/window", "/models", "/use", "/clear", "/help"},
+            {"日常常用（80% 场景）· 日常与模型",
+             {"/model", "/provider", "/effort", "/rollback", "/compact", "/clear", "/swarm", "/help"},
              "    /effort commander|executor [强度]    查看或调整对应角色\n"},
-            {"蜂群与协作", {"/swarm", "/corps", "/boards", "/board", "/post", "/claim", "/msg", "/urgent", "/inbox"},
+            {"蜂群与协作", {"/corps", "/boards", "/board", "/post", "/claim", "/msg", "/urgent", "/inbox"},
              "    @代号 指令    普通协作\n"},
-            {"上下文与检查", {"/status", "/context", "/compact", "/show", "/stats", "/scripts", "/candidates"}, nullptr},
-            {"文件与插件", {"/journal", "/rollback", "/plugins", "/reload", "/forge", "/clean"}, nullptr},
+            {"上下文与检查", {"/window", "/models", "/use", "/status", "/context", "/show", "/stats", "/scripts", "/candidates"}, nullptr},
+            {"文件与插件", {"/journal", "/plugins", "/skills", "/reload", "/forge", "/clean"}, nullptr},
             {"调度与退出", {"/pause", "/resume", "/abort", "/exit", "/quit"}, nullptr},
         };
         for (const auto& g : groups) {
@@ -682,6 +737,11 @@ bool Corps::command(const std::string& line) {
         auto arg = rest_line(input);
         uint64_t turn = arg.empty() ? 0 : parse_positive_uint<uint64_t>(arg, "invalid turn ID");
         std::cerr << "  " << printable(files_.rollback(opt_.id, turn).content) << "\n";
+    } else if (cmd == "/skills") {
+        if (!next_word(input).empty()) throw Error("用法 /skills");
+        Options query;
+        query.command = "skills";
+        history(cfg_, query);
     } else if (cmd == "/journal" || cmd == "/forge" || cmd == "/clean") {
         Options query;
         std::function<bool()> confirm_clean;
@@ -690,11 +750,19 @@ bool Corps::command(const std::string& line) {
             auto who = next_word(input);
             query.args.push_back(who.empty() ? opt_.id : who);
         } else if (cmd == "/forge") {
-            auto hash = next_word(input);
-            auto name = next_word(input);
-            if (hash.empty() || name.empty() || !next_word(input).empty())
-                throw Error("use /forge <command hash> <plugin name>");
-            query.args = {hash, name};
+            auto first = next_word(input);
+            if (first == "--skill") {
+                auto hash = next_word(input);
+                auto name = next_word(input);
+                if (hash.empty() || name.empty() || !next_word(input).empty())
+                    throw Error("use /forge [--skill] <command hash> <name>");
+                query.args = {"--skill", hash, name};
+            } else {
+                auto name = next_word(input);
+                if (first.empty() || name.empty() || !next_word(input).empty())
+                    throw Error("use /forge [--skill] <command hash> <name>");
+                query.args = {first, name};
+            }
         } else {
             auto who = next_word(input);
             if (who.empty() || !next_word(input).empty())

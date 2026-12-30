@@ -41,7 +41,10 @@ class TurnDelivery {
               "python3 -m py_compile", "ruff check", "mypy", "cargo test", "cargo check",
               "cargo clippy", "go test", "go vet", "npm test", "npm run test",
               "npm run typecheck", "npm run lint", "npm run build", "pnpm test", "yarn test",
-              "bun test", "node --test", "sh tools/ctest.sh", "bash tools/ctest.sh"})
+              "bun test", "node --test", "sh tools/ctest.sh", "bash tools/ctest.sh",
+              "node tools/verify-v1.mjs", "node npm/test-launcher.mjs", "npm run check",
+              "pnpm lint", "pnpm typecheck", "pnpm build", "yarn lint", "yarn build",
+              "cargo build", "go build", "make", "ninja"})
             if (command.starts_with(name) &&
                 (command.size() == name.size() || command[name.size()] == ' '))
                 return std::string(name);
@@ -95,7 +98,43 @@ class TurnDelivery {
         return out;
     }
 
+    void append_changes(std::string& out, const Settings& cfg, const std::set<std::string>& changes,
+                        size_t max_files, int max_path_cells) const {
+        if (changes.empty()) return;
+        out += "\n    变更 " + std::to_string(changes.size()) + " 个文件";
+        size_t shown = 0;
+        for (const auto& path : changes) {
+            if (shown == max_files) {
+                out += " 等";
+                break;
+            }
+            out += (shown++ ? "、" : "  ") + line(cfg.clean(path), max_path_cells);
+        }
+    }
+
+    void append_checks(std::string& out, const std::set<std::string>& changes) const {
+        if (checks_.empty()) {
+            out += "\n    未验证 · 未识别到主力验证命令";
+            return;
+        }
+        out += "\n    主力验证命令  ";
+        const size_t start = checks_.size() > 3 ? checks_.size() - 3 : 0;
+        if (start)
+            out += "共 " + std::to_string(checks_.size()) + " 次，失败 " +
+                   std::to_string(failures_) + " 次 · 最近 ";
+        for (size_t i = start; i < checks_.size(); ++i)
+            out += (i == start ? "" : " · ") + checks_[i];
+        if (!checked_since_edit_ && !changes.empty())
+            out += "\n    未验证 · 最近改动后没有成功的验证命令";
+    }
+
   public:
+    void reset() { *this = TurnDelivery{}; }
+
+    bool has_activity(const std::set<std::string>& changes) const {
+        return !changes.empty() || !checks_.empty();
+    }
+
     void record(const std::string& name, const Json& args, const std::string& status,
                 const Json& details) {
         const bool changed = details.value("changed", false);
@@ -118,34 +157,24 @@ class TurnDelivery {
 
     std::string render(const Settings& cfg, const std::set<std::string>& changes,
                        const std::string& cache_rate) const {
-        if (changes.empty() && checks_.empty()) return {};
+        if (!has_activity(changes)) return {};
         std::string out = "\n  本轮交付 · 末次主力请求缓存 ";
         out += cache_rate.empty() ? "--" : cache_rate;
-        if (!changes.empty()) {
-            out += "\n    变更 " + std::to_string(changes.size()) + " 个文件";
-            size_t shown = 0;
-            for (const auto& path : changes) {
-                if (shown == 3) {
-                    out += " 等";
-                    break;
-                }
-                out += (shown++ ? "、" : "  ") + line(cfg.clean(path), 40);
-            }
-        }
-        if (checks_.empty()) {
-            out += "\n    未验证 · 未识别到主力验证命令";
-        } else {
-            out += "\n    主力验证命令  ";
-            const size_t start = checks_.size() > 3 ? checks_.size() - 3 : 0;
-            if (start)
-                out += "共 " + std::to_string(checks_.size()) + " 次，失败 " +
-                       std::to_string(failures_) + " 次 · 最近 ";
-            for (size_t i = start; i < checks_.size(); ++i)
-                out += (i == start ? "" : " · ") + checks_[i];
-            if (!checked_since_edit_ && !changes.empty())
-                out += "\n    未验证 · 最近改动后没有成功的验证命令";
-        }
+        append_changes(out, cfg, changes, 3, 40);
+        append_checks(out, changes);
         return out + "\n";
+    }
+
+    std::string render_interrupted(const Settings& cfg, const std::set<std::string>& changes,
+                                   const std::string& cache_rate,
+                                   const std::string& status_label) const {
+        if (!has_activity(changes)) return {};
+        std::string out = "\n  本轮交付（" + printable(status_label) + "） · 末次主力请求缓存 ";
+        out += cache_rate.empty() ? "--" : cache_rate;
+        append_changes(out, cfg, changes, 5, 80);
+        append_checks(out, changes);
+        out += "\n    已落盘文件已保留，可继续发送指令衔接或 /rollback 撤销\n";
+        return out;
     }
 };
 } // namespace kilncode

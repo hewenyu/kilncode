@@ -23,6 +23,7 @@ struct ToolHost {
     virtual void hook_note(const std::string& text) = 0;
     virtual Result send_tool(const Json& args) = 0;
     virtual void post_board(const std::string& text, const std::string& type = "notice") = 0;
+    virtual void shell_output(std::string_view) {}
 };
 
 class ToolDispatcher {

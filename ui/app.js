@@ -246,6 +246,31 @@ function runningCount(c) {
 function waveMembers(c) {
   return [...(c.last_units || []), ...c.active_units];
 }
+const phaseLabels = {
+  connecting: "连接中", thinking: "思考中", responding: "输出中",
+  tool: "执行工具", retrying: "等待重试"
+};
+function unitLive(u) {
+  if (["done","error","interrupted","not_started","assigned","paused"].includes(u.status)) return "";
+  const parts = [];
+  let cls = "unit-live";
+  if (u.phase === "retrying" || (typeof u.retry_sec === "number" && u.retry_sec > 0)) {
+    cls += " retry";
+    parts.push(u.retry_sec > 0 ? `重试倒计时 ${fmt(u.retry_sec)}s` : "等待重试");
+  } else if (u.tool && (u.status === "tool_running" || u.phase === "tool" || !u.phase)) {
+    parts.push(u.path ? `${u.tool} · ${u.path}` : u.tool);
+  } else if (u.phase) {
+    parts.push(phaseLabels[u.phase] || u.phase);
+  }
+  const metrics = [];
+  if (typeof u.output_tokens === "number" && u.output_tokens > 0) metrics.push(`↓${fmt(u.output_tokens)}`);
+  if (typeof u.tok_s === "number" && u.tok_s >= 0.5 && u.phase !== "retrying" && !(u.retry_sec > 0))
+    metrics.push(`~${Math.round(u.tok_s)} tok/s`);
+  if (typeof u.cache_pct === "number" && u.cache_pct >= 0) metrics.push(`缓存 ${u.cache_pct}%`);
+  if (!parts.length && !metrics.length) return "";
+  const text = [...parts, ...metrics].join(" · ");
+  return `<small class="${cls}" title="${esc(text)}">${esc(text)}</small>`;
+}
 function graph(c) {
   const units = waveMembers(c);
   const n = units.length, cols = Math.min(n, 3);
@@ -259,7 +284,7 @@ function graph(c) {
   const children = n ? `<div class="children ${n > 3 ? "multi" : ""}" style="--count:${cols};--inset:calc(${50/cols}% - ${6-6/cols}px)">
     ${units.map((u,i) => `<button class="node ${tone(u.status)}" data-unit="${i}" title="${esc(u.task)}">
       <span class="glyph">${icon("unit",18)}</span><span class="ntext">
-        <b>${esc(u.name)}</b><small>${esc(labels[u.status] || u.status)} · ${esc(u.model || u.profile)}</small>
+        <b>${esc(u.name)}</b><small>${esc(labels[u.status] || u.status)} · ${esc(u.model || u.profile)}</small>${unitLive(u)}
       </span><i class="dot"></i></button>`).join("")}</div>` :
       `<div class="solo-msg">${c.online?"当前由指挥官独立处理，派工后将在这里显示执行者。":"这个兵团暂无执行者记录。"}</div>`;
   const count = runningCount(c);
@@ -387,6 +412,28 @@ async function feed(c, force = false) {
     $(".feed").innerHTML = `<p class="empty">${esc(e.message)}</p>`;
   }
 }
+function renderEditDiff(args) {
+  const hasOld = typeof args.old_str === "string" && args.old_str.length > 0;
+  const hasNew = typeof args.new_str === "string" && args.new_str.length > 0;
+  if (!hasOld && !hasNew) {
+    return (typeof args.old_str === "string" || typeof args.new_str === "string")
+      ? '<pre class="edit-diff"><span class="diff-empty">（空内容）</span></pre>'
+      : "";
+  }
+  const limit = 60;
+  const oldLines = hasOld ? args.old_str.split("\n") : [];
+  const newLines = hasNew ? args.new_str.split("\n") : [];
+  const maxOld = hasNew
+    ? Math.min(oldLines.length, Math.max(limit - newLines.length, Math.floor(limit / 2)))
+    : Math.min(oldLines.length, limit);
+  const maxNew = Math.min(newLines.length, limit - maxOld);
+  const parts = [];
+  for (let i = 0; i < maxOld; i++) parts.push(`<span class="diff-del">- ${esc(oldLines[i])}</span>`);
+  for (let i = 0; i < maxNew; i++) parts.push(`<span class="diff-add">+ ${esc(newLines[i])}</span>`);
+  const extra = oldLines.length - maxOld + newLines.length - maxNew;
+  if (extra > 0) parts.push(`<span class="diff-more">… +${extra} 行</span>`);
+  return `<pre class="edit-diff">${parts.join("")}</pre>`;
+}
 function approvals(force, stepNext = false) {
   const dialog = $("#decision");
   const waiting = corps.flatMap(c => c.pending_approvals.map(req => ({id:c.corps_id,req,target:c})));
@@ -412,18 +459,27 @@ function approvals(force, stepNext = false) {
   if (!next) return;
   const {req} = next;
   const pos = Math.max(0, peerWaiting.findIndex(w => w.req.approval_id === req.approval_id));
+  const isEditFile = req.tool_name === "edit_file" && req.arguments && typeof req.arguments === "object" && !Array.isArray(req.arguments);
+  const editFlags = isEditFile ? [
+    req.arguments.delete === true ? '<span class="badge danger">删除文件</span>' : "",
+    req.arguments.replace_all === true ? '<span class="badge warning">整文件替换</span>' : ""
+  ].filter(Boolean).join("") : "";
+  const bodyHtml = isEditFile
+    ? `<div class="row edit-meta"><strong class="mono clip" title="${esc(req.arguments.path || "")}">${esc(req.arguments.path || "")}</strong>${editFlags ? `<span class="badges">${editFlags}</span>` : ""}</div>${renderEditDiff(req.arguments)}<details class="raw-args"><summary class="small">原始参数 JSON</summary><pre>${esc(JSON.stringify(req.arguments, null, 2))}</pre></details>`
+    : `<pre>${esc(JSON.stringify(req.arguments,null,2))}</pre>`;
+  const noWhitelist = req.allow_whitelist === false;
   activeDialog = req.approval_id;
   dialog._target = next.target;
   dialog.innerHTML = `<div class="dialog-title"><h2 id="approval-title">${icon("alert",20)}需要你裁决${peerWaiting.length > 1 ? ` (${pos + 1}/${peerWaiting.length})` : ""}</h2>
       <div class="row">${peerWaiting.length > 1 ? '<button class="btn" data-action="next-approval">下一项</button>' : ""}<button class="icon" aria-label="稍后处理" data-action="later">${icon("close")}</button></div></div>
     <div class="alert waiting">${esc(req.audit_reason)}</div>
     <div class="row"><strong class="mono">${esc(req.actor)}</strong><code>${esc(req.tool_name)}</code></div>
-    <pre>${esc(JSON.stringify(req.arguments,null,2))}</pre>
+    ${bodyHtml}
     <span class="small">${esc(req.approval_id)}</span>
     <label for="note" class="label">补充说明（可选）</label><textarea id="note" rows="2" maxlength="512"></textarea>
     <div id="decision-error" role="alert"></div>
     <div class="controls"><button class="btn danger" data-verdict="reject">拒绝</button>
-      <button class="btn" data-verdict="allow_and_whitelist">放行并加入白名单</button>
+      <button class="btn" data-verdict="allow_and_whitelist"${noWhitelist ? ' disabled data-locked="1" title="参数已截断、脱敏或受策略限制，不可加入白名单"' : ""}>放行并加入白名单</button>
       <button class="btn primary" data-verdict="allow_once">放行本次</button></div>`;
   dialog.showModal();
 }
@@ -529,12 +585,36 @@ function event(e) {
     refresh();
   } else if (e.type === "subscribed") {
     scheduleRefresh(120);
+  } else if (e.type === "unit_state") {
+    const c = corps.find(row => row.corps_id === id);
+    if (!c || !Array.isArray(c.active_units)) return;
+    const u = c.active_units.find(item => item && e.actor && item.actor === e.actor)
+      || c.active_units.find(item => item && (
+        (e.actor && item.name === e.actor) ||
+        (e.name && (item.name === e.name || item.actor === e.name))
+      ));
+    if (!u) return;
+    if (typeof e.status === "string" && e.status) u.status = e.status;
+    if (typeof e.phase === "string" && e.phase) u.phase = e.phase;
+    if (typeof e.tool === "string") {
+      const changedTool = u.tool !== e.tool;
+      u.tool = e.tool;
+      if (typeof e.path === "string") u.path = e.path;
+      else if (changedTool) u.path = "";
+    } else if (typeof e.path === "string") {
+      u.path = e.path;
+    }
+    if (typeof e.output_tokens === "number" && Number.isFinite(e.output_tokens)) u.output_tokens = e.output_tokens;
+    if (typeof e.tok_s === "number" && Number.isFinite(e.tok_s)) u.tok_s = e.tok_s;
+    if (typeof e.cache_pct === "number" && Number.isFinite(e.cache_pct)) u.cache_pct = e.cache_pct;
+    if (typeof e.retry_sec === "number" && Number.isFinite(e.retry_sec)) u.retry_sec = e.retry_sec;
+    if (id === selected && current()) setHTML($("#topology"), graph(current()));
   } else {
     if (e.type==="model_request" || e.type==="user_input" ||
         (e.type==="upstream_retry" && e.actor===id)) {
       if (deltas.delete(id) && id===selected && current()) drawFeed(current(),lastLog||{});
     }
-    if (e.type==="model_request" || e.type==="session_meta" || e.type==="unit_state") return;
+    if (e.type==="model_request" || e.type==="session_meta") return;
     const p = e.payload || {};
     const label = [e.actor, p.name || p.tool_name, p.path, p.status, p.decision, p.text || p.summary || p.reason || p.content]
       .filter(Boolean).join(" · ").slice(0,320);
@@ -645,7 +725,7 @@ document.addEventListener("click", async ev => {
       }
     } catch (err) {
       if (id === activeDialog) $("#decision-error").textContent = err.message;
-      buttons.forEach(el => el.disabled = false);
+      buttons.forEach(el => { if (el.dataset.locked !== "1") el.disabled = false; });
     }
     return refresh(true);
   }

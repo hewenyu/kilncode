@@ -68,6 +68,91 @@ void Terminal::refresh_screen() {
     screen->refresh();
 }
 
+bool Terminal::drain_tool_typeahead() {
+    auto* screen = SessionScreen::current();
+    if (!screen || screen->in_overlay() || screen->details_open() || typeahead_paste_ ||
+        paste_state_.pasting || paste_state_.overflow || queue_paused_ || !route_ ||
+        queued_.size() >= 8)
+        return false;
+    if (position_ < history_.size() && !draft_.text.empty()) return false;
+    if ((!input_.text.empty() || !input_.blocks.empty()) && cursor_ != input_.text.size())
+        return false;
+    const auto current_route = route_();
+    if (current_route.empty() || (has_queued() && queue_route_ != current_route)) return false;
+
+    bool extracted = false;
+    while (queued_.size() < 8 && !screen->typeahead.empty()) {
+        const bool has_existing = !input_.text.empty() || !input_.blocks.empty();
+        Draft cand = has_existing ? input_ : Draft{};
+        bool in_paste = false, paste_cr = false;
+        std::string paste_buf;
+        size_t consumed = 0;
+        bool committed = false;
+
+        for (size_t i = 0; i < screen->typeahead.size(); ++i) {
+            const auto& tok = screen->typeahead[i];
+            if (in_paste) {
+                if (tok == "\033[201~") {
+                    in_paste = false;
+                    if (cand.bytes() + paste_buf.size() > input_limit) return extracted;
+                    cand.paste(cand.text.size(), paste_buf);
+                    paste_buf.clear();
+                } else if (paste_text(tok)) {
+                    for (char c : tok) {
+                        if (c != '\n' || !paste_cr) paste_buf += c == '\r' ? '\n' : c;
+                        paste_cr = c == '\r';
+                    }
+                    if (cand.bytes() + paste_buf.size() > input_limit) return extracted;
+                } else {
+                    return extracted;
+                }
+                continue;
+            }
+            if (tok == "\033[200~") {
+                in_paste = true;
+                paste_cr = false;
+                paste_buf.clear();
+                continue;
+            }
+            if (tok == "\r" || tok == "\t") {
+                auto expanded = cand.expand(false);
+                auto value = trim(expanded);
+                if (value.empty() || local_input(value) || login_argument(expanded))
+                    return extracted;
+                consumed = i + 1;
+                committed = true;
+                break;
+            }
+            if (text_key(tok)) {
+                if (cand.bytes() + tok.size() > input_limit) return extracted;
+                cand.text += tok;
+            } else {
+                // Preserve complex editing/navigation sequences for edit().
+                return extracted;
+            }
+        }
+
+        if (!committed) break;
+        queue_route_ = current_route;
+        queued_.push_back(std::move(cand));
+        for (size_t j = 0; j < consumed; ++j) screen->typeahead.pop_front();
+        if (has_existing) {
+            input_ = {};
+            draft_ = {};
+            cursor_ = 0;
+            position_ = history_.size();
+            if (!displaced_.text.empty()) {
+                input_ = std::move(displaced_);
+                displaced_ = {};
+                cursor_ = displaced_cursor_;
+                return true;
+            }
+        }
+        extracted = true;
+    }
+    return extracted;
+}
+
 void Terminal::clear_screen(const std::string& notice) {
     if (auto* screen = SessionScreen::current()) screen->clear(notice);
     else std::cerr << notice << "\n";
@@ -226,8 +311,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             else {
                 int room = size.cols - indent;
                 if (running)
-                    content += room >= 40 ? "可先写下一条 · 按 Tab 排队（当前步骤后注入）"
-                                          : (room >= 20 ? "可先写下一条 · Tab 排队" : "可先写下一条");
+                    content += room >= 42 ? "输入中途纠偏（Enter 立即引导 / Tab 排队）"
+                                          : (room >= 21 ? "Enter 纠偏 · Tab 排队" : "Enter 纠偏");
                 else if (room >= cells("输入任务，或按 / 查看命令")) content += "输入任务，或按 / 查看命令";
                 else if (room >= cells("输入任务，/ 查看命令")) content += "输入任务，/ 查看命令";
                 else content += room >= cells("/ 查看命令") ? "/ 查看命令" : "/";
@@ -537,7 +622,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             help = false;
             continue;
         }
-        if (running && key == "\t") {
+        if (running && (key == "\t" || key == "\r")) {
             auto value = trim(input_.expand(false));
             if (value.empty()) continue;
             if (local_input(value)) frame.notice = "本地命令和协作指令不能排队，请在空闲时发送";
@@ -550,11 +635,12 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 queue_route_ = frame.route;
                 queued_.push_back(std::move(input_));
                 reset();
+                if (key == "\r") frame.notice = "已加入中途引导 · 将在下一步或写入前注入";
             }
             continue;
         }
-        // Never block the transport on a picker or implicitly queue a second request.
-        if (running && (key == "\r" || key == "\022" || key == "\007")) continue;
+        // Never block the transport on a picker during an active turn.
+        if (running && (key == "\022" || key == "\007")) continue;
         if (!running && (key == "\007" || (text.empty() && key == "?"))) {
             help = !help;
             continue;

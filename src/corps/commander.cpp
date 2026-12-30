@@ -151,10 +151,9 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     };
     std::map<std::string, PendingWave> unverified;
     uint64_t response = 0;
-    TurnDelivery delivery;
     auto track = [&](const std::string& name, const Json& args, const std::string& status,
                      const std::string& id, const Json& details) {
-        if (interactive_) delivery.record(name, args, status, details);
+        if (!unit_.active()) delivery_.record(name, args, status, details);
         auto path = args.is_object() && args.contains("path") ? dump(args.at("path")) : "";
         // Only a retry of the same plugin action or shell command resolves its failure.
         // Don't expose arbitrary arguments in the report; point to the failing call in the log.
@@ -170,7 +169,8 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         }
         if (status == "ok")
             blocked.erase(key);
-        else if (plugin || status == "denied" || name == "edit_file" || name == "shell")
+        else if (status != "skipped_by_steering" &&
+                 (plugin || status == "denied" || name == "edit_file" || name == "shell"))
             blocked[key] = plugin ? name + " (" + id + "): " + status
                            : name == "shell" ? "shell (" + id + "): " + status + " [" +
                                                    sha256(args.is_object() && args.contains("command") &&
@@ -228,9 +228,16 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         }
     } done{busy_, telemetry_};
     user = cfg_.clean(trim(user));
+    const bool resume_halted = halted_turn_ && !continuing &&
+                               (user == "继续" || user == "continue" || user == "Continue" ||
+                                user == "CONTINUE");
+    halted_turn_ = false;
     if (!continuing) {
         if (user.empty()) throw Error("empty task");
-        changes_.clear();
+        if (!resume_halted) {
+            changes_.clear();
+            delivery_.reset();
+        }
         turn_id_ = unit_.active() ? unit_.turn_id : log_->seq() + 1;
         meta_.update({{"task", clip(user, 800)},
                       {"summary", ""},
@@ -276,16 +283,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     for (int step = 0; step < opt_.steps; ++step) {
         check();
         sync_board();
-        if (step > 0 && !unit_.active() && terminal_) {
-            std::string steering;
-            while (terminal_->take_queued(steering)) {
-                steering = cfg_.clean(trim(steering));
-                if (!steering.empty()) {
-                    log_->append("context_note", {{"source", "user_steering"}, {"text", steering}});
-                    std::cerr << "  ↳ 已注入补充指令: " << one_line(steering, 120) << "\n";
-                }
-            }
-        }
+        if (step > 0) consume_steering(false);
         auto note = tools_.hooks("pre_turn", {{"task", meta_.value("task", "")}, {"step", step + 1}});
         if (!note.empty()) log_->append("context_note", {{"source", "pre_turn"}, {"text", note}});
         // Every call in this response must match the definitions sent in this step.
@@ -348,12 +346,15 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             // packet belongs to the next prompt, not the busy editor.
             check();
         };
+        int64_t attempt_wall_start_ms = now_ms();
         auto retry = [&](const Json& data) {
             before_commit();
             waiting.flush();
             log_->append("upstream_retry", data, nullptr, &used);
             ++attempt;
             telemetry_.reset_attempt();
+            attempt_wall_start_ms = now_ms();
+            telemetry_.timing.request_sent_ms = attempt_wall_start_ms;
             if (output) std::cerr << "\n  本次输出未完成，以上草稿已作废。";
             output = false;
             if (!unit_.active())
@@ -367,6 +368,8 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         };
         Json reply;
         try {
+            attempt_wall_start_ms = now_ms();
+            telemetry_.timing.request_sent_ms = attempt_wall_start_ms;
             reply = exchange_model(cfg_, used, body, pump, delta, retry, on_progress);
         } catch (const AuthenticationError& e) {
             if (interactive_ && !step && !continuing && !inbound) throw RejectedInput(e.what());
@@ -378,7 +381,10 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             auto extra = std::chrono::duration_cast<std::chrono::milliseconds>(
                              Clock::now() - telemetry_.thinking_started)
                              .count();
-            if (extra > 0) telemetry_.thinking_ms += extra;
+            if (extra > 0) {
+                telemetry_.thinking_ms += extra;
+                telemetry_.timing.thinking_ms += extra;
+            }
             telemetry_.in_thinking = false;
             telemetry_.thinking_started = {};
         }
@@ -412,6 +418,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             out_payload["truncated"] = true;
             out_payload["stop_reason"] = reply.value("stop_reason", "max_output_tokens");
         }
+        record_step_metrics(out_payload, attempt_wall_start_ms);
         log_->append("assistant_output", std::move(out_payload),
                      reply.value("provider_opaque", Json(nullptr)), &used);
         response = log_->seq();
@@ -458,7 +465,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             reply_pending(msg);
             meta_["unfinished"] = false;
             transition(CorpsState::Idle);
-            if (interactive_) std::cerr << delivery.render(cfg_, changes_, cache_rate_);
+            if (interactive_) std::cerr << delivery_.render(cfg_, changes_, cache_rate_);
             Json risks = Json::array();
             for (auto& [key, risk] : blocked) risks.push_back(risk);
             Json turn_result = {{"actor", actor_},     {"ok", blocked.empty()},
@@ -479,8 +486,14 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             if (batch && call.at("name") == "spawn_unit") row["wave_member"] = i + 1;
             log_->append("tool_call", std::move(row), nullptr, &used);
         }
+        if (!live && !unit_.active() && !opt_.headless && !calls.empty() && !trim(msg).empty())
+            std::cerr << "  • " << printable(trim(msg)) << "\n" << std::flush;
         for (size_t i = 0; i < calls.size();) {
             check();
+            if (!unit_.active() && terminal_ && consume_steering(true)) {
+                skip_remaining_calls_for_steering(calls, i, used, track);
+                break;
+            }
             const auto& call = calls.at(i);
             auto name = batch ? "spawn_unit" : call.value("name", "");
             const auto& args = call.at("arguments");
@@ -548,19 +561,6 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         }
     }
     throw Error("max_turns reached; check the recorded results before continuing");
-}
-
-void Corps::halt(const std::string& reason) {
-    close_pending(actor_);
-    approvals_.clear_console();
-    meta_["last_error"] = reason;
-    meta_["tool"] = "";
-    if (!unit_.active()) {
-        log_->append("corps_halted", {{"reason", reason}, {"attempts", cfg_.attempts}});
-        transition(CorpsState::Halted);
-        std::cerr << "\n\033[1;31m  HALTED  " << actor_ << "  " << printable(reason) << "\033[0m\n"
-                  << "  kilncode resume " << actor_ << "\n";
-    }
 }
 
 int Corps::run() {
@@ -740,9 +740,11 @@ int Corps::run() {
                     transition(CorpsState::Halted);
                 } catch (...) {
                 }
+                halted_turn_ = true;
                 std::cerr << "\n\033[1;31m  连续 " << cfg_.attempts << " 次请求失败已暂停  "
                           << printable(reason) << "\033[0m\n"
                           << "  可重新发送、切换 /model 或输入 /quit 退出\n";
+                render_interrupted_delivery("已暂停");
                 continue;
             }
             screen.leave();
@@ -776,6 +778,7 @@ int Corps::run() {
                 } catch (...) {
                 }
                 transition(CorpsState::Idle);
+                render_interrupted_delivery(cancelled ? "已中止" : "异常中断");
             } else {
                 close_pending(actor_);
                 if (interactive_ || opt_.headless) poll(nullptr, 0, 200);

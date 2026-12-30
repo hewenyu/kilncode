@@ -143,6 +143,14 @@ std::string SessionScreen::pulse_line(int cols, const TelemetrySnapshot& snap, b
     if (snap.context_pct >= 0) metrics += " · 上下文 " + std::to_string(snap.context_pct) + "%";
 
     std::string full = prefix + " " + label + "… (" + metrics + ")";
+    if (!action_.empty() && !tool_preview_.empty() && cols >= 68) {
+        int budget = std::min(std::max(10, cols / 4), cols - cells(full) - 3);
+        if (budget >= 10) {
+            std::string with_preview =
+                prefix + " " + label + " · " + line(tool_preview_, budget) + "… (" + metrics + ")";
+            if (cells(with_preview) <= cols) return with_preview;
+        }
+    }
     if (cells(full) <= cols) return full;
 
     // Narrow fallback: prioritize label, elapsed/retry, cache, and token readout.
@@ -161,7 +169,7 @@ std::string SessionScreen::mode_strip(int cols, const TelemetrySnapshot& snap, b
     std::string lead = "▸▸ " + mode + (running ? " (Shift+Tab)" : "");
     std::string core;
     if (running) {
-        core = draft ? "Esc / Ctrl+C 中止 · Tab 排队" : "Esc 中止 · Ctrl+C 任务菜单";
+        core = draft ? "Enter 纠偏 · Tab 排队 · Esc 中止" : "Esc 中止 · Ctrl+C 任务菜单";
     } else {
         core = "Esc 中止";
     }

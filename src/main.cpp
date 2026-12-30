@@ -20,7 +20,7 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode board <子命令> [选项]            无指挥官蜂群看板（open/takeover/dispatch/complete/list/read/approve/stop/close/resume）
   kilncode resume 代号或session_id [任务]   续接历史兵团或无指挥官蜂群看板
   kilncode ls | status [代号] [--all]       查看本工作区或跨项目态势
-  kilncode models | plugins                查看可选模型、思考等级或插件
+  kilncode models | plugins | skills       查看可选模型、思考等级、插件或工作区技能
   kilncode provider add 名称 --base-url URL --model 模型 --api-key-env 变量名
                        [--protocol responses|messages]  新增全局 API 提供商
   kilncode ui [--port 端口]                启动仅本机可用的图形控制台
@@ -30,7 +30,7 @@ constexpr auto help = R"(kilncode  ·  C++20 终端编程助手
   kilncode sessions | show [代号]           查阅主会话和执行者存档
   kilncode context [代号] [--step N]        还原模型输入
   kilncode stats | scripts [关键词]          汇总调用或查看实际脚本
-  kilncode candidates | forge 哈希 插件名     聚类重复命令或生成插件
+  kilncode candidates | forge [--skill] 哈希 名称  聚类重复命令或生成插件/技能
   kilncode journal [代号] [--repair]       查看变更，显式修复待确认记录
   kilncode rollback 代号 [轮次]             仅在版本仍匹配时回滚
   kilncode clean 代号 | clean --all         清理指定离线兵团或本工作区全部离线历史
@@ -117,13 +117,13 @@ int cli(int argc, char** argv) {
         cli_executor_effort;
     std::string model, provider, base_url, key_env, protocol;
     bool literal = false, all = false, urgent = false, port_set = false, steps_set = false;
-    bool board_flag_used = false;
+    bool board_flag_used = false, skill_flag = false;
     std::set<std::string> flags;
     std::string duplicate;
     int slots = 0;
     static const std::set<std::string> commands = {
         "status",  "ls",       "resume",  "run",   "swarm",   "board",      "models",     "ui",
-        "overview", "plugins", "sessions", "show",    "stats", "scripts", "candidates", "forge",
+        "overview", "plugins", "skills",  "sessions", "show", "stats", "scripts", "candidates", "forge",
         "journal", "rollback", "context", "send",  "rpc",     "clean",      "provider"};
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -249,7 +249,9 @@ int cli(int argc, char** argv) {
         } else if (arg == "--limit") {
             bopt.limit = number(value(), 1, 200);
             board_flag_used = true;
-        } else if (arg.starts_with('-'))
+        } else if (arg == "--skill")
+            skill_flag = true;
+        else if (arg.starts_with('-'))
             throw Error("unknown option: " + arg.substr(0, arg.find('=')));
         else if (opt.command.empty()) {
             if (!commands.contains(arg)) throw Error(unknown_command(arg, commands));
@@ -263,12 +265,14 @@ int cli(int argc, char** argv) {
     const bool run_cmd = cmd.empty() || cmd == "run" || cmd == "swarm" || cmd == "resume";
     const bool board_cmd = cmd == "board";
     if (!duplicate.empty()) throw Error("duplicate option: " + duplicate);
+    if (skill_flag && cmd != "forge") throw Error("--skill requires forge");
+    if (skill_flag) a.insert(a.begin(), "--skill");
     if (literal && a.empty()) throw Error("expected a task or argument after --");
     if ((cmd == "run" || cmd.empty()) && !opt.headless &&
         (a.empty() ? cmd == "run" && isatty(STDIN_FILENO) : trim(join(a)).empty()))
         throw Error("use kilncode run \"任务\" or pipe a task on stdin");
     static const std::set<std::string> no_args = {
-        "models", "plugins", "sessions", "stats", "candidates", "ui", "overview"};
+        "models", "plugins", "skills", "sessions", "stats", "candidates", "ui", "overview"};
     static const std::set<std::string> optional_arg = {
         "show", "context", "journal", "scripts", "status", "ls"};
     if (no_args.contains(cmd) && !a.empty()) throw Error(cmd + " takes no positional arguments");

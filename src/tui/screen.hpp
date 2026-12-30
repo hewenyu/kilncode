@@ -5,6 +5,7 @@
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <ostream>
 #include <vector>
 
@@ -39,7 +40,10 @@ class SessionScreen final : private std::streambuf {
     Clock::time_point next_{};
     int phase_ = 0;
     Clock::time_point turn_start_{}, next_beat_{};
-    std::string action_, read_line_, read_names_;
+    std::string action_, read_line_, read_names_, tool_preview_;
+    std::optional<StepTiming> last_timing_;
+    std::string reasoning_summary_;
+    std::deque<std::string> saved_typeahead_;
     int read_count_ = 0;
     int64_t read_ms_ = 0;
     std::deque<std::string> events_;
@@ -75,6 +79,9 @@ class SessionScreen final : private std::streambuf {
     }
     TelemetrySnapshot telemetry() const;
     void record_thinking(int64_t ms);
+    void update_tool_preview(std::string_view chunk);
+    void record_step_timing(const StepTiming& timing);
+    void record_reasoning_summary(std::string_view summary);
     void overlay(bool active);
     void open_approval_pane(const std::vector<std::string>& card_rows);
     bool in_overlay() const { return overlay_; }

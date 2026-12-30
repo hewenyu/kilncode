@@ -144,13 +144,41 @@ std::vector<std::string> approval_card_lines(const Json& req, int cols, bool can
                args.at("path").is_string()) {
         rows.push_back("  文件: " +
                        line(printable(args.at("path").get<std::string>()), std::max(12, cols - 8)));
-        if (args.contains("old_str") && args.at("old_str").is_string() &&
-            !args.at("old_str").get<std::string>().empty())
-            rows.push_back("  - " + line(one_line(args.at("old_str").get<std::string>(), 200),
-                                         std::max(12, cols - 4)));
-        if (args.contains("new_str") && args.at("new_str").is_string())
-            rows.push_back("  + " + line(one_line(args.at("new_str").get<std::string>(), 200),
-                                         std::max(12, cols - 4)));
+        const bool is_delete = args.contains("delete") && args.at("delete").is_boolean() &&
+                               args.at("delete").get<bool>();
+        const bool is_replace_all = args.contains("replace_all") &&
+                                    args.at("replace_all").is_boolean() &&
+                                    args.at("replace_all").get<bool>();
+        if (is_delete) rows.push_back("  [删除文件]");
+        if (is_replace_all) rows.push_back("  [整文件替换]");
+        auto push_diff = [&](const char* marker, const std::string& content) {
+            constexpr size_t max_lines = 8;
+            const int room = std::max(12, cols - 4);
+            std::vector<std::string> lines;
+            size_t pos = 0;
+            while (pos <= content.size()) {
+                auto nl = content.find('\n', pos);
+                auto part = content.substr(pos, nl == content.npos ? content.size() - pos : nl - pos);
+                if (!part.empty() && part.back() == '\r') part.pop_back();
+                lines.push_back(std::move(part));
+                if (nl == content.npos) break;
+                pos = nl + 1;
+            }
+            if (lines.size() > 1 && lines.back().empty()) lines.pop_back();
+            const size_t shown = std::min(lines.size(), max_lines);
+            for (size_t i = 0; i < shown; ++i)
+                rows.push_back(std::string(marker) + line(printable(lines[i]), room));
+            if (lines.size() > shown)
+                rows.push_back("  … (+" + std::to_string(lines.size() - shown) + " 行)");
+        };
+        if (args.contains("old_str") && args.at("old_str").is_string()) {
+            const auto& old_str = args.at("old_str").get_ref<const std::string&>();
+            if (!old_str.empty()) push_diff("  - ", old_str);
+        }
+        if (args.contains("new_str") && args.at("new_str").is_string()) {
+            const auto& new_str = args.at("new_str").get_ref<const std::string&>();
+            if (!is_delete || !new_str.empty()) push_diff("  + ", new_str);
+        }
     } else {
         push_wrapped("  ", args_text);
     }
