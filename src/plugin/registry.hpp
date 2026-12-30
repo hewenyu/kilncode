@@ -12,10 +12,14 @@ struct Plugin {
     Clock::time_point last{};
     bool busy = false;
 };
+struct SkillSummary {
+    std::string name, trigger, rel_path;
+};
 class Registry {
     const Settings& cfg_;
     int unit_channel_;
     std::map<std::string, Plugin> items_;
+    std::vector<SkillSummary> skills_;
     int serial_ = 0;
 
   public:
@@ -23,6 +27,7 @@ class Registry {
     void reload();
     void reap();
     Json list() const;
+    const std::vector<SkillSummary>& skills() const { return skills_; }
     bool global(const std::string& name) const;
     std::string fingerprint(const std::string& name) const;
     std::string executable_preview(const std::string& name) const;

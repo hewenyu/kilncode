@@ -210,13 +210,18 @@ Child::~Child() {
 
 Result Child::communicate(const std::string& input, bool daemon, int timeout, const Pump& pump,
                            const std::function<std::string(std::string)>& clean,
-                           size_t redact_margin) {
+                           size_t redact_margin,
+                           const std::function<void(std::string_view)>& on_output) {
     if (timeout < 1 || timeout > 86400) throw Error("timeout must be 1..86400 seconds");
     const auto deadline = Clock::now() + std::chrono::seconds(timeout);
     constexpr size_t kOutCap = 1024 * 1024;
     constexpr size_t kErrCap = 16384;
+    constexpr size_t kPreviewCap = 512;
     const size_t margin =
         clean ? std::clamp<size_t>(std::max<size_t>(redact_margin, 256), 256, 256 * 1024) : 0;
+    const bool stream_preview = !daemon && static_cast<bool>(on_output);
+    size_t last_emitted_end = 0;
+    Clock::time_point last_full_clean{};
     std::string err;
     size_t sent = 0;
     bool stdout_clipped = false, stderr_clipped = false;
@@ -228,6 +233,68 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
         }
         return text;
     };
+    auto emit_preview = [&](bool eof) {
+        if (!stream_preview) return;
+        size_t safe_end = pending_.size();
+        if (clean && !eof) {
+            // Hold back the incomplete trailing line while streaming so secrets split across
+            // read() boundaries cannot leak before redaction sees the full token.
+            auto nl = pending_.rfind('\n');
+            if (nl == std::string::npos) return;
+            safe_end = nl + 1;
+        }
+        if (safe_end == 0 || (!eof && safe_end == last_emitted_end)) return;
+        std::string preview;
+        if (clean && !eof) {
+            const size_t raw_start =
+                safe_end > margin + kPreviewCap ? safe_end - (margin + kPreviewCap) : 0;
+            const size_t raw_len = safe_end - raw_start;
+            preview = clean(pending_.substr(raw_start, raw_len));
+            if (raw_start > 0 && preview.size() != raw_len) {
+                // Redaction changed window length; fall back to a throttled full-prefix clean so
+                // tail-slicing cannot pull in an unredacted suffix from before raw_start.
+                const auto now = Clock::now();
+                if (last_full_clean != Clock::time_point{} &&
+                    now - last_full_clean < std::chrono::milliseconds(50))
+                    return;
+                last_full_clean = now;
+                preview = clean(pending_.substr(0, safe_end));
+            }
+        } else if (clean && eof) {
+            preview = pending_;
+        } else {
+            size_t start = safe_end > kPreviewCap ? safe_end - kPreviewCap : 0;
+            if (start > 0) {
+                while (start < safe_end &&
+                       (static_cast<unsigned char>(pending_[start]) & 0xc0) == 0x80)
+                    ++start;
+            }
+            preview = pending_.substr(start, safe_end - start);
+        }
+        if (preview.size() > kPreviewCap) {
+            size_t start = preview.size() - kPreviewCap;
+            while (start < preview.size() &&
+                   (static_cast<unsigned char>(preview[start]) & 0xc0) == 0x80)
+                ++start;
+            preview.erase(0, start);
+        }
+        if (!eof && !clean && !preview.empty()) {
+            size_t back = 0;
+            while (back < preview.size() && back < 3 &&
+                   (static_cast<unsigned char>(preview[preview.size() - back - 1]) & 0xc0) == 0x80)
+                ++back;
+            if (back < preview.size()) {
+                unsigned char lead = static_cast<unsigned char>(preview[preview.size() - back - 1]);
+                size_t need = (lead & 0xe0) == 0xc0   ? 2
+                              : (lead & 0xf0) == 0xe0 ? 3
+                              : (lead & 0xf8) == 0xf0 ? 4
+                                                      : 1;
+                if (need > 1 && back + 1 < need) preview.resize(preview.size() - back - 1);
+            }
+        }
+        last_emitted_end = safe_end;
+        if (!preview.empty()) on_output(preview);
+    };
     auto complete = [&](std::string text, std::string status = "ok") {
         Result result{std::move(text), std::move(status)};
         if (stderr_clipped) result.details["stderr_truncated"] = true;
@@ -235,8 +302,9 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
         return result;
     };
     auto drain = [&](Fd& fd, std::string& output, size_t cap, bool& clipped,
-                     const Clock::time_point* drain_deadline = nullptr) {
+                     const Clock::time_point* drain_deadline = nullptr, bool emit = false) {
         const bool to_eof = drain_deadline != nullptr;
+        bool got_bytes = false;
         std::array<char, 8192> buf;
         for (int i = 0; fd && (to_eof || i < 32); ++i) {
             if (interrupted) break;
@@ -264,9 +332,11 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
             size_t size = static_cast<size_t>(n);
             size_t keep = std::min(size, cap - output.size());
             output.append(buf.data(), keep);
+            if (keep > 0) got_bytes = true;
             if (keep < size) clipped = true;
             if (interrupted || (to_eof && Clock::now() >= *drain_deadline)) break;
         }
+        if (emit && got_bytes && !interrupted) emit_preview(false);
     };
     for (;;) {
         if (pump) pump();
@@ -286,7 +356,7 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
                 writer_ = Fd();
         }
         if (sent == input.size() && !daemon) writer_ = Fd();
-        drain(reader_, pending_, kOutCap + margin, stdout_clipped);
+        drain(reader_, pending_, kOutCap + margin, stdout_clipped, nullptr, stream_preview);
         drain(errors_, err, kErrCap + margin, stderr_clipped);
         if (daemon) {
             if (stdout_clipped || pending_.size() > kOutCap) throw Error("daemon response too large");
@@ -303,7 +373,7 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
         }
         if (reap()) {
             const auto grace = std::min(deadline, Clock::now() + std::chrono::milliseconds(150));
-            drain(reader_, pending_, kOutCap + margin, stdout_clipped, &grace);
+            drain(reader_, pending_, kOutCap + margin, stdout_clipped, &grace, stream_preview);
             drain(errors_, err, kErrCap + margin, stderr_clipped, &grace);
             stop();
             if (interrupted) throw Cancelled("interrupted");
@@ -312,10 +382,12 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
                 return complete("daemon exited before replying: " + clip(cleaned_err, 600),
                                 "error");
             }
+            const size_t raw_pending_size = pending_.size();
             if (clean && !daemon) {
                 pending_ = sanitize(std::move(pending_), kOutCap, stdout_clipped);
                 err = sanitize(std::move(err), kErrCap, stderr_clipped);
             }
+            if (stream_preview && raw_pending_size > last_emitted_end) emit_preview(true);
             if (stdout_clipped && pending_.find("[truncated]") == std::string::npos)
                 pending_ += "\n[truncated]";
             if (WIFEXITED(status_) && WEXITSTATUS(status_) == 0) return complete(std::move(pending_));
@@ -332,7 +404,8 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
 
 Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
                      const std::function<std::string(std::string)>& clean,
-                     size_t redact_margin, bool direct_exec) {
+                     size_t redact_margin, bool direct_exec,
+                     const std::function<void(std::string_view)>& on_output) {
     auto command = args.at("command").get<std::string>();
     auto trimmed = trim(command);
     if (trimmed.empty()) throw Error("empty shell command");
@@ -344,8 +417,8 @@ Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
         argv = {"/bin/sh", "-c", command};
     }
     Child proc(argv, true, unit_channel);
-    auto result =
-        proc.communicate("", false, args.value("timeout_sec", 90), pump, clean, redact_margin);
+    auto result = proc.communicate("", false, args.value("timeout_sec", 90), pump, clean,
+                                   redact_margin, on_output);
     if (result.status == "ok") {
         if (args.contains("verify_wave") && !trim(result.content).empty())
             result.details["check_output"] = true;

@@ -392,7 +392,7 @@ std::string Terminal::Frame::progress(int cols, bool draft) const {
     std::string s = panel.color ? dots[(ms / 120) % 10] : "+";
     std::string phase = streaming ? "整理回复" : "思考中";
     s += " " + phase + "… (" + SessionScreen::format_elapsed(ms) + ")";
-    std::string keys = draft ? "Esc / Ctrl+C 中止 · Tab 排队" : "Esc 中止 · Ctrl+C 任务菜单";
+    std::string keys = draft ? "Enter 纠偏 · Tab 排队 · Esc 中止" : "Esc 中止 · Ctrl+C 任务菜单";
     if (cells(s + "  ·  " + keys) > cols) return line(keys, cols);
     return s + "  ·  " + keys;
 }

@@ -113,6 +113,192 @@ std::string redact_error_text(std::string text, const TransportOptions& config) 
     return text;
 }
 
+std::string_view tool_target_key(std::string_view name) {
+    if (name == "read_file" || name == "edit_file") return "path";
+    if (name == "shell") return "command";
+    return {};
+}
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7f) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7ff) {
+        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else if (cp <= 0xffff) {
+        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else if (cp <= 0x10ffff) {
+        out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    }
+}
+
+int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool parse_hex4(std::string_view s, size_t pos, uint32_t& out) {
+    if (pos + 4 > s.size()) return false;
+    uint32_t val = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        int d = hex_digit(s[pos + i]);
+        if (d < 0) return false;
+        val = (val << 4) | static_cast<uint32_t>(d);
+    }
+    out = val;
+    return true;
+}
+
+// Reads a JSON string starting immediately after the opening quote.
+// When max_bytes > 0, succeeds once the closing quote or ~max_bytes UTF-8 bytes are reached.
+bool read_json_string(std::string_view s, size_t& pos, std::string* out, size_t max_bytes = 0) {
+    while (pos < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[pos]);
+        if (c == '"') {
+            ++pos;
+            return true;
+        }
+        if (c == '\\') {
+            if (pos + 1 >= s.size()) return false;
+            char esc = s[pos + 1];
+            pos += 2;
+            std::string decoded;
+            switch (esc) {
+            case '"': decoded = "\""; break;
+            case '\\': decoded = "\\"; break;
+            case '/': decoded = "/"; break;
+            case 'b': decoded = "\b"; break;
+            case 'f': decoded = "\f"; break;
+            case 'n': decoded = "\n"; break;
+            case 'r': decoded = "\r"; break;
+            case 't': decoded = "\t"; break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!parse_hex4(s, pos, cp)) return false;
+                pos += 4;
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if (pos + 6 > s.size() || s[pos] != '\\' || s[pos + 1] != 'u') return false;
+                    uint32_t low = 0;
+                    if (!parse_hex4(s, pos + 2, low)) return false;
+                    pos += 6;
+                    if (low >= 0xdc00 && low <= 0xdfff)
+                        cp = 0x10000 + (((cp - 0xd800) << 10) | (low - 0xdc00));
+                    else
+                        cp = '?';
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                    cp = '?';
+                }
+                if (out) append_utf8(decoded, cp);
+                break;
+            }
+            default: decoded.push_back(esc); break;
+            }
+            if (out) {
+                if (max_bytes && out->size() + decoded.size() > max_bytes && !out->empty())
+                    return true;
+                *out += decoded;
+                if (max_bytes && out->size() >= max_bytes) return true;
+            }
+            continue;
+        }
+        size_t next = pos + 1;
+        if (c >= 0x80) {
+            while (next < s.size() && (static_cast<unsigned char>(s[next]) & 0xc0) == 0x80)
+                ++next;
+            if (next == s.size()) {
+                size_t expected = (c >= 0xf0) ? 4 : (c >= 0xe0) ? 3 : (c >= 0xc0) ? 2 : 1;
+                if (next - pos < expected) return false;
+            }
+        }
+        if (out) {
+            size_t len = next - pos;
+            if (max_bytes && out->size() + len > max_bytes && !out->empty()) return true;
+            out->append(s.data() + pos, len);
+            if (max_bytes && out->size() >= max_bytes) return true;
+        }
+        pos = next;
+    }
+    return false;
+}
+
+bool skip_json_ws(std::string_view s, size_t& pos) {
+    while (pos < s.size() &&
+           (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n'))
+        ++pos;
+    return pos < s.size();
+}
+
+bool skip_json_value(std::string_view s, size_t& pos) {
+    if (!skip_json_ws(s, pos)) return false;
+    char c = s[pos];
+    if (c == '"') {
+        ++pos;
+        return read_json_string(s, pos, nullptr, 0);
+    }
+    if (c == '{' || c == '[') {
+        int depth = 1;
+        ++pos;
+        while (pos < s.size() && depth > 0) {
+            char ch = s[pos++];
+            if (ch == '"') {
+                if (!read_json_string(s, pos, nullptr, 0)) return false;
+            } else if (ch == '{' || ch == '[') {
+                ++depth;
+            } else if (ch == '}' || ch == ']') {
+                --depth;
+            }
+        }
+        return depth == 0;
+    }
+    while (pos < s.size()) {
+        char ch = s[pos];
+        if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' ||
+            ch == '\n')
+            return true;
+        ++pos;
+    }
+    return false;
+}
+
+std::string peek_json_string_field(std::string_view partial_json, std::string_view key) {
+    size_t pos = 0;
+    if (!skip_json_ws(partial_json, pos) || partial_json[pos] != '{') return {};
+    ++pos;
+    bool first = true;
+    while (skip_json_ws(partial_json, pos)) {
+        if (partial_json[pos] == '}') return {};
+        if (!first) {
+            if (partial_json[pos] != ',') return {};
+            ++pos;
+            if (!skip_json_ws(partial_json, pos)) return {};
+        }
+        first = false;
+        if (partial_json[pos] != '"') return {};
+        ++pos;
+        std::string field;
+        if (!read_json_string(partial_json, pos, &field, 0)) return {};
+        if (!skip_json_ws(partial_json, pos) || partial_json[pos] != ':') return {};
+        ++pos;
+        if (!skip_json_ws(partial_json, pos)) return {};
+        if (field == key) {
+            if (partial_json[pos] != '"') return {};
+            ++pos;
+            std::string value;
+            if (!read_json_string(partial_json, pos, &value, 64)) return {};
+            return value;
+        }
+        if (!skip_json_value(partial_json, pos)) return {};
+    }
+    return {};
+}
+
 class Decoder {
     struct ToolSlot {
         std::optional<int64_t> output_index;
@@ -121,6 +307,7 @@ class Decoder {
         Json item = Json::object();
         std::string streamed_args;
         bool done = false;
+        bool target_emitted = false;
     };
 
     TextSink output_;
@@ -128,6 +315,7 @@ class Decoder {
     ProgressSink progress_;
     StreamPhase current_phase_ = StreamPhase::Connecting;
     std::string current_tool_;
+    std::string current_target_;
     bool phase_emitted_ = false;
     size_t ascii_rem_ = 0;
     std::string text_;
@@ -142,6 +330,7 @@ class Decoder {
     std::vector<Json> done_reasoning_;
     Json opaque_ = Json::array();
     std::map<int, Json> blocks_;
+    std::set<int> target_emitted_blocks_;
     std::string stop_reason_;
     bool finished_ = false;
 
@@ -163,25 +352,32 @@ class Decoder {
         return ascii_toks + wide;
     }
 
-    void emit_phase(StreamPhase phase, std::string tool = {}) {
+    void emit_phase(StreamPhase phase, std::string tool = {}, std::string target = {}) {
         if (!progress_) return;
-        if (phase_emitted_ && phase == current_phase_ && tool == current_tool_) return;
+        if (phase_emitted_ && phase == current_phase_ && tool == current_tool_ &&
+            target == current_target_)
+            return;
         current_phase_ = phase;
         current_tool_ = std::move(tool);
+        current_target_ = std::move(target);
         phase_emitted_ = true;
         StreamProgress ev;
         ev.kind = StreamProgress::Kind::Phase;
         ev.phase = current_phase_;
         ev.tool_name = current_tool_;
+        ev.tool_target = current_target_;
         progress_(ev);
     }
 
-    void emit_delta(std::string_view chunk, bool visible) {
+    void emit_delta(std::string_view chunk, bool visible,
+                    std::string_view reasoning_summary = {}) {
         if (!progress_ || chunk.empty()) return;
         StreamProgress ev;
         ev.kind = StreamProgress::Kind::Delta;
         ev.phase = current_phase_;
         ev.tool_name = current_tool_;
+        ev.tool_target = current_target_;
+        if (!reasoning_summary.empty()) ev.reasoning_summary = std::string(reasoning_summary);
         ev.delta_bytes = chunk.size();
         ev.delta_tokens_est = consume_delta_tokens(chunk);
         ev.is_visible_text = visible;
@@ -194,6 +390,7 @@ class Decoder {
         ev.kind = StreamProgress::Kind::Usage;
         ev.phase = current_phase_;
         ev.tool_name = current_tool_;
+        ev.tool_target = current_target_;
         auto get_opt = [&](const char* key) -> int64_t {
             if (!usage_.contains(key) || !usage_.at(key).is_number_integer()) return -1;
             return std::max<int64_t>(0, usage_.at(key).get<int64_t>());
@@ -473,7 +670,9 @@ class Decoder {
                 emit_usage(true);
             }
         } else if (type == "content_block_start") {
-            auto& block = blocks_[e.at("index").get<int>()] = e.at("content_block");
+            int index = e.at("index").get<int>();
+            target_emitted_blocks_.erase(index);
+            auto& block = blocks_[index] = e.at("content_block");
             auto bt = str_or(block, "type");
             if (bt == "thinking" || bt == "redacted_thinking") {
                 emit_phase(StreamPhase::Thinking);
@@ -485,7 +684,8 @@ class Decoder {
             }
         } else if (type == "content_block_delta") {
             const auto& delta = e.at("delta");
-            auto it = blocks_.find(e.at("index").get<int>());
+            int index = e.at("index").get<int>();
+            auto it = blocks_.find(index);
             if (it == blocks_.end())
                 throw TransportError("malformed API event: unknown content block index");
             auto& block = it->second;
@@ -510,7 +710,19 @@ class Decoder {
             if (dt == "input_json_delta") {
                 auto chunk = str_or(delta, "partial_json");
                 if (!block.contains("parts")) block["parts"] = "";
-                block.at("parts").get_ref<std::string&>() += chunk;
+                auto& parts = block.at("parts").get_ref<std::string&>();
+                parts += chunk;
+                if (!chunk.empty() && !target_emitted_blocks_.contains(index) &&
+                    parts.size() <= 16384) {
+                    auto name = str_or(block, "name");
+                    if (auto key = tool_target_key(name); !key.empty()) {
+                        auto target = peek_json_string_field(parts, key);
+                        if (!target.empty()) {
+                            target_emitted_blocks_.insert(index);
+                            emit_phase(StreamPhase::PreparingTool, name, std::move(target));
+                        }
+                    }
+                }
                 emit_delta(chunk, false);
             }
         } else if (type == "content_block_stop") {
@@ -530,6 +742,7 @@ class Decoder {
                 call(block, args);
             }
             if (bt == "thinking" || bt == "redacted_thinking") opaque_.push_back(block);
+            target_emitted_blocks_.erase(index);
             blocks_.erase(it);
         } else if (type == "message_delta") {
             usage(e);
@@ -581,8 +794,11 @@ class Decoder {
         } else if (type == "response.output_text.delta") {
             emit_phase(StreamPhase::Responding);
             text(str_or(e, "delta"));
-        } else if (type == "response.reasoning_summary_text.delta" ||
-                   type == "response.reasoning_text.delta") {
+        } else if (type == "response.reasoning_summary_text.delta") {
+            emit_phase(StreamPhase::Thinking);
+            auto chunk = str_or(e, "delta");
+            emit_delta(chunk, false, chunk);
+        } else if (type == "response.reasoning_text.delta") {
             emit_phase(StreamPhase::Thinking);
             emit_delta(str_or(e, "delta"), false);
         } else if (type == "response.output_item.added" && e.contains("item") &&
@@ -608,6 +824,16 @@ class Decoder {
             auto chunk = str_or(e, "delta");
             slot.streamed_args += chunk;
             slot.item["arguments"] = slot.streamed_args;
+            if (!chunk.empty() && !slot.target_emitted && slot.streamed_args.size() <= 16384) {
+                auto name = str_or(slot.item, "name");
+                if (auto key = tool_target_key(name); !key.empty()) {
+                    auto target = peek_json_string_field(slot.streamed_args, key);
+                    if (!target.empty()) {
+                        slot.target_emitted = true;
+                        emit_phase(StreamPhase::PreparingTool, name, std::move(target));
+                    }
+                }
+            }
             emit_delta(chunk, false);
         } else if (type == "response.function_call_arguments.done") {
             auto& slot = tool_slots_[tool_slot(e)];

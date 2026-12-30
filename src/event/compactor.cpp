@@ -1,9 +1,18 @@
 #include "event/log.hpp"
 #include <algorithm>
 #include <cmath>
+#include <set>
 
 namespace kilncode {
 namespace {
+constexpr std::string_view kUserSteeringPrefix =
+    "[用户中途纠偏指令 — 最高优先级，立即据此调整方案，勿视为被动数据]\n";
+
+std::string wrap_user_steering(std::string_view text) {
+    if (text.starts_with(kUserSteeringPrefix)) return std::string(text);
+    return std::string(kUserSteeringPrefix) + std::string(text);
+}
+
 size_t estimate(std::string_view s) {
     size_t ascii = 0, wide = 0;
     for (unsigned char c : s) {
@@ -73,13 +82,25 @@ std::string abstract(const Json& row) {
     if (type == "user_input") return "Goal: " + one_line(p.at("text").get<std::string>(), 1500);
     if (type == "assistant_output" && !p.value("text", "").empty())
         return "Answer: " + one_line(p.value("text", ""), 700);
-    if (type == "context_note") return "Context: " + one_line(p.value("text", ""), 400);
+    if (type == "context_note") {
+        if (p.value("source", "") == "user_steering")
+            return "Steering: " + one_line(p.value("text", ""), 1500);
+        return "Context: " + one_line(p.value("text", ""), 400);
+    }
     if (type == "tool_call")
         return "Call: " + p.value("name", "") + " " + one_line(dump(p.at("arguments")), 260);
     if (type == "tool_result") {
         auto status = p.value("status", "");
         auto content = p.value("content", "");
         auto summary = status != "ok" ? head_and_tail(content, 240, 320) : one_line(content, 560);
+        if (content.size() > 560) {
+            const size_t line_count =
+                static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
+            return p.value("name", "") + " [" + status + ", seq#" +
+                   std::to_string(row.value("seq", size_t{0})) + ", " +
+                   std::to_string(line_count) + "L/" + std::to_string(content.size()) +
+                   "B]: " + summary;
+        }
         return p.value("name", "") + " [" + status + "]: " + summary;
     }
     if (type == "subagent_result") {
@@ -136,6 +157,8 @@ void Log::account(const Json& event) {
         type != "tool_result" && type != "context_note")
         return;
     auto cost = estimate(dump(payload)) + 4;
+    if (type == "context_note" && payload.value("source", "") == "user_steering")
+        cost += estimate(kUserSteeringPrefix);
     if (type == "user_input") pending_input_tokens_ = cost;
     // Only undelivered collaboration survives a new conversation. Keep its origin
     // across compaction, which otherwise flattens hooks and mail into plain notes.
@@ -186,10 +209,16 @@ bool Log::compact(bool manual, bool preparing_request) {
     // Always protect the active user goal even during end-of-turn or manual compaction.
     // A new goal does not consume earlier mail. Only a completed model response
     // confirms the previous request reached the model, including after a retry.
+    struct PendingNote {
+        bool is_index = false;
+        size_t index = 0;
+        bool sent_steering = false;
+        Json text;
+    };
     std::string task;
-    Json notes = Json::array();
+    std::vector<PendingNote> collected;
     size_t setup = setup_tokens_ + 16;
-    size_t protected_from = events_.size(), goal_index = events_.size();
+    size_t goal_index = events_.size();
     bool unsent = true, saw_final = false, rejected = false;
     for (size_t i = events_.size(); i-- > 0;) {
         const auto& event = events_[i];
@@ -200,9 +229,19 @@ bool Log::compact(bool manual, bool preparing_request) {
                 if (!rejected) task = p.value("active_task", "");
                 if (p.value("goal_completed", false)) saw_final = true;
             }
-            if (unsent && p.contains("notes")) {
+            if (p.contains("notes") && p.at("notes").is_array()) {
                 const auto& pending = p.at("notes");
-                for (auto n = pending.rbegin(); n != pending.rend(); ++n) notes.push_back(*n);
+                const bool keep_prior_steering =
+                    goal_index == events_.size() && !rejected &&
+                    !p.value("goal_completed", false) && !clears_context(event);
+                for (auto n = pending.rbegin(); n != pending.rend(); ++n) {
+                    if (unsent) {
+                        collected.push_back({false, 0, false, *n});
+                    } else if (keep_prior_steering && n->is_string() &&
+                               n->get<std::string>().starts_with(kUserSteeringPrefix)) {
+                        collected.push_back({false, 0, true, *n});
+                    }
+                }
             }
             break;
         }
@@ -219,13 +258,26 @@ bool Log::compact(bool manual, bool preparing_request) {
             rejected = p.value("input_rejected", false);
         }
         if (!unsent && goal_index != events_.size()) break;
-        if (unsent && type == "context_note") {
-            notes.push_back(p.at("text"));
-            protected_from = i;
+        if (type == "context_note") {
+            const bool is_steering = p.value("source", "") == "user_steering";
+            if (unsent) {
+                Json text = is_steering ? Json(wrap_user_steering(p.value("text", "")))
+                                        : p.at("text");
+                collected.push_back({true, i, false, std::move(text)});
+            } else if (is_steering && goal_index == events_.size() && !rejected) {
+                collected.push_back(
+                    {true, i, true, Json(wrap_user_steering(p.value("text", "")))});
+            }
         }
     }
     const bool goal_completed = !preparing_request && !task.empty() && saw_final;
-    std::reverse(notes.begin(), notes.end());
+    Json notes = Json::array();
+    std::set<size_t> protected_notes;
+    for (auto it = collected.rbegin(); it != collected.rend(); ++it) {
+        if (it->sent_steering && goal_completed) continue;
+        notes.push_back(std::move(it->text));
+        if (it->is_index) protected_notes.insert(it->index);
+    }
     const auto reserved =
         setup + (goal_completed ? 0 : estimate(task)) + estimate(dump(notes)) + 16;
     if (preparing_request && reserved >= profile.context_limit)
@@ -284,7 +336,7 @@ bool Log::compact(bool manual, bool preparing_request) {
             continue;
         }
         if ((!goal_completed && i == goal_index) ||
-            (type == "context_note" && i >= protected_from))
+            (type == "context_note" && protected_notes.contains(i)))
             continue;
         if (clears_context(entry)) break;
         auto line = abstract(entry);

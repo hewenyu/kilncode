@@ -10,13 +10,23 @@ kilncode candidates --json
 kilncode context dev/wave-01/unit-1 --step 2
 ```
 
-同一项目的主会话和执行者归档都参与统计。候选表按完整 Shell 命令的 SHA-256 前 16 个十六进制字符分组，至少出现两次才展示。同一命令中的路径、参数或者空格不同会分开统计。生成前先检查是否含敏感值、临时目录和对当前项目的假设。
+同一项目的主会话和执行者归档都参与统计。`kilncode stats`（与 `/stats`）除 `repeated_shell` 外还会汇总重复出现至少两次的 `user_steering` 纠偏指令（`repeated_steering`，含 `text`、`count`、`hash`）。候选发现由 `src/ops/forge.{hpp,cpp}` 实现，按 `count` 降序、同次数按精确 `shell` > `shell_template` > `script`、`hash` 升序排列：
+
+- **精确命令（`kind: "shell"`）**：按完整 Shell 命令的 SHA-256 前 16 个十六进制字符分组，保持向后兼容，可生成零参数插件（`properties: {}`）。
+- **参数化模板（`kind: "shell_template"`）**：使用引号/转义/操作符感知的 `lex_shell` 词法器聚类相似单行命令，保留命令词、环境变量前缀与 `-flag`/`--flag`（`--opt=val` 仅参数化值侧），自动拒绝换行、未闭合引号、末尾 `\`、已有 `{{`/`}}`、未加引号子 Shell、`$`/反引号展开与通配符；单值常量槽折叠回字面量，仅当至少一个槽位出现 2 个以上不同值时生成模板（`hash = sha256("template:" + tmpl).substr(0,16)`，`params` 附带最多 3 个示例）。
+- **重复脚本（`kind: "script"`）**：统计重复 `edit_file` 脚本；禁止直接锻造为 Shell 插件（提示改用 `--skill`）。
+
+生成前先检查候选是否含敏感值、临时目录和对当前项目的假设。
 
 ```sh
 kilncode forge 这里填候选哈希 project_check
+kilncode forge --skill 这里填候选哈希 project_workflow
+kilncode skills
 ```
 
-上述命令创建 `~/.kilncode/plugins/project_check/`，不会运行脚本或覆盖同名目录。至少要有一次成功记录，已脱敏的命令不能生成。生成的是固定命令，参数化、错误处理和结果摘要可以随后再写。启动兵团时会自动读取可用插件。已运行的兵团输入 `/reload` 即可刷新。若清单校验失败，原注册表仍可用。
+- `kilncode forge <哈希> <名称>`（或 TUI `/forge <哈希> <名称>`）创建 `~/.kilncode/plugins/<名称>/`，不会运行脚本或覆盖同名目录。至少要有一次成功记录，已脱敏（`[REDACTED]`）的命令不能生成。插件清单保守默认 `mutates_files: true`，继续接受工作区扫描与租约保护；参数化模板生成的 `run.py` 先校验输入为 `dict` 且所有必填参数为 `str`，再通过单次 `re.sub` 与 `shlex.quote` 安全替换占位符，防止命令注入与跨参数 `{{arg2}}` 二次展开。启动兵团时自动读取可用插件，运行中输入 `/reload` 刷新；清单校验失败时原注册表仍可用。
+- `kilncode forge --skill <哈希> <名称>`（或 TUI `/forge --skill <哈希> <名称>`）以 `O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW (0600)` 在 `.kilncode/skills/<名称>.md` 生成极简工作流技能，不覆盖重名文件，固定四段结构：`Trigger:`、`## Procedure`、`## Validation`、`## Recovery`。
+- **防符号链接懒加载索引**：`Registry::reload()` 与 `Registry::skills()` 原子交换技能索引，严格拒绝 `.kilncode`、`.kilncode/skills` 目录及任何 `.md` 文件为符号链接（含悬空链接），跳过隐藏/非普通文件与大于 16 KiB 的文件，最多索引 20 个。索引仅将名称、触发条件与相对路径写入系统提示词，不常驻工具 Schema；模型按需用 `read_file` 读取正文。可用 `kilncode skills` 或 TUI `/skills` 查看当前索引。
 
 ## 安装示例
 

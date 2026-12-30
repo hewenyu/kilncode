@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace kilncode {
 
@@ -20,6 +21,14 @@ struct StreamProgress {
     bool is_visible_text = false;
     int attempt = 0, max_attempts = 0, remaining_ms = 0;
     std::string reason;
+    std::string tool_target;
+    std::string reasoning_summary;
+};
+
+struct StepTiming {
+    int64_t request_sent_ms = 0, first_byte_ms = -1, first_thinking_ms = -1,
+            first_visible_text_ms = -1, first_tool_arg_ms = -1, response_done_ms = -1,
+            thinking_ms = 0;
 };
 
 using ProgressSink = std::function<void(const StreamProgress&)>;
@@ -35,6 +44,53 @@ inline const char* stream_phase_name(StreamPhase phase) {
     return "connecting";
 }
 
+inline std::string truncate_telemetry_target(std::string_view target, size_t max_chars = 36) {
+    if (max_chars == 0 || target.empty()) return {};
+    std::string out;
+    out.reserve(target.size() < max_chars * 4 ? target.size() : max_chars * 4);
+    size_t chars = 0;
+    size_t i = 0;
+    while (i < target.size()) {
+        unsigned char c = static_cast<unsigned char>(target[i]);
+        size_t next = i + 1;
+        if (c >= 0x80) {
+            while (next < target.size() &&
+                   (static_cast<unsigned char>(target[next]) & 0xc0) == 0x80)
+                ++next;
+        }
+        if (c == ' ' || c == '\r' || c == '\n' || c == '\t') {
+            if (out.empty() || out.back() == ' ') {
+                i = next;
+                continue;
+            }
+            if (chars == max_chars) {
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                out += "…";
+                return out;
+            }
+            out.push_back(' ');
+            ++chars;
+            i = next;
+            continue;
+        }
+        if (c < 0x20 || c == 0x7f ||
+            (next - i == 2 && c == 0xc2 && static_cast<unsigned char>(target[i + 1]) <= 0x9f)) {
+            i = next;
+            continue;
+        }
+        if (chars == max_chars) {
+            while (!out.empty() && out.back() == ' ') out.pop_back();
+            out += "…";
+            return out;
+        }
+        out.append(target.data() + i, next - i);
+        ++chars;
+        i = next;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
 struct TelemetrySnapshot {
     bool active = false;
     StreamPhase phase = StreamPhase::Connecting;
@@ -48,6 +104,7 @@ struct TelemetrySnapshot {
     int retry_attempt = 0, retry_max = 0, retry_sec = 0;
     std::string retry_reason;
     std::string mode;
+    std::string tool_target;
 };
 
 struct LiveTelemetry {
@@ -55,6 +112,8 @@ struct LiveTelemetry {
     bool active = false;
     StreamPhase phase = StreamPhase::Connecting;
     std::string tool_name;
+    std::string tool_target;
+    std::string reasoning_summary;
     int64_t live_output_tokens = 0, step_output_est = 0, step_output_exact = -1;
     int64_t live_input_tokens = -1;
     double tok_s = -1.0;
@@ -62,7 +121,9 @@ struct LiveTelemetry {
     int retry_attempt = 0, retry_max = 0, retry_sec = 0;
     std::string retry_reason;
     int64_t thinking_ms = 0;
-    TimePoint turn_started{}, thinking_started{}, first_delta_at{}, last_unit_emit{};
+    StepTiming timing;
+    TimePoint turn_started{}, attempt_started{}, thinking_started{}, first_delta_at{},
+        last_unit_emit{};
     bool has_delta = false, in_thinking = false, compacting = false;
 
     void reset_turn() { *this = LiveTelemetry{}; }
@@ -70,12 +131,16 @@ struct LiveTelemetry {
     void reset_attempt() {
         phase = StreamPhase::Connecting;
         tool_name.clear();
+        tool_target.clear();
+        reasoning_summary.clear();
         step_output_est = 0;
         step_output_exact = -1;
         tok_s = -1.0;
         retry_attempt = retry_max = retry_sec = 0;
         retry_reason.clear();
         thinking_ms = 0;
+        timing = {};
+        attempt_started = std::chrono::steady_clock::now();
         thinking_started = first_delta_at = {};
         has_delta = in_thinking = false;
     }
@@ -103,12 +168,22 @@ struct LiveTelemetry {
         case StreamPhase::Connecting: return "连接中";
         case StreamPhase::Thinking: return "思考中";
         case StreamPhase::Responding: return "整理回复";
-        case StreamPhase::PreparingTool:
+        case StreamPhase::PreparingTool: {
+            const auto short_target = truncate_telemetry_target(tool_target, 36);
+            if (!short_target.empty()) {
+                if (tool_name == "read_file") return "准备读取 " + short_target;
+                if (tool_name == "edit_file") return "准备编辑 " + short_target;
+                if (tool_name == "shell") return "准备运行 " + short_target;
+                if (tool_name == "spawn_unit") return "准备派工 " + short_target;
+                return tool_name.empty() ? ("准备工具 " + short_target)
+                                         : ("准备 " + tool_name + " " + short_target);
+            }
             if (tool_name == "read_file") return "准备读取";
             if (tool_name == "edit_file") return "准备编辑";
             if (tool_name == "shell") return "准备运行检查";
             if (tool_name == "spawn_unit") return "准备派工";
             return tool_name.empty() ? "准备工具" : ("准备 " + tool_name);
+        }
         case StreamPhase::Retrying:
             return "限流重试 " + std::to_string(retry_attempt) + "/" +
                    std::to_string(retry_max) +
@@ -138,6 +213,7 @@ struct LiveTelemetry {
         s.retry_sec = retry_sec;
         s.retry_reason = retry_reason;
         s.mode = std::move(mode);
+        s.tool_target = tool_target;
         return s;
     }
 };

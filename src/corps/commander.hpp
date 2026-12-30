@@ -6,6 +6,7 @@
 #include "security/security.hpp"
 #include "swarm/wave_scheduler.hpp"
 #include "tools/dispatcher.hpp"
+#include "tui/delivery.hpp"
 #include "tui/terminal.hpp"
 #include "tui/app_ui.hpp"
 #include <deque>
@@ -40,13 +41,14 @@ class Corps : public WaveHost, public ToolHost {
     std::string cache_profile_, cache_rate_;
     Json meta_;
     std::set<std::string> changes_;
+    TurnDelivery delivery_;
     std::deque<MailItem> inbox_;
     std::set<std::pair<std::string, std::string>> inline_replies_;
     uint64_t board_cursor_ = 0, mail_cursor_ = 0, mail_read_ = 0;
     uint64_t turn_id_ = 0, wave_ = 0;
     bool paused_ = false, busy_ = false, watching_ = false, stop_ = false;
     bool interactive_ = false, turn_started_ = false, resume_reply_dedup_ = false;
-    bool auto_locked_ = false;
+    bool auto_locked_ = false, halted_turn_ = false;
     WaveOutcome outcome_ = WaveOutcome::Required;
     Clock::time_point next_check_{};
     std::string last_mail_error_;
@@ -56,6 +58,15 @@ class Corps : public WaveHost, public ToolHost {
     TelemetrySnapshot telemetry_snapshot() const;
     void on_stream_progress(const StreamProgress& p, const ModelProfile& used);
     std::string toggle_permission_mode();
+
+    void shell_output(std::string_view chunk) override;
+    bool consume_steering(bool before_tools);
+    void skip_remaining_calls_for_steering(
+        const Json& calls, size_t from_index, const ModelProfile& used,
+        const std::function<void(const std::string&, const Json&, const std::string&,
+                                 const std::string&, const Json&)>& track);
+    void record_step_metrics(Json& out_payload, int64_t attempt_wall_start_ms);
+    void render_interrupted_delivery(const std::string& status_label) const;
 
     void transition(CorpsState state);
     void emit(const Json& event);

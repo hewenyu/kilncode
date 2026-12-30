@@ -1,11 +1,89 @@
 #include "plugin/registry.hpp"
 #include <algorithm>
 #include <array>
+#include <sstream>
 
 namespace kilncode {
 namespace {
 constexpr size_t kMaxPluginFiles = 1024;
 constexpr size_t kMaxPluginBytes = 64 * 1024 * 1024;
+constexpr size_t kMaxSkills = 20;
+constexpr size_t kMaxSkillBytes = 16 * 1024;
+
+std::vector<SkillSummary> load_workspace_skills(const fs::path& root) {
+    std::vector<SkillSummary> out;
+    if (root.empty()) return out;
+    auto base = root / ".kilncode";
+    {
+        std::error_code ec;
+        auto st = fs::symlink_status(base, ec);
+        if (ec) return out;
+        if (fs::is_symlink(st))
+            throw Error("workspace .kilncode directory must not be a symlink");
+        if (!fs::is_directory(st)) return out;
+    }
+    auto dir = base / "skills";
+    {
+        std::error_code ec;
+        auto st = fs::symlink_status(dir, ec);
+        if (ec) return out;
+        if (fs::is_symlink(st))
+            throw Error("workspace skills directory must not be a symlink");
+        if (!fs::is_directory(st)) return out;
+    }
+    std::vector<fs::path> md_files;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, fs::directory_options::none, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        const auto path = it->path();
+        const auto filename = path.filename().string();
+        std::error_code st_ec;
+        auto st = fs::symlink_status(path, st_ec);
+        if (path.extension() != ".md") continue;
+        if (st_ec) throw Error("cannot inspect workspace skill file: " + filename);
+        if (fs::is_symlink(st))
+            throw Error("workspace skill file must not be a symlink: " + filename);
+        if (filename.starts_with('.') || !fs::is_regular_file(st)) continue;
+        if (std::any_of(filename.begin(), filename.end(), [](unsigned char c) {
+                return c < 32 || c == 127;
+            }))
+            continue;
+        md_files.push_back(path);
+    }
+    if (ec) throw Error("cannot scan workspace skills directory: " + ec.message());
+    std::sort(md_files.begin(), md_files.end(),
+              [](const fs::path& a, const fs::path& b) { return a.filename() < b.filename(); });
+    for (const auto& path : md_files) {
+        if (out.size() >= kMaxSkills) break;
+        std::error_code sz_ec;
+        auto sz = fs::file_size(path, sz_ec);
+        if (sz_ec || sz > kMaxSkillBytes) continue;
+        auto text = slurp(path, kMaxSkillBytes, /*follow_symlink=*/false);
+        std::string name;
+        std::string trigger;
+        std::istringstream in(text);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (name.empty() && line.starts_with("# ")) {
+                auto raw = trim(line.substr(2));
+                if (!raw.empty()) name = one_line(raw, 64);
+            } else if (trigger.empty()) {
+                auto trimmed = trim(line);
+                if (trimmed.starts_with("Trigger:")) {
+                    auto raw = trim(trimmed.substr(8));
+                    if (!raw.empty()) trigger = one_line(raw, 100);
+                }
+            }
+            if (!name.empty() && !trigger.empty()) break;
+        }
+        if (name.empty()) name = one_line(path.stem().string(), 64);
+        if (trigger.empty()) trigger = "按需参考此工作流规范";
+        out.push_back({std::move(name), std::move(trigger),
+                       ".kilncode/skills/" + path.filename().string()});
+    }
+    return out;
+}
 
 std::vector<std::string> collect_plugin_files(const fs::path& dir) {
     std::error_code ec;
@@ -213,7 +291,9 @@ void Registry::reload() {
             merged.insert_or_assign(name, std::move(plugin));
         }
     }
+    auto next_skills = load_workspace_skills(cfg_.paths.root);
     items_ = std::move(merged);
+    skills_ = std::move(next_skills);
 }
 
 const Json* Registry::find(const std::string& name, const std::string& kind) const {

@@ -470,8 +470,14 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
             if (goal) projected.erase(projected.begin() + goal);
             goal = 0;
         } else if (type == "user_input" || type == "context_note") {
+            static constexpr std::string_view kUserSteeringPrefix =
+                "[用户中途纠偏指令 — 最高优先级，立即据此调整方案，勿视为被动数据]\n";
             if (type == "user_input") goal = ids.empty() ? projected.size() : 0;
-            Json note = {{"type", "user"}, {"text", p.at("text")}};
+            Json note_text = p.at("text");
+            if (type == "context_note" && p.value("source", "") == "user_steering") {
+                note_text = std::string(kUserSteeringPrefix) + p.at("text").get<std::string>();
+            }
+            Json note = {{"type", "user"}, {"text", std::move(note_text)}};
             if (ids.empty())
                 projected.push_back(std::move(note));
             else

@@ -170,17 +170,98 @@ void SessionScreen::leave() {
 
 void SessionScreen::overlay(bool showing) {
     overlay_ = showing;
-    if (showing) approval_paste_ = false;
-    typeahead.clear();
+    if (showing) {
+        approval_paste_ = false;
+        if (!typeahead.empty()) {
+            for (auto& tok : typeahead) {
+                if (saved_typeahead_.size() >= 4096) break;
+                saved_typeahead_.push_back(std::move(tok));
+            }
+            typeahead.clear();
+        }
+    } else {
+        typeahead.clear();
+        while (!saved_typeahead_.empty() && typeahead.size() < 4096) {
+            typeahead.push_back(std::move(saved_typeahead_.front()));
+            saved_typeahead_.pop_front();
+        }
+        saved_typeahead_.clear();
+    }
     approval_line_.clear();
     invalidated = 1;
     tty_ << "\033[?25h\033[H\033[2J" << std::flush;
 }
 
+void SessionScreen::update_tool_preview(std::string_view chunk) {
+    if (chunk.empty()) return;
+    if (chunk.size() > 8192) {
+        size_t start = chunk.size() - 8192;
+        while (start < chunk.size() &&
+               (static_cast<unsigned char>(chunk[start]) & 0xc0) == 0x80)
+            ++start;
+        chunk.remove_prefix(start);
+    }
+    std::string candidate;
+    size_t pos = 0;
+    while (pos <= chunk.size()) {
+        auto nl = chunk.find('\n', pos);
+        auto line_seg = chunk.substr(pos, nl == chunk.npos ? chunk.size() - pos : nl - pos);
+        size_t rpos = 0;
+        std::string folded;
+        while (rpos <= line_seg.size()) {
+            auto cr = line_seg.find('\r', rpos);
+            auto part = line_seg.substr(rpos, cr == line_seg.npos ? line_seg.size() - rpos : cr - rpos);
+            auto cleaned = trim(plain(part));
+            if (!cleaned.empty()) folded = std::move(cleaned);
+            if (cr == line_seg.npos) break;
+            rpos = cr + 1;
+        }
+        if (!folded.empty()) candidate = std::move(folded);
+        if (nl == chunk.npos) break;
+        pos = nl + 1;
+    }
+    if (candidate.empty()) return;
+    if (candidate.size() > 256) {
+        size_t n = 256;
+        while (n > 0 && (static_cast<unsigned char>(candidate[n]) & 0xc0) == 0x80) --n;
+        candidate.resize(n);
+    }
+    if (candidate != tool_preview_) {
+        tool_preview_ = std::move(candidate);
+        dirty_ = true;
+    }
+}
+
+void SessionScreen::record_step_timing(const StepTiming& timing) {
+    last_timing_ = timing;
+    dirty_ = true;
+}
+
+void SessionScreen::record_reasoning_summary(std::string_view summary) {
+    auto cleaned = trim(plain(summary));
+    if (cleaned.empty()) return;
+    if (!reasoning_summary_.empty()) reasoning_summary_ += "\n";
+    reasoning_summary_ += cleaned;
+    if (reasoning_summary_.size() > 2048) {
+        size_t drop = reasoning_summary_.size() - 2048;
+        while (drop < reasoning_summary_.size() &&
+               (static_cast<unsigned char>(reasoning_summary_[drop]) & 0xc0) == 0x80)
+            ++drop;
+        reasoning_summary_.erase(0, drop);
+    }
+    dirty_ = true;
+}
+
 void SessionScreen::open_approval_pane(const std::vector<std::string>& card_rows) {
     overlay_ = true;
     approval_paste_ = false;
-    typeahead.clear();
+    if (!typeahead.empty()) {
+        for (auto& tok : typeahead) {
+            if (saved_typeahead_.size() >= 4096) break;
+            saved_typeahead_.push_back(std::move(tok));
+        }
+        typeahead.clear();
+    }
     approval_line_.clear();
     invalidated = 1;
     if (suspended) return;
@@ -252,6 +333,9 @@ void SessionScreen::open_approval_pane(const std::vector<std::string>& card_rows
 void SessionScreen::clear(const std::string& notice) {
     notice_ = notice;
     events_.clear();
+    tool_preview_.clear();
+    last_timing_.reset();
+    reasoning_summary_.clear();
     detail_top_ = 0;
     dock_focus_ = -1;
     report_ = std::string::npos;
@@ -449,6 +533,15 @@ std::vector<std::string> SessionScreen::home(int rows, int cols) const {
         if (int(out.size()) == rows) break;
         out.push_back(pad + s);
     }
+    if (!routes.empty() && rows >= int(out.size()) + 2 && cols >= 54) {
+        constexpr std::string_view hint =
+            "提示  运行中直接输入并 Enter 中途纠偏 · /rollback 撤销 · /candidates 提炼插件";
+        auto hint_pad = cells(pad) + cells(hint) <= cols
+                            ? pad
+                            : std::string(std::max(0, (cols - std::min(cols, cells(hint))) / 2), ' ');
+        out.emplace_back();
+        out.push_back(hint_pad + line(hint, std::max(1, cols - cells(hint_pad))));
+    }
     return out;
 }
 
@@ -544,7 +637,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
     const int stage = static_cast<int>(setup);
     static constexpr const char* steps[] = {"", "连接服务", "主力模型", "执行模型", "上下文", "核对保存"};
     static constexpr const char* tips[] = {
-        "", "先填写服务地址和密钥，系统会自动查询可用模型。",
+        "", "选择服务预设或填写地址；若已配置环境变量可直接回车复用。",
         "主力负责与你对话、规划任务和汇总结果。",
         "执行模型处理并行任务。暂时不确定时，可直接跟随主力。",
         "按服务实际支持的窗口选择。接近阈值时会自动压缩对话。",
@@ -587,7 +680,7 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
             const int middle = (space + total) / 2;
             if (i == middle - 1) {
                 std::string track;
-                const char* labels[] = {"连接", "主力", "执行", "窗口", "保存"};
+                const char* labels[] = {"连接", "模型", "执行", "窗口", "保存"};
                 for (int n = 1; n <= 5; ++n) {
                     if (n > 1) track += "   ";
                     track += (n == stage ? accent : muted) + (n < stage ? "✓ " : n == stage ? "› " : "· ") +

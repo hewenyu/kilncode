@@ -23,7 +23,7 @@
 - **版本校验写入与故障安全回滚**：内置编辑要求先读后写，按路径锁校验纳秒级修改时间与 SHA-256；受管编辑与扫描型修改统一记入账本，支持 `kilncode rollback` 按轮次或指定执行者安全撤销。
 - **跨协议会话与显式思考档位**：在同一份本地规范 JSONL 日志上热切换 OpenAI Responses 与 Anthropic Messages，支持各模型独立思考档位、可扩展认证与 Fly.io Sprite Connectors 免密网关。
 - **双权限模式、无指挥官蜂群看板与内置网页视图**：仅保留 `full` 与 `auto`（白名单 + 独立审核模型 + 终端/网页先到先得裁决，审批先于资源租约）。支持通过 `kilncode board` 在多仓库免指挥官直派零历史执行者（单线排他接管 + 公开只读看板），通过 `kilncode overview` 打开内置全局只读态势墙，或用 `kilncode ui` 启动交互式本机控制台。
-- **从真实会话提炼插件**：合并主会话与执行者归档聚类重复命令（`kilncode candidates`），生成待审查插件（`kilncode forge`），运行中用 `/reload` 热加载。
+- **从真实会话提炼插件与技能**：合并主会话与执行者归档聚类精确及参数化命令（`kilncode candidates`）与重复纠偏指令（`kilncode stats`），生成待审查插件（`kilncode forge`）或轻量按需技能（`kilncode forge --skill`、`kilncode skills`），运行中用 `/reload` 热加载。
 
 ## 安装
 
@@ -86,7 +86,7 @@ macOS 只需安装 Xcode 命令行工具和 CMake（`brew install cmake ninja`�
 
 KilnCode 首次启动时没有预选的提供商、模型或 API 地址。在可信项目目录中运行 `kilncode --name dev --mode auto`，按 Enter 打开连接向导。也可以随时输入 `/provider`。
 
-1. 填写提供商的 Base URL，核对目标地址后在隐藏输入框中粘贴密钥。向导会使用该密钥请求模型列表。若上游没有模型目录，可手动输入模型 ID。
+1. 填写提供商的 Base URL，核对目标地址后在隐藏输入框中粘贴密钥。对于内置 OpenAI 与 Anthropic 预设，若环境中已存在 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`，直接回车即可复用而不写入明文密钥。向导会使用该密钥请求模型列表。若上游没有模型目录，可手动输入模型 ID。
 2. 选择主力模型和推理强度。执行者可沿用主力设置，也可单独选模型和强度。向导只保存选中的模型。
 3. 逐个核对模型的上下文窗口。优先显示服务返回的上限，其次用完整 ID 匹配内置的 models.dev 目录。私有部署可选择预设或手填。自动压缩默认 80%。两个角色使用同一模型时只需设置一次。核对后确认保存。可选择仅本次使用密钥。选择持久保存时，密钥会以明文写入本机的 `~/.kilncode/config.yaml`，文件权限为 `0600`。
 
@@ -111,7 +111,7 @@ Anthropic Messages 接口使用 `--protocol messages`。`--model` 优先匹配�
 
 支持全屏的终端默认进入独立画面。退出、挂起或转入后台时，原来的命令和输出都会恢复。启动标志出现后即可输入。设置 `REDUCE_MOTION=1` 可关闭启动动效，`NO_COLOR=1` 使用单色显示。管道、重定向或 `TERM=dumb` 环境不启用全屏工作区。
 
-输入 `/` 即可浏览命令，继续输入可筛选。用 ↑↓ 选择、Tab 补全、Enter 确认、Esc 返回。底栏显示模型、推理强度、目录、估算的上下文余量和最近一次响应的输入缓存命中率。当前配置暂无可用数据时显示「缓存 `--`」。窄屏会精简字段。
+输入 `/` 即可浏览命令（`/model`、`/provider`、`/effort`、`/rollback`、`/compact`、`/clear`、`/swarm`、`/help` 等 8 个高频命令置顶），继续输入可筛选。用 ↑↓ 选择、Tab 补全、Enter 确认、Esc 返回。底栏显示模型、推理强度、目录、估算的上下文余量和最近一次响应的输入缓存命中率。当前配置暂无可用数据时显示「缓存 `--`」。窄屏会精简字段。
 
 | 操作 | 按键或命令 |
 | --- | --- |
@@ -123,10 +123,11 @@ Anthropic Messages 接口使用 `--protocol messages`。`--model` 优先匹配�
 | 调整上下文 | `/window` 可筛选任意候选模型，单独调整窗口和压缩比例。两个角色共用配置时只需设置一次。确认时可选仅本次会话或设为默认。 |
 | 引用文件或协作者 | 输入 `@` 和名称片段，←→ 切换分类，↑↓ 选择，Tab 或 Enter 插入。文件只插入相对路径。行首的 `@代号 指令` 会发送给对应协作者。 |
 | 编辑草稿 | 空行按 `?`，编辑时按 Ctrl+G 看快捷键。Alt+Enter 换行。长粘贴折叠为行数提示。Ctrl+R 查历史，Ctrl+W 剪切上一个词，Ctrl+Y 粘回。 |
-| 等待回复时排队 | 先写下一条，按 Tab 排队。Shift+← 或 Alt+↑ 取回最近一条编辑。中止、失败或切换路由后自动发送会暂停。 |
-| 看并行进度 | 底栏显示阶段、已用时间和等待人数。成员行把负责的文件和当前动作分开，结束后留下结果。 |
-| 看执行详情 | 按 Ctrl+T 查看成员分工、近期工具和主力命令输出。用滚轮、方向键或 PgUp/PgDn 翻阅。按 Esc 或 Ctrl+T 返回原草稿。 |
-| 核对交付 | 连续成功的读取合并显示。命令显示耗时、可用的退出码和失败输出首行。交付区列出变更、能识别的主力验证命令和末次主力请求的缓存命中率。复合命令和成员报告不计作主力验证。 |
+| 运行中纠偏或排队 | 回复或工具执行期间输入内容后按 **Enter** 立即注入中途引导（在执行前安全拦截后续未跑调用，不损坏日志），按 **Tab** 排队待发。Shift+← 或 Alt+↑ 取回最近一条。审批浮层会保留此前预输入的按键。中止、失败或切换路由后自动发送会暂停。 |
+| 看并行进度 | 底栏显示阶段、实时工具目标或脱敏 Shell 尾行预览、已用时间和等待人数。成员行把负责的文件和当前动作分开，结束后留下结果。 |
+| 看执行详情 | 按 **Ctrl+O** 或 **Ctrl+T** 查看单步分项耗时（首字、思考、首工具参数、流式总计）、上游提供的推理摘要、成员分工、近期工具和主力命令输出。用滚轮、方向键或 PgUp/PgDn 翻阅。按 Esc、Ctrl+O 或 Ctrl+T 返回原草稿。 |
+| 核对交付 | 连续成功的读取合并显示。命令显示耗时、可用的退出码和失败输出首行。交付区列出变更、能识别的主力验证命令和缓存命中率；停机、取消或异常退出也会打印部分交付与恢复提示，停机后发送「继续」会保留已记录的改动与检查。复合命令和成员报告不计作主力验证。 |
+| 审阅 `edit_file` 审批 | 终端与网页审批卡均显示 `[删除文件]`/`[整文件替换]` 警告与多行 diff（网页端折叠原始 JSON，并在不可加白时禁用按钮）。 |
 | 管理进行中的请求 | Esc 中止。空输入框按 Ctrl+C 打开任务菜单，可取消、转后台或退出。数字键移动焦点，Enter 确认。已有排队消息或暂存草稿时不能转后台。正在编辑草稿时按 Ctrl+C 中止请求并保留草稿。 |
 | 退出空闲会话 | **连按两次 Ctrl+C**，或空行按 Ctrl+D。编辑中第一次 Ctrl+C 清空草稿。也可单独输入 `/exit`、`/quit`、`exit`、`quit`、`exit()` 或 `quit()`。 |
 
@@ -183,19 +184,29 @@ kilncode resume <session_id>          # 沿用既有 resume 校验按 session ID
 
 用 `/models` 查看两种角色的候选配置。`/effort commander` 显示主力模型的可用档位。`/compact` 手动压缩上下文。每个模型可以有独立的档位表，也可以使用上游默认行为。
 
-从主会话与执行者历史中聚类重复 Shell 命令并生成个人插件：
+从主会话与执行者历史中聚类精确或参数化 Shell 命令、重复脚本及重复纠偏指令，并生成个人插件或轻量按需技能：
 
 ```sh
 kilncode sessions
-kilncode stats
+kilncode stats          # 含 repeated_shell 与 repeated_steering
 kilncode scripts
 kilncode context dev --step 2
 kilncode candidates
-read -r HASH  # 粘贴上一步选中的命令哈希，回车
+read -r HASH            # 粘贴上一步选中的候选哈希，回车
 kilncode forge "$HASH" check_project
+kilncode forge --skill "$HASH" project_workflow
+kilncode skills
 ```
 
-`forge` 只在 `~/.kilncode/plugins/check_project/` 生成脚本和清单，不自动执行。检查后在运行中的 TUI 输入 `/reload` 生效。详见[插件示例](docs/plugins.md)。
+`forge` 只在 `~/.kilncode/plugins/check_project/` 生成脚本和清单，不自动执行（默认 `mutates_files: true`，参数化 `shell_template` 会对所有参数做 `shlex.quote` 防注入转义）。`forge --skill` 在 `.kilncode/skills/project_workflow.md` 生成极简四段式技能（`Trigger` / `Procedure` / `Validation` / `Recovery`），按需懒加载而不膨胀工具 Schema。检查后在运行中的 TUI 输入 `/reload`（或 `/skills`）生效。详见[插件示例](docs/plugins.md)。
+
+## 如何用好 KilnCode
+
+1. **开场说清边界与验收标准。** 直接说明目标文件、不能改动的范围，以及完成后用哪条命令验证。
+2. **放行干活，盯写前交底，运行中用 Enter 纠偏。** 大范围编辑前先看模型给出的 2–4 行关键决策交底；方向偏了直接按 **Enter** 在未执行写入前安全刹车并注入纠偏指令，用 **Tab** 排队下一条任务。
+3. **按任务复杂度匹配推理档位。** 查资料和机械修改用低档位，架构设计、复杂排查和审阅切到高档位（`/effort` 或 `/model`）；`/swarm` 派工时可为执行者单独指定配置。
+4. **阶段切换开干净新会话防上下文腐烂。** 一个里程碑验证通过后，用 `/clear`（保留记录与文件）或重启新指挥官清零上下文包袱；里程碑中途接近窗口上限再用 `/compact`。
+5. **每周用 `/candidates` 与 `/forge [--skill]` 沉淀个人复利飞轮。** 定期看 `kilncode stats` 和 `/candidates`：把确定性检查做成插件（`/forge` + `/reload`），把多步惯例沉淀成按需技能（`/forge --skill` + `/skills`）。
 
 ## 冲突处理与回滚
 

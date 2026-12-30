@@ -28,6 +28,9 @@ void SessionScreen::begin_turn() {
     turn_start_ = Clock::now();
     events_.clear();
     action_.clear();
+    tool_preview_.clear();
+    last_timing_.reset();
+    reasoning_summary_.clear();
     read_count_ = detail_top_ = 0;
     dock_focus_ = -1;
 }
@@ -35,6 +38,7 @@ void SessionScreen::begin_turn() {
 void SessionScreen::end_turn() {
     turn_start_ = {};
     action_.clear();
+    tool_preview_.clear();
     dirty_ = true;
 }
 
@@ -76,8 +80,9 @@ std::vector<std::string> SessionScreen::progress(const TerminalSize& size) const
 
 void SessionScreen::start_tool(const std::string& name, const std::string& target) {
     action_ = one_line(name) + (target.empty() ? "" : "  " + one_line(target, 512));
+    tool_preview_.clear();
     dirty_ = true;
-    if (name == "shell") refresh(true);
+    if (name == "shell" || name == "edit_file" || name == "read_file") refresh(true);
 }
 
 void SessionScreen::finish_tool(const std::string& name, const std::string& target, const Json& result) {
@@ -104,6 +109,7 @@ void SessionScreen::finish_tool(const std::string& name, const std::string& targ
     if (events_.size() == 64) events_.pop_front();
     events_.push_back(outcome + info + timing + (output.empty() || wave ? "" : "\n" + output));
     action_.clear();
+    tool_preview_.clear();
     if (name == "read_file" && ok) {
         // Only merge the adjacent, committed transcript row. A message or
         // failure in between must never be overwritten by the next read.
@@ -177,6 +183,24 @@ std::vector<std::string> SessionScreen::detail_rows(int cols) const {
                                unit.value("name", "") + "  ·  " + label + "\n" + text);
     };
     add("主力  ·  " + line(meta_.value("task", ""), cols - 10));
+    if (last_timing_.has_value()) {
+        const auto& t = *last_timing_;
+        std::string parts;
+        auto append_metric = [&](const char* label, int64_t ms) {
+            if (ms < 0) return;
+            if (!parts.empty()) parts += " · ";
+            parts += label;
+            parts += " ";
+            parts += std::to_string(ms);
+            parts += "ms";
+        };
+        append_metric("首字", t.first_visible_text_ms);
+        if (t.thinking_ms > 0) append_metric("思考", t.thinking_ms);
+        append_metric("首工具参数", t.first_tool_arg_ms);
+        append_metric("流式总计", t.response_done_ms);
+        if (!parts.empty()) add("耗时  " + parts);
+    }
+    if (!reasoning_summary_.empty()) add("摘要  " + reasoning_summary_);
     for (const auto* key : {"last_units", "active_units"}) {
         const auto& units = meta_.at(key);
         for (const auto& u : units) {
@@ -209,7 +233,8 @@ std::vector<std::string> SessionScreen::detail_rows(int cols) const {
     if (!events_.empty()) add("主力工具  ·  最近 " + std::to_string(events_.size()) + " 项");
     for (const auto& event : events_) add(preview(event));
     if (!action_.empty()) add("› 正在执行  " + action_);
-    else if (rows.size() == 1) add("暂无工具记录");
+    else if (events_.empty() && meta_.at("last_units").empty() && meta_.at("active_units").empty())
+        add("暂无工具记录");
     for (const auto& text : expanded) add(text);
     return rows;
 }

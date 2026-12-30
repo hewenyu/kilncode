@@ -23,7 +23,7 @@ Let models work with built-in file reading, versioned file editing, and shell to
 - **Versioned edits and crash-safe rollback**: Built-in edits require `read_file` first and check nanosecond mtime and SHA-256 under per-path locks. Every managed and scanned change is journaled so `kilncode rollback` can undo a turn or a specific worker safely.
 - **Cross-protocol sessions and explicit reasoning levels**: Switch live between OpenAI Responses and Anthropic Messages over one canonical local JSONL log, with per-profile reasoning levels, extensible auth, and Fly.io Sprite Connectors support.
 - **Two permission modes, commanderless swarm boards, and embedded web views**: Choose `full` or `auto` (whitelist + independent model auditor + first-wins terminal/web approval before acquiring resource leases). Drive multi-repo, zero-history worker waves directly from external agents via `kilncode board` with exclusive single-controller takeover and public read-only boards, launch `kilncode overview` for a strictly read-only global status wall, or run `kilncode ui` for the interactive loopback console.
-- **Forge plugins from real history**: Cluster repeated shell commands across commander and executor archives (`kilncode candidates`), generate reviewed tool plugins (`kilncode forge`), and hot-reload with `/reload`.
+- **Forge plugins and skills from real history**: Cluster exact and parameterized shell commands (`kilncode candidates`) plus repeated steering notes (`kilncode stats`), generate reviewed tool plugins (`kilncode forge`) or lightweight lazy-loaded skills (`kilncode forge --skill`, `kilncode skills`), and hot-reload with `/reload`.
 
 ## Installation
 
@@ -86,7 +86,7 @@ On macOS, Xcode Command Line Tools and CMake (`brew install cmake ninja`) are en
 
 KilnCode starts with an empty provider list. In a trusted project directory, run `kilncode --name dev --mode auto` and press Enter to set up your first connection. You can reopen the wizard with `/provider`.
 
-1. Enter the provider's base URL. Check the destination before pasting your key into the masked field. The wizard uses the key to request a list of models. If the provider has no model catalog, enter the model ID manually.
+1. Enter the provider's base URL. Check the destination before pasting your key into the masked field. For the built-in OpenAI and Anthropic presets, if `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` is already set, press Enter to reuse it without writing a plaintext key. The wizard uses the key to request a list of models. If the provider has no model catalog, enter the model ID manually.
 2. Choose the main model and reasoning effort. Executors can use the same settings or their own model and effort. KilnCode saves only the models you select.
 3. Review the context window for each selected model. The wizard uses the provider’s reported limit or an exact ID match in the bundled models.dev catalog. Choose a preset or enter a custom value for private deployments. Compaction defaults to 80%. You can use the key for this session only. Saving it locally places the key in plaintext in `~/.kilncode/config.yaml` with file mode `0600`.
 
@@ -115,7 +115,7 @@ For Anthropic Messages, use `--protocol messages`. `--model` looks for the exact
 
 In a supported terminal, KilnCode fills a separate screen and restores your shell on exit, suspend or background handoff. The startup logo accepts input immediately. Set `REDUCE_MOTION=1` to skip its animation, or `NO_COLOR=1` to use monochrome. Pipes, redirected output and `TERM=dumb` skip the full-screen layout.
 
-Type `/` to open the command list and keep typing to filter. Use ↑↓ to select, Tab to complete, Enter to confirm and Esc to go back. The footer shows your model, reasoning effort, directory, estimated context remaining and the last response’s input cache hit rate. A cache value of `--` means no measurement is available for this profile. Narrow terminals show fewer fields.
+Type `/` to open the command list (the 8 most common commands—`/model`, `/provider`, `/effort`, `/rollback`, `/compact`, `/clear`, `/swarm`, and `/help`—stay pinned at the top) and keep typing to filter. Use ↑↓ to select, Tab to complete, Enter to confirm and Esc to go back. The footer shows your model, reasoning effort, directory, estimated context remaining and the last response’s input cache hit rate. A cache value of `--` means no measurement is available for this profile. Narrow terminals show fewer fields.
 
 | Action | Keys and commands |
 | --- | --- |
@@ -127,10 +127,11 @@ Type `/` to open the command list and keep typing to filter. Use ↑↓ to selec
 | Adjust context | Use `/window` to search the configured models, including inactive choices. Roles sharing a profile share its window and compaction threshold. Apply changes to this session or save defaults. |
 | Mention files or peers | Type `@` and part of a name. Use ←→ to filter, ↑↓ to select and Tab or Enter to insert. Files insert a relative path. A line starting with `@name instruction` sends work to that peer. |
 | Edit a draft | Press `?` on an empty prompt or Ctrl+G while editing for shortcuts. Alt+Enter inserts a line. Long pastes collapse to a line count. Ctrl+R searches history, Ctrl+W cuts a word and Ctrl+Y restores it. |
-| Queue a follow-up | Type during a response and press Tab to queue. Shift+← or Alt+↑ recalls the most recent item for editing. Cancellation, failure or a route change pauses automatic sending. |
-| Follow parallel work | See the phase, elapsed time and outstanding count. Each member row separates the assigned file from current activity. Results stay in the transcript. |
-| Inspect work | Press Ctrl+T for assignments, recent tools and command output. Scroll with the wheel, arrows or PgUp/PgDn. Esc or Ctrl+T returns to your draft. |
-| Review delivery | Successful consecutive reads share a line. Commands show duration, available exit codes and the first line of failure output. The summary lists changed files, recognized commander checks and the last commander request's cache hit rate. Compound commands and worker claims don't count as commander checks. |
+| Steer or queue while running | Type during a response and press **Enter** to inject immediate mid-turn steering (unexecuted tool calls are intercepted before execution without breaking the log), or press **Tab** to queue a follow-up. Shift+← or Alt+↑ recalls the most recent item. Approval overlays preserve typed-ahead input. Cancellation, failure or a route change pauses automatic sending. |
+| Follow parallel work | See the phase, live tool target or sanitized shell tail preview, elapsed time and outstanding count. Each member row separates the assigned file from current activity. Results stay in the transcript. |
+| Inspect work | Press **Ctrl+O** or **Ctrl+T** for per-step timing (`TTFB`, thinking, first tool arg, stream total), upstream reasoning summaries (when provided), assignments, recent tools and command output. Scroll with the wheel, arrows or PgUp/PgDn. Esc, Ctrl+O or Ctrl+T returns to your draft. |
+| Review delivery | Successful consecutive reads share a line. Commands show duration, available exit codes and the first line of failure output. The summary lists changed files, recognized commander checks and cache hit rate; halted, cancelled or errored turns also print a partial summary, and sending `continue` after a halt preserves tracked edits and checks. Compound commands and worker claims don't count as commander checks. |
+| Review `edit_file` approvals | Both terminal and web approval cards show `[删除文件]` (delete) / `[整文件替换]` (replace all) warnings and multi-line diffs (web folds raw JSON and disables whitelisting when locked). |
 | Manage a running request | Esc interrupts it. Ctrl+C with an empty prompt opens a menu to cancel, continue in the background or exit. Numbers move the selection. Press Enter to confirm. Queued messages and saved drafts keep the task in the foreground. Ctrl+C with a draft interrupts the request and keeps the draft. |
 | Leave an idle session | **Press Ctrl+C twice**, or press Ctrl+D on an empty prompt. With a draft, the first Ctrl+C clears it. Exact lines `/exit`, `/quit`, `exit`, `quit`, `exit()` and `quit()` also exit locally. |
 
@@ -187,19 +188,29 @@ Open the printed loopback URL (which contains a per-run token—do not share it)
 
 Use `/models` to inspect candidates for both roles, `/effort commander` to see the main model’s reasoning levels and `/compact` to compact the context manually. Each profile can define its own levels or use provider defaults.
 
-Mine repeated shell commands from commander and executor history and turn them into personal plugins:
+Mine repeated exact or parameterized shell commands, scripts, and steering instructions from commander and executor history and turn them into personal plugins or lazy-loaded skills:
 
 ```sh
 kilncode sessions
-kilncode stats
+kilncode stats          # includes repeated_shell and repeated_steering
 kilncode scripts
 kilncode context dev --step 2
 kilncode candidates
-read -r HASH  # paste a command hash from the previous step
+read -r HASH            # paste a candidate hash from the previous step
 kilncode forge "$HASH" check_project
+kilncode forge --skill "$HASH" project_workflow
+kilncode skills
 ```
 
-`forge` generates `~/.kilncode/plugins/check_project/` without executing it. Review the generated script, then run `/reload` inside an active TUI. See [Plugins & Hooks](docs/plugins.md).
+`forge` generates `~/.kilncode/plugins/check_project/` without executing it (conservative `mutates_files: true` default; parameterized `shell_template` scripts quote every argument with `shlex.quote`). `forge --skill` writes `.kilncode/skills/project_workflow.md` (`Trigger` / `Procedure` / `Validation` / `Recovery`) indexed lazily without inflating tool schemas. Review the generated files, then run `/reload` (or `/skills`) inside an active TUI. See [Plugins & Hooks](docs/plugins.md).
+
+## Getting the Most Out of KilnCode
+
+1. **State boundaries and acceptance criteria up front.** Name the target files, what must stay untouched, and the verification command that proves completion.
+2. **Let it run, watch pre-write intent, steer with Enter.** On multi-step edits, KilnCode summarizes key decisions in 2–4 lines before emitting large `edit_file` payloads. Press **Enter** mid-turn to redirect cleanly before pending writes execute, and use **Tab** to queue follow-up tasks.
+3. **Match reasoning effort to task complexity.** Use lower effort for routine lookups or mechanical edits and higher effort for architecture, debugging, or tricky reviews via `/effort` or `/model`; give `/swarm` executors a dedicated profile when helpful.
+4. **Start a clean session between phases.** Once a milestone is verified, run `/clear` (keeps history and files) or start a fresh commander to prevent context rot; use `/compact` mid-milestone when nearing the context window limit.
+5. **Compound weekly with `/candidates` and `/forge [--skill]`.** Check `kilncode stats` and `/candidates` regularly: forge deterministic checks into plugins (`/forge` + `/reload`) and recurring workflows into lightweight lazy-loaded skills (`/forge --skill` + `/skills`).
 
 ## Recovery & Rollback
 

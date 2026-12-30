@@ -25,12 +25,14 @@ class Child {
     void stop();
     Result communicate(const std::string& input, bool daemon, int timeout, const Pump& pump,
                        const std::function<std::string(std::string)>& clean = {},
-                       size_t redact_margin = 0);
+                       size_t redact_margin = 0,
+                       const std::function<void(std::string_view)>& on_output = {});
     int pid() const { return pid_; }
 };
 Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
                      const std::function<std::string(std::string)>& clean = {},
-                     size_t redact_margin = 0, bool direct_exec = false);
+                     size_t redact_margin = 0, bool direct_exec = false,
+                     const std::function<void(std::string_view)>& on_output = {});
 std::string lease_for(const std::string& command);
 Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
 
