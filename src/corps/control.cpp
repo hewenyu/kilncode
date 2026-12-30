@@ -53,41 +53,13 @@ const std::vector<MenuItem>& slash_commands() {
     return items;
 }
 
-namespace {
-void write_worker_frame(int fd, std::string_view data) {
-    if (fd < 0) return;
-    const auto deadline = Clock::now() + std::chrono::seconds(10);
-    while (!data.empty()) {
-        if (interrupted || terminating) throw Cancelled("interrupted");
-        auto n = ::write(fd, data.data(), data.size());
-        if (n > 0) {
-            data.remove_prefix(static_cast<size_t>(n));
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (Clock::now() >= deadline) throw Error("commander channel write timed out");
-            pollfd pfd{fd, POLLOUT, 0};
-            auto rc = ::poll(&pfd, 1, 25);
-            if (rc < 0 && errno != EINTR) system_error("poll commander channel");
-            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
-                throw Cancelled("commander disconnected");
-            continue;
-        }
-        if (n < 0 && (errno == EPIPE || errno == ECONNRESET))
-            throw Cancelled("commander disconnected");
-        system_error("write commander channel");
-    }
-}
-} // namespace
-
 void Corps::emit(const Json& event) {
     if (unit_.active()) {
         auto type = event.value("type", "");
         if (type == "model_request" || type == "session_meta" || type == "assistant_output" ||
             type == "user_input")
             return;
-        write_worker_frame(unit_.channel, dump(event) + "\n");
+        write_all_bounded(unit_.channel, dump(event) + "\n", 10000, true);
     } else if (server_) {
         if (event.contains("provider_opaque")) {
             auto public_event = event;

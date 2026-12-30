@@ -1,6 +1,7 @@
 #include "harness/harness.hpp"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <fcntl.h>
 #include <optional>
@@ -136,7 +137,8 @@ Child::Child(const std::vector<std::string>& args, bool shell, int unit_channel,
         posix_spawnp(&pid_, argv[0], &spawn.actions, &spawn.attrs, argv.data(), spawn_env));
     if (unit_channel_ >= 0) {
         try {
-            write_all(unit_channel_, dump({{"type", "group_open"}, {"pid", pid_}}) + "\n");
+            write_all_bounded(unit_channel_, dump({{"type", "group_open"}, {"pid", pid_}}) + "\n",
+                              5000, true);
         } catch (...) {
             unit_channel_ = -1;
             stop();
@@ -191,7 +193,8 @@ void Child::stop() {
     // so the commander can never signal a reused PGID.
     if (unit_channel_ >= 0) {
         try {
-            write_all(unit_channel_, dump({{"type", "group_closed"}, {"pid", pid_}}) + "\n");
+            write_all_bounded(unit_channel_, dump({{"type", "group_closed"}, {"pid", pid_}}) + "\n",
+                              1500, false);
         } catch (...) {
             // The commander may have disconnected while this executor was exiting.
         }
@@ -352,12 +355,33 @@ Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
 }
 
 std::string lease_for(const std::string& command) {
-    auto text = " " + command + " ";
-    if (text.find(" git ") != text.npos) return "git-write";
-    for (auto token : {" apt ", " apt-get ", " npm install ", " pnpm install ", " yarn ", " pip ",
-                       " pip3 ", " brew ", " cargo install ", " vcpkg "})
-        if (text.find(token) != text.npos) return "pkg-install";
-    return "build-test";
+    constexpr std::string_view kDelims = " \t\n\r;|&()";
+    bool has_pkg = false;
+    size_t pos = 0;
+    while (pos < command.size()) {
+        pos = command.find_first_not_of(kDelims, pos);
+        if (pos == std::string::npos) break;
+        const auto end = command.find_first_of(kDelims, pos);
+        auto tok = std::string_view(command).substr(
+            pos, end == std::string::npos ? command.size() - pos : end - pos);
+        pos = end;
+        while (!tok.empty() && (tok.front() == '\'' || tok.front() == '"'))
+            tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == '\'' || tok.back() == '"'))
+            tok.remove_suffix(1);
+        if (tok.empty()) continue;
+        const auto slash = tok.rfind('/');
+        const auto base = slash == std::string_view::npos ? tok : tok.substr(slash + 1);
+        if (base == "git") return "git-write";
+        if (base == "apt" || base.starts_with("apt-") || base == "npm" || base == "pnpm" ||
+            base == "yarn" || base == "pip" || base == "pipx" || base.starts_with("pip-") ||
+            (base.starts_with("pip") && base.size() > 3 &&
+             std::isdigit(static_cast<unsigned char>(base[3]))) ||
+            base == "brew" || base == "cargo" || base == "vcpkg") {
+            has_pkg = true;
+        }
+    }
+    return has_pkg ? "pkg-install" : "build-test";
 }
 
 Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump) {

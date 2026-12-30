@@ -229,12 +229,12 @@ class Console(CLI):
         # Create a real startup-only session (log with open event, no .meta.json).
         self.cli("run", "--name", "seed", "init")
         run = next(self.home.rglob("seed.meta.json")).parent
-        p = subprocess.run(
-            ["/bin/sh", "-c", 'mkdir "$1/boot.meta.json.$$.1.tmp"; shift; exec "$@"',
-             "sh", str(run), BIN, "run", "--name", "boot", "first"],
-            cwd=self.root, env=self.env, capture_output=True, timeout=10,
-        )
-        self.assertEqual(p.returncode, 1, p.stderr)
+        blocker = run / "boot.meta.json"
+        blocker.mkdir()
+        try:
+            self.cli("run", "--name", "boot", "first", code=1)
+        finally:
+            blocker.rmdir()
         self.assertFalse((run / "boot.meta.json").exists())
         # Web resume must handle startup-only sessions without crashing on missing "socket".
         resumed = self.fetch("/api/corps/boot", {"op": "resume"})

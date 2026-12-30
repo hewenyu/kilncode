@@ -1,6 +1,7 @@
 #include "core/common.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <ctime>
 #include <fcntl.h>
 #include <iomanip>
@@ -164,6 +165,43 @@ void write_all(int fd, std::string_view data) {
         }
         if (n < 0) system_error("write");
         data.remove_prefix(static_cast<size_t>(n));
+    }
+}
+
+void write_all_bounded(int fd, std::string_view data, int timeout_ms, bool cancellable) {
+    if (fd < 0) return;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+    while (!data.empty()) {
+        if (cancellable && (interrupted || terminating)) throw Cancelled("interrupted");
+        auto n = ::write(fd, data.data(), data.size());
+        if (n > 0) {
+            data.remove_prefix(static_cast<size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            if (std::chrono::steady_clock::now() >= deadline) throw Error("channel write timed out");
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) throw Error("channel write timed out");
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            pollfd pfd{fd, POLLOUT, 0};
+            auto rc = ::poll(&pfd, 1, static_cast<int>(std::clamp<int64_t>(rem, 1, 25)));
+            if (rc < 0 && errno != EINTR) system_error("poll write");
+            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                throw Cancelled("peer disconnected");
+            continue;
+        }
+        if (n == 0) {
+            errno = EIO;
+            system_error("write");
+        }
+        if (n < 0 && (errno == EPIPE || errno == ECONNRESET))
+            throw Cancelled("peer disconnected");
+        system_error("write");
     }
 }
 

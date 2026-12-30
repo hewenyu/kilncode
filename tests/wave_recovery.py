@@ -722,6 +722,133 @@ int posix_spawn(pid_t *pid, const char *path,
         )
         self.assertEqual(rep_blank["rogue"]["summary"], "survived blanks")
 
+    def test_repair_guards_tampered_units_and_bounds_32_unit_wave_report(self):
+        # F-16: Tampered JSONL (malformed actor, non-array units, >32 units) repairs safely,
+        # and stage-3 overflow on a 32-unit wave stays strictly <= 24 KiB.
+        self.sequence(answer(call("spawn_unit", {"task": "inspect"}, "wcall")),
+                      answer(text="u1 done"), answer(text="done"))
+        self.cli("--name", "lead", "swarm", "seed")
+        log = next(self.home.glob("workspaces/*/sessions/lead.jsonl"))
+        snapshot = log.parent.parent / "run/lead.meta.json"
+        base_events = [json.loads(line) for line in log.read_text().splitlines()]
+        call_idx = next(i for i, e in enumerate(base_events) if e["type"] == "tool_call")
+        spawn_idx = next(i for i, e in enumerate(base_events) if e["type"] == "subagent_spawn")
+        res_idx = next(i for i, e in enumerate(base_events) if e["type"] == "subagent_result")
+        meta_tpl = json.loads(snapshot.read_text())
+
+        def run_tampered(name_tag, mutated_events):
+            for idx, ev in enumerate(mutated_events, 1):
+                ev["seq"] = idx
+                ev["parent_seq"] = idx - 1
+            log.write_text("".join(json.dumps(e) + "\n" for e in mutated_events))
+            meta = dict(meta_tpl, seq=len(mutated_events), status="tool_running",
+                        tool="spawn_unit", unfinished=True, summary="", last_units=[])
+            snapshot.write_text(json.dumps(meta))
+            self.sequence(answer(text="repaired " + name_tag))
+            self.cli("resume", "lead", code=1)
+            return [e["payload"] for e in self.events("lead") if e["type"] == "tool_result"][-1]
+
+        # 1. Malformed subagent_spawn actor without '/' must not crash repair().
+        evs1 = json.loads(json.dumps(base_events[:spawn_idx + 1]))
+        evs1[spawn_idx]["payload"]["actor"] = "malformed_no_slash"
+        r1 = run_tampered("noslash", evs1)
+        self.assertEqual(r1["status"], "unknown")
+
+        # 2. Non-array units must not throw type_error; falls back to count=1.
+        evs2 = json.loads(json.dumps(base_events[:spawn_idx + 1]))
+        evs2[call_idx]["payload"]["arguments"] = {"units": "bad-string"}
+        r2 = run_tampered("badunits", evs2)
+        self.assertEqual(len(json.loads(r2["content"])["missing"]), 1)
+
+        # 3. >32 units is capped to 32 missing entries.
+        evs3 = json.loads(json.dumps(base_events[:spawn_idx + 1]))
+        evs3[call_idx]["payload"]["arguments"] = {"units": [{"task": "x"} for _ in range(100)]}
+        r3 = run_tampered("cap32", evs3)
+        self.assertEqual(len(json.loads(r3["content"])["missing"]), 32)
+
+        # 4. 32 units with heavy JSON-escaped summaries stay strictly <= 24 KiB output_limit.
+        evs4 = json.loads(json.dumps(base_events[:spawn_idx + 1]))
+        evs4[call_idx]["payload"]["arguments"] = {"units": [{"task": f"t{i}"} for i in range(32)]}
+        res_tpl = base_events[res_idx]
+        for i in range(1, 33):
+            ev = json.loads(json.dumps(res_tpl))
+            ev["payload"]["actor"] = f"lead/wave-01/unit-{i}"
+            ev["payload"]["name"] = f"unit-{i:02d}-" + ("n" * 40)
+            ev["payload"]["summary"] = "\x01" * 120
+            ev["payload"]["ok"] = True
+            evs4.append(ev)
+        for idx, ev in enumerate(evs4, 1):
+            ev["seq"] = idx
+            ev["parent_seq"] = idx - 1
+        log.write_text("".join(json.dumps(e) + "\n" for e in evs4))
+        meta = dict(meta_tpl, seq=len(evs4), status="tool_running",
+                    tool="spawn_unit", unfinished=True, summary="", last_units=[])
+        snapshot.write_text(json.dumps(meta))
+        self.sequence(answer(text="repaired big32"))
+        self.cli("resume", "lead")
+        r4 = [e["payload"] for e in self.events("lead") if e["type"] == "tool_result"][-1]
+        self.assertLessEqual(len(r4["content"].encode("utf-8")), 24 * 1024)
+        parsed = json.loads(r4["content"])
+        self.assertTrue(parsed.get("compact"))
+
+    def test_stalled_worker_channel_unblocks_on_cancel_and_timeout(self):
+        # F-15: Worker frame/group writes use write_all_bounded() and never hang forever on
+        # a stalled nonblocking commander channel.
+        import signal as sig_mod
+        import socket as sock_mod
+        self.cli("run", "--name", "seed", "init")
+        space = next(p for p in self.home.glob("workspaces/*") if p.is_dir())
+        sub_dir = space / "sessions" / "seed.sub"
+        sub_dir.mkdir(mode=0o700, exist_ok=True)
+        wave_dir = space / "run" / "seed.wave-01"
+        wave_dir.mkdir(mode=0o700, exist_ok=True)
+
+        def spawn_stalled(interrupt_after):
+            parent_sock, child_sock = sock_mod.socketpair(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            self.addCleanup(parent_sock.close)
+            self.addCleanup(child_sock.close)
+            try:
+                parent_sock.setsockopt(sock_mod.SOL_SOCKET, sock_mod.SO_RCVBUF, 4096)
+                child_sock.setsockopt(sock_mod.SOL_SOCKET, sock_mod.SO_SNDBUF, 4096)
+            except OSError:
+                pass
+            child_sock.setblocking(False)
+            chunk = b"x" * 4096
+            while True:
+                try:
+                    child_sock.send(chunk)
+                except BlockingIOError:
+                    break
+            child_sock.setblocking(True)
+
+            # Boot payload triggers worker catch-block write_all_bounded(fd, ..., 2000, true).
+            boot = {"id": "seed", "unit": {"actor": "seed/wave-01/unit-1"}}
+            parent_sock.sendall((json.dumps(boot) + "\n").encode())
+            os.set_inheritable(child_sock.fileno(), True)
+            t0 = time.monotonic()
+            proc = subprocess.Popen(
+                [BIN, "--internal-worker-fd", str(child_sock.fileno())],
+                cwd=self.root, env=self.env, pass_fds=(child_sock.fileno(),),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                if interrupt_after is not None:
+                    time.sleep(interrupt_after)
+                    proc.send_signal(sig_mod.SIGINT)
+                proc.wait(timeout=6)
+                return time.monotonic() - t0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+        # 1. SIGINT interrupts write_all_bounded(cancellable=true) promptly instead of hanging.
+        self.assertLess(spawn_stalled(interrupt_after=0.2), 1.5)
+        # 2. Without SIGINT, write_all_bounded times out at ~2s instead of looping forever.
+        elapsed_timeout = spawn_stalled(interrupt_after=None)
+        self.assertGreaterEqual(elapsed_timeout, 1.5)
+        self.assertLess(elapsed_timeout, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cerrno>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <random>
 #include <sstream>
 #include <sys/stat.h>
@@ -23,6 +24,21 @@ std::error_code sync_dir_fd(int fd) {
         return {errno, std::generic_category()};
     return {};
 }
+
+std::vector<std::string> split_segments(std::string_view path) {
+    std::vector<std::string> segs;
+    size_t pos = 0;
+    while (pos < path.size()) {
+        auto slash = path.find('/', pos);
+        if (slash == path.npos) {
+            if (pos < path.size()) segs.emplace_back(path.substr(pos));
+            break;
+        }
+        if (slash > pos) segs.emplace_back(path.substr(pos, slash - pos));
+        pos = slash + 1;
+    }
+    return segs;
+}
 } // namespace
 
 bool is_private_name(std::string_view name) {
@@ -41,6 +57,42 @@ bool same_host_path(const fs::path& a, const fs::path& b) {
     if (lower_ascii(na.string()) == lower_ascii(nb.string())) return true;
 #endif
     return na == nb;
+}
+
+std::string normalize_glob(std::string glob) {
+    while (glob.starts_with("./"))
+        glob.erase(0, 2);
+    while (glob.size() > 1 && glob.ends_with('/'))
+        glob.pop_back();
+    return glob;
+}
+
+bool match_path_glob(const std::string& glob, const std::string& path) {
+    if (glob.empty()) return false;
+    if (glob == ".") return true;
+    if (path == glob) return true;
+    if (glob.find_first_of("*?[") == std::string::npos && path.starts_with(glob + "/"))
+        return true;
+    auto pat_segs = split_segments(glob);
+    auto path_segs = split_segments(path);
+    const size_t m = pat_segs.size();
+    const size_t n = path_segs.size();
+    std::vector<std::vector<bool>> dp(m + 1, std::vector<bool>(n + 1, false));
+    dp[0][0] = true;
+    for (size_t i = 1; i <= m; ++i) {
+        if (pat_segs[i - 1] == "**") {
+            dp[i][0] = dp[i - 1][0];
+            for (size_t j = 1; j <= n; ++j)
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+        } else {
+            for (size_t j = 1; j <= n; ++j) {
+                if (dp[i - 1][j - 1] &&
+                    fnmatch(pat_segs[i - 1].c_str(), path_segs[j - 1].c_str(), FNM_PATHNAME) == 0)
+                    dp[i][j] = true;
+            }
+        }
+    }
+    return dp[m][n];
 }
 
 namespace {

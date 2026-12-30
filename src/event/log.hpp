@@ -10,6 +10,7 @@ class Log {
     std::string corps_, actor_;
     RoleKind role_ = RoleKind::Commander;
     Fd fd_;
+    fs::path path_;
     fs::path created_path_;
     uint64_t committed_offset_ = 0;
     bool poisoned_ = false;

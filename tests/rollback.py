@@ -501,6 +501,46 @@ class Rollback(CLI):
         objects = next(self.home.rglob("objects"))
         self.assertEqual(list(objects.iterdir()), [])
 
+    def test_corrupt_swarm_meta_does_not_break_journal_or_rollback_and_ambiguity_still_errors(self):
+        # F-61: One corrupt or spoofed swarms/*.meta.json must not break unrelated board lookups,
+        # while genuine duplicate board names still throw the ambiguity error.
+        opened = json.loads(
+            self.cli("board", "open", "--name", "myboard", "--task", "board task", "--json").stdout
+        )
+        sid = opened["session_id"]
+        self.sequence(
+            answer(call("edit_file", {"path": "from_board.txt", "new_str": "board-data"})),
+            answer(text="unit done"),
+        )
+        self.cli("board", "dispatch", sid, "--controller", "test-ctrl",
+                 "--unit", json.dumps({"name": "u1", "task": "write board file"}))
+        self.assertEqual((self.root / "from_board.txt").read_text(), "board-data")
+
+        swarms = next(self.home.glob("workspaces/*/swarms"))
+        (swarms / "00_corrupt.meta.json").write_bytes(b"{not valid json")
+        (swarms / "01_badtypes.meta.json").write_text(
+            json.dumps({"kind": "swarm_board", "name": 123, "session_id": 456}) + "\n"
+        )
+        (swarms / "02_wrongkind.meta.json").write_text(
+            json.dumps({"kind": "corps", "name": "myboard", "session_id": "02_wrongkind"}) + "\n"
+        )
+        (swarms / "03_stem_mismatch.meta.json").write_text(
+            json.dumps({"kind": "swarm_board", "name": "myboard", "session_id": "other_sid"}) + "\n"
+        )
+
+        rows = self.journal("myboard")
+        self.assertEqual([r["path"] for r in rows], ["from_board.txt"])
+        self.assertEqual(rows[0]["session_id"], sid)
+        self.cli("rollback", "myboard")
+        self.assertFalse((self.root / "from_board.txt").exists())
+
+        # Genuine second valid board with matching stem and same name must still raise ambiguity.
+        (swarms / "dup_sid_2.meta.json").write_text(
+            json.dumps({"kind": "swarm_board", "name": "myboard", "session_id": "dup_sid_2"}) + "\n"
+        )
+        err = self.cli("journal", "myboard", "--json", code=1).stderr
+        self.assertIn("ambiguous swarm board name", err)
+
 
 if __name__ == "__main__":
     unittest.main()

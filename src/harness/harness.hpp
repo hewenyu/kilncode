@@ -54,6 +54,7 @@ class Harness {
     Changes seen_;
     std::list<std::string> seen_order_;
     std::map<std::string, std::list<std::string>::iterator> seen_pos_;
+    size_t seen_text_bytes_ = 0;
     void remember_seen(const std::string& path, Version v);
     void forget_seen(const std::string& path);
     Version snapshot(const std::string& path, bool text_only) const;
@@ -80,6 +81,7 @@ class Harness {
         seen_pos_.clear();
         seen_order_.clear();
         seen_.clear();
+        seen_text_bytes_ = 0;
     }
     Result read(const Json& args);
     Result edit(const Json& args);

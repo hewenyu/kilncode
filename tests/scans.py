@@ -511,6 +511,101 @@ print('{}')
         self.cli("rollback", "cancel_attr")
         self.assertFalse((self.root / "side.txt").exists())
 
+    def test_incomplete_workspace_scan_aborts_before_shell_and_marks_post_scan_unknown(self):
+        # F-06: Partial directory traversal errors must never produce a partial before-snapshot
+        # that causes later rollback to delete pre-existing files.
+        keep = self.root / "keep.txt"
+        keep.write_text("precious\n")
+        moved = self.base / "repo_moved"
+
+        w = self.window("f06")
+        self.sequence(
+            answer(call("shell", {"command": f"mv {moved} {self.root} && printf bad > ran.txt"})),
+            answer(text="handled pre-scan failure"),
+        )
+        # Move workspace root aside while the commander stays alive so pre-scan hits ENOENT.
+        self.root.rename(moved)
+        try:
+            w.send("run while root missing")
+            w.expect("handled pre-scan failure")
+            self.assertFalse(self.root.exists(), "shell should never have executed after failed pre-scan")
+            self.assertFalse((moved / "ran.txt").exists())
+        finally:
+            if moved.exists() and not self.root.exists():
+                moved.rename(self.root)
+        pre_res = [e["payload"] for e in self.events("f06") if e["type"] == "tool_result"][-1]
+        self.assertEqual(pre_res["status"], "error")
+        self.assertIn("workspace scan incomplete", pre_res["content"])
+        self.assertEqual(json.loads(self.cli("journal", "f06", "--json").stdout), [])
+        self.assertEqual(keep.read_text(), "precious\n")
+
+        # Post-scan failure: shell moves root aside so post-scan fails -> attribution="unknown",
+        # no bogus deletion of keep.txt recorded in journal.
+        rename_cmd = (
+            f"python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "
+            f"'{self.root}' '{moved}'"
+        )
+        self.sequence(
+            answer(call("shell", {"command": rename_cmd})),
+            answer(text="handled post-scan failure"),
+        )
+        try:
+            w.send("move root during shell")
+            w.expect("handled post-scan failure")
+        finally:
+            if moved.exists() and not self.root.exists():
+                moved.rename(self.root)
+        w.exit()
+        post_res = [e["payload"] for e in self.events("f06") if e["type"] == "tool_result"][-1]
+        self.assertEqual(post_res["status"], "error")
+        self.assertTrue(post_res["changed"])
+        self.assertEqual(post_res.get("attribution"), "unknown")
+        self.assertIn("workspace scan incomplete", post_res["content"])
+        self.assertEqual(keep.read_text(), "precious\n")
+        self.assertEqual(json.loads(self.cli("journal", "f06", "--json").stdout), [])
+
+    def test_lease_for_multiline_path_and_pkg_managers(self):
+        # F-18: Verify delimiter-splitting + basename matching in lease_for() via forge()
+        # and live lease lock contention.
+        cases = [
+            ("multiline_git", "echo ok\ntrue || git status", "git-write"),
+            ("path_git", "true;/usr/bin/git --version || true", "git-write"),
+            ("subshell_pnpm", "true || (pnpm add lodash)", "pkg-install"),
+            ("npm_ci", "true || npm ci", "pkg-install"),
+            ("path_pip3", "true || /usr/local/bin/pip3 install foo", "pkg-install"),
+            ("apt_get", "true || apt-get update", "pkg-install"),
+            ("plain_build", "echo pipe.txt aptly", "build-test"),
+        ]
+        calls = [call("shell", {"command": cmd}, f"c{i}") for i, (_, cmd, _) in enumerate(cases)]
+        self.sequence(answer(*calls), answer(text="all ran"))
+        self.cli("run", "--name", "leasecheck", "exercise lease_for")
+        for pname, cmd, expected_lease in cases:
+            h = hashlib.sha256(cmd.encode()).hexdigest()[:16]
+            self.cli("forge", h, pname)
+            manifest = json.loads((self.home / "plugins" / pname / "plugin.json").read_text())
+            self.assertEqual(manifest["harness"]["lease"], expected_lease, cmd)
+
+        # Live lock contention: holding pkg-install.lock blocks an inferred "npm ci" shell call.
+        leases = next(self.home.glob("workspaces/*/run/leases"))
+        self.sequence(answer(call("shell", {"command": "true || npm ci; printf ok > ran_npm"})),
+                      answer(text="done"))
+        with (leases / "pkg-install.lock").open("a+") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            proc = subprocess.Popen(
+                [BIN, "run", "--name", "npmwait", "run npm ci"],
+                cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                self.wait(lambda: len(self.api.requests) >= 3)
+                import time
+                time.sleep(0.2)
+                self.assertFalse((self.root / "ran_npm").exists())
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+            _, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual((self.root / "ran_npm").read_text(), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

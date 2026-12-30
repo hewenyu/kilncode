@@ -61,7 +61,7 @@ Json read_lines_from_fd(int fd, const fs::path& path, uint64_t end, uint64_t& fr
 
 Log::Log(Settings& cfg, std::string corps, std::string actor, const fs::path& path, bool resume,
          RoleKind role)
-    : cfg_(cfg), corps_(std::move(corps)), actor_(std::move(actor)), role_(role) {
+    : cfg_(cfg), corps_(std::move(corps)), actor_(std::move(actor)), role_(role), path_(path) {
     fd_ = Fd(open(path.c_str(),
                   O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW | (resume ? 0 : O_CREAT | O_EXCL),
                   0600));
@@ -150,6 +150,7 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
             type == "turn_error" || type == "session_meta" || type == "corps_msg_in" ||
             type == "context_note") {
             if (fsync(fd_.get()) < 0) system_error("sync session log");
+            if (!created_path_.empty() && committed_offset_ == 0) sync_parent(created_path_);
         }
         committed_offset_ += bytes.size();
     } catch (...) {
@@ -179,8 +180,7 @@ Json Log::recent_turns(int count) const {
     // A compacted goal can span the anchor. Read complete turns from the already
     // open session descriptor, bounded by the requested count and committed bytes.
     auto from = turn_offsets_[turn_offsets_.size() - std::min<size_t>(count, turn_offsets_.size())];
-    return tail_turns(read_lines_from_fd(fd_.get(), cfg_.paths.sessions / (corps_ + ".jsonl"),
-                                         committed_offset_, from), count);
+    return tail_turns(read_lines_from_fd(fd_.get(), path_, committed_offset_, from), count);
 }
 
 std::string encode_wave_report(Json& report) {
@@ -247,6 +247,41 @@ std::string encode_wave_report(Json& report) {
     text = dump(report);
     if (text.size() <= output_limit) return text;
     trim_stage(80, 0, 0, 0, true);
+    text = dump(report);
+    if (text.size() <= output_limit) return text;
+    if (report.contains("missing") && report.at("missing").is_array() &&
+        !report.at("missing").empty()) {
+        const auto total_missing =
+            report.value("missing_omitted", size_t{}) + report.at("missing").size();
+        report["missing"] = Json::array();
+        report["missing_omitted"] = total_missing;
+        text = dump(report);
+        if (text.size() <= output_limit) return text;
+    }
+    for (auto& entry : report["reports"]) {
+        entry["summary"] = "";
+    }
+    text = dump(report);
+    if (text.size() <= output_limit) return text;
+    size_t ok_count = 0, fail_count = 0;
+    for (const auto& entry : original) {
+        if (entry.value("ok", false))
+            ++ok_count;
+        else
+            ++fail_count;
+    }
+    Json minimal = {{"wave", clip(report.value("wave", std::string{}), 64)},
+                    {"compact", true},
+                    {"reports", Json::array()},
+                    {"reports_omitted", original.size()},
+                    {"ok_count", ok_count},
+                    {"fail_count", fail_count},
+                    {"messages", Json::array()}};
+    if (omitted_msgs) minimal["messages_omitted"] = omitted_msgs;
+    if (auto miss = report.value("missing_omitted", size_t{}); miss)
+        minimal["missing_omitted"] = miss;
+    if (report.contains("wave_size")) minimal["wave_size"] = report.at("wave_size");
+    report = std::move(minimal);
     return dump(report);
 }
 
@@ -271,9 +306,19 @@ void Log::repair() {
             completed.insert(p.at("call_id"));
         else if (e.at("type") == "subagent_spawn") {
             // Actor IDs in all schema versions have the form lead/wave-01/unit-2.
-            auto actor = p.at("actor").get<std::string>();
-            auto begin = actor.find('/') + 1;
-            waves[p.value("call_id", "")] = actor.substr(begin, actor.rfind('/') - begin);
+            if (p.contains("actor") && p.at("actor").is_string()) {
+                auto actor = p.at("actor").get<std::string>();
+                auto first_slash = actor.find('/');
+                auto last_slash = actor.rfind('/');
+                if (first_slash != std::string::npos && last_slash != std::string::npos &&
+                    last_slash > first_slash + 1) {
+                    auto begin = first_slash + 1;
+                    auto call_id = (p.contains("call_id") && p.at("call_id").is_string())
+                                       ? p.at("call_id").get<std::string>()
+                                       : std::string{};
+                    waves[std::move(call_id)] = actor.substr(begin, last_slash - begin);
+                }
+            }
         } else if (e.at("type") == "subagent_result")
             reports[p.at("actor")] = &p;
         else if (e.at("type") == "user_input" || e.at("type") == "turn_error" ||
@@ -293,22 +338,29 @@ void Log::repair() {
         // A batch with a single dispatch is unambiguous even in pre-call_id logs.
         if (wave == waves.end() && dispatches == 1) wave = waves.find("");
         if (call.at("name") == "spawn_unit" && wave != waves.end()) {
+            constexpr size_t kMaxRepairUnits = 32;
             const auto& args = call.at("arguments");
-            size_t count = args.contains("units") ? args.at("units").size() : 1;
+            size_t count = 1;
+            if (!call.contains("wave_member") && args.is_object() && args.contains("units") &&
+                args.at("units").is_array() && !args.at("units").empty()) {
+                count = std::min(args.at("units").size(), kMaxRepairUnits);
+            }
             Json report = {{"wave", wave->second}, {"reports", Json::array()},
                            {"messages", Json::array()}, {"missing", Json::array()}};
             // A coalesced single-task call owns one numbered member, not unit-1 of a new wave.
             if (call.contains("wave_member")) report["wave_size"] = dispatches;
             bool ok = true;
             for (size_t i = 1; i <= count; ++i) {
-                auto actor = corps_ + "/" + wave->second + "/unit-" +
-                             std::to_string(call.value("wave_member", i));
+                size_t member = i;
+                if (call.contains("wave_member") && call.at("wave_member").is_number_unsigned())
+                    member = call.at("wave_member").get<size_t>();
+                auto actor = corps_ + "/" + wave->second + "/unit-" + std::to_string(member);
                 auto found = reports.find(actor);
                 if (found == reports.end()) {
                     report["missing"].push_back(actor);
                 } else {
                     report["reports"].push_back(*found->second);
-                    ok = ok && found->second->at("ok").get<bool>();
+                    ok = ok && found->second->value("ok", false);
                 }
             }
             if (report["missing"].empty()) row["status"] = ok ? "ok" : "error";
@@ -344,6 +396,7 @@ void Log::setup(const std::string& instructions, const Json& tools) {
     // work in progress, including pre-compaction calls. The live window can now advance.
     discard_compacted();
     Json setup = {{"kind", "setup"}, {"instructions", cfg_.clean(instructions)}, {"tools", tools}};
+    cfg_.scrub(setup);
     if (setup_ == setup) return;
     append("session_meta", std::move(setup));
 }

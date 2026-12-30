@@ -42,12 +42,18 @@ fs::path program_path() {
         std::string buf(len, '\0');
         if (sysctl(mib, 4, buf.data(), &len, nullptr, 0) == 0) return fs::canonical(buf.c_str());
     }
-    return fs::canonical("/proc/curproc/file");
+    std::error_code ec;
+    auto cur = fs::canonical("/proc/curproc/file", ec);
+    if (!ec) return cur;
+    throw Error("cannot locate executable: " + ec.message());
 #else
     std::error_code ec;
     auto self = fs::canonical("/proc/self/exe", ec);
     if (!ec) return self;
-    return fs::canonical("/proc/curproc/file");
+    std::error_code ec2;
+    auto cur = fs::canonical("/proc/curproc/file", ec2);
+    if (!ec2) return cur;
+    throw Error("cannot locate executable: " + ec.message());
 #endif
 }
 
@@ -324,9 +330,15 @@ void atomic_json(const fs::path& path, const Json& value, bool sync) {
 
 void atomic_text(const fs::path& path, const std::string& text, bool sync) {
     static std::atomic<uint64_t> seq{0};
-    const auto tmp = path.string() + "." + std::to_string(getpid()) + "." +
-                     std::to_string(++seq) + ".tmp";
-    Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    std::string tmp;
+    Fd fd;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        tmp = path.string() + "." + std::to_string(getpid()) + "." + std::to_string(++seq) + "." +
+              std::to_string(std::random_device{}()) + ".tmp";
+        fd = Fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (fd) break;
+        if (errno != EEXIST) system_error("write " + tmp);
+    }
     if (!fd) system_error("write " + tmp);
     try {
         write_all(fd.get(), text);
