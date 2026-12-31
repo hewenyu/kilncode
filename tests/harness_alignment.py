@@ -320,7 +320,7 @@ class HarnessAlignment(CLI):
         for forbidden in ("tools", "tool_choice", "parallel_tool_calls", "prompt_cache_key"):
             self.assertNotIn(forbidden, audit_req)
         audit_payload = json.loads(wire_user_prompts(audit_req)[0])
-        self.assertEqual(audit_payload["workspace_root"], str(self.root))
+        self.assertEqual(audit_payload["workspace_root"], str(self.root.resolve()))
         self.assertEqual(audit_payload["tool_name"], "shell")
         tr = [e["payload"] for e in self.events("aud_conf") if e["type"] == "tool_result"]
         self.assertEqual(len(tr), 1)

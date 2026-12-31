@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -751,12 +752,18 @@ class CodexParityV2(CLI):
         )
         self.assertEqual(self.cli("run", "--name", "blk_diag", "diagnose bug", code=0).stdout, "diagnosed-bug\n")
 
-        # 3) rg exit 1 -> rc=0.
+        # 3) Read-only search no-match exit 1 (portable grep + optional rg) -> rc=0.
         self.sequence(
-            answer(call("shell", {"command": "rg NONEXISTENT_ZZZ_TOKEN calc.py"}, "rg_1")),
-            answer(text="rg-none"),
+            answer(call("shell", {"command": "grep NONEXISTENT_ZZZ_TOKEN calc.py"}, "grep_1")),
+            answer(text="grep-none"),
         )
-        self.assertEqual(self.cli("run", "--name", "blk_rg", "search calc", code=0).stdout, "rg-none\n")
+        self.assertEqual(self.cli("run", "--name", "blk_grep", "search calc", code=0).stdout, "grep-none\n")
+        if shutil.which("rg"):
+            self.sequence(
+                answer(call("shell", {"command": "rg NONEXISTENT_ZZZ_TOKEN calc.py"}, "rg_1")),
+                answer(text="rg-none"),
+            )
+            self.assertEqual(self.cli("run", "--name", "blk_rg", "search calc rg", code=0).stdout, "rg-none\n")
 
         # 4) Negative control: shell("false") stays rc=1.
         self.sequence(
