@@ -9,7 +9,7 @@ import time
 import unittest
 import urllib.parse
 
-from support import BIN, CLI, KEY, answer, call, outputs, profiles
+from support import BIN, CLI, KEY, answer, call, outputs, profiles, wire_user_prompts
 
 
 def tree_fingerprint(root: Path):
@@ -244,9 +244,9 @@ class Overview(CLI):
         )
 
         def swarm_respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             out = outputs(body)
-            if "fail-unit" in prompt:
+            if "failing shell" in prompt:
                 if not out:
                     return answer(call("shell", {"command": "echo 'boom " + KEY + "' >&2; exit 2"}))
                 return answer(text="failed with secret " + KEY)

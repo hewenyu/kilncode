@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 
-from support import CLI, Handler, Window, answer, call, profiles
+from support import CLI, Handler, Window, answer, call, profiles, wire_conv, wire_user_prompts
 
 
 def anthropic_sse(event, payload):
@@ -151,9 +151,9 @@ class Cockpit(CLI):
         self.addCleanup(release.set)
 
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             if prompt == "fleet":
-                if len(body["input"]) == 1:
+                if len(wire_conv(body)) == 1:
                     return answer(call("spawn_unit", {"units": tasks}))
                 return answer(text="fleet complete")
             if prompt == "audit auth flow":

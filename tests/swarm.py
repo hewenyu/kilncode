@@ -4,7 +4,7 @@ from pathlib import Path
 import threading
 import unittest
 
-from support import CLI, answer, anthropic, call, outputs, profiles, use
+from support import CLI, answer, anthropic, call, outputs, profiles, use, wire_dev_texts, wire_system_text, wire_user_prompts
 
 
 class Swarm(CLI):
@@ -54,7 +54,7 @@ class Swarm(CLI):
         w.expect("complete")
         _, lead, worker, final = [body for _, _, body in self.api.requests]
         self.assertEqual((worker["model"], worker["reasoning"]["effort"]), ("worker", "low"))
-        self.assertNotIn('"other"', lead["instructions"])
+        self.assertNotIn('"other"', wire_system_text(lead))
         task = next(t["parameters"] for t in lead["tools"] if t["name"] == "spawn_unit")
         for spec in (task, task["properties"]["units"]["items"]):
             self.assertTrue({"profile", "reasoning_level"}.isdisjoint(spec["properties"]))
@@ -101,7 +101,7 @@ class Swarm(CLI):
             self.assertNotIn("unrelated L1 detail", json.dumps(body))
             names = {t["name"] for t in body["tools"]}
             self.assertEqual(names, {"read_file", "edit_file", "unit_send", "unit_receive"})
-            member = body["input"][0]["content"].split()[1]
+            member = wire_user_prompts(body)[0].split()[1]
             out = outputs(body)
             self.assertEqual(body["model"], "none")
             self.assertNotIn("reasoning", body)
@@ -165,7 +165,7 @@ class Swarm(CLI):
         def respond(body):
             if outputs(body):
                 return answer(text="finished")
-            if body["input"][0]["content"] == "start":
+            if wire_user_prompts(body)[0] == "start":
                 return answer(call("spawn_unit", {"name": "watch", "task": "hold"}))
             ready.set()
             self.assertTrue(proceed.wait(8))
@@ -224,7 +224,7 @@ class Swarm(CLI):
             self.assertEqual((active["status"], active.get("tool"), active.get("path")),
                              ("tool_running", "shell", "first.txt"))
             self.assertEqual(active["task"], "verify totals")
-            self.assertIn("private-context", self.api.requests[1][2]["input"][0]["content"])
+            self.assertIn("private-context", wire_user_prompts(self.api.requests[1][2])[0])
             self.assertEqual([(t["name"], t["status"]) for t in active["recent_tools"]],
                              [("edit_file", "ok"), ("shell", "running")])
             self.assertEqual(active["recent_tools"][1]["path"], "")
@@ -356,14 +356,14 @@ class Swarm(CLI):
         self.assertEqual(self.rows("chief")[0]["wave"], 1)
         self.assertEqual(len(json.loads(self.cli("journal", "chief", "--json").stdout)), 1)
         self.assertIn("worker done", outputs(self.api.requests[-1][2])[-1])
-        self.assertNotIn("MUST call spawn_unit", self.api.requests[-1][2]["instructions"])
+        self.assertNotIn("MUST call spawn_unit", wire_dev_texts(self.api.requests[-1][2])[-1])
 
     def test_large_unit_mail_consumes_only_complete_rows(self):
         notes = ["a" * 13000, "b" * 13000]
         tasks = [{"name": i, "task": i, "files": []} for i in ("sender", "reader")]
 
         def respond(body):
-            who = body["input"][0]["content"]
+            who = wire_user_prompts(body)[0]
             out = outputs(body)
             if who == "start":
                 if not out:
@@ -401,7 +401,7 @@ class Swarm(CLI):
     def test_concurrent_swarms_with_identical_unit_names_are_isolated(self):
         barrier = threading.Barrier(4, timeout=8)
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             out = outputs(body)
             if prompt in ("one","two"):
                 if out:
@@ -436,7 +436,7 @@ class Swarm(CLI):
         edits, reports = {}, {}
 
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             out = outputs(body)
             if prompt in leaders:
                 if not out:
@@ -477,7 +477,7 @@ class Swarm(CLI):
 
     def test_single_executor_crash_isolates_sibling(self):
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             out = outputs(body)
             if prompt == "isolate":
                 if not out:
@@ -552,7 +552,7 @@ class Swarm(CLI):
         (self.root / "check.txt").write_text("verified\n")
 
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             out = outputs(body)
             if prompt == "partial goal":
                 if not out:
@@ -602,7 +602,7 @@ class Swarm(CLI):
                     nonlocal active, peak
                     if body["model"] == "two":
                         return answer(text="done") if outputs(body) else answer(*calls)
-                    member = body["input"][0]["content"]
+                    member = wire_user_prompts(body)[0]
                     with lock:
                         active += 1
                         peak = max(peak, active)
@@ -669,7 +669,7 @@ class Swarm(CLI):
                     return anthropic(use("spawn_unit", {"task": "good", "files": ["good.txt"]}, "one"),
                                      use("spawn_unit", {"task": "bad", "max_turns": 1}, "two"))
                 return anthropic(text="premature success")
-            if body["input"][0]["content"] == "bad":
+            if wire_user_prompts(body)[0] == "bad":
                 return answer(call("unit_send", {"to": "leader", "content": "failed"}))
             if not outputs(body):
                 return answer(call("unit_send", {"to": "leader", "content": "done"}, "note"),
@@ -681,8 +681,10 @@ class Swarm(CLI):
         self.assertIn("max_turns reached", run.stderr)
         self.assertNotIn('"reports":', run.stderr)
         blocks = self.api.requests[-1][2]["messages"][-1]["content"]
-        self.assertEqual([(b["tool_use_id"], b["is_error"]) for b in blocks], [("one", False), ("two", True)])
-        reports = [json.loads(b["content"]) for b in blocks]
+        tool_blocks = [b for b in blocks if b.get("type") == "tool_result"]
+        self.assertEqual(blocks[:len(tool_blocks)], tool_blocks)
+        self.assertEqual([(b["tool_use_id"], b["is_error"]) for b in tool_blocks], [("one", False), ("two", True)])
+        reports = [json.loads(b["content"]) for b in tool_blocks]
         self.assertEqual([[m["content"] for m in r["messages"]] for r in reports], [["done"], ["failed"]])
         self.assertEqual([r["reports"][0]["ok"] for r in reports], [True, False])
         rows = [e["payload"] for e in self.events("partial") if e["type"] == "tool_result"]

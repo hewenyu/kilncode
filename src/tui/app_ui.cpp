@@ -104,6 +104,91 @@ std::string route(const Json& spec) {
            (id.is_null() ? std::string("-") : id.get<std::string>()) + ")";
 }
 
+std::vector<std::string> format_apply_patch_approval(const Json& req, int cols) {
+    std::vector<std::string> rows;
+    if (!req.contains("arguments") || !req.at("arguments").is_object()) return rows;
+    const auto& args = req.at("arguments");
+    if (!args.contains("patch") || !args.at("patch").is_string()) return rows;
+    const auto& patch = args.at("patch").get_ref<const std::string&>();
+    if (patch.empty()) return rows;
+
+    const int room = std::max(12, cols - 12);
+    const int diff_room = std::max(12, cols - 4);
+    if (req.value("patch_has_delete", false)) rows.push_back("  [包含删除文件]");
+
+    constexpr size_t kMaxFiles = 8;
+    constexpr size_t kMaxDiffLines = 10;
+    size_t file_count = 0, omitted_files = 0;
+    size_t diff_shown = 0, diff_omitted = 0;
+    bool in_add = false, in_update = false;
+
+    size_t pos = 0;
+    while (pos <= patch.size()) {
+        auto nl = patch.find('\n', pos);
+        std::string_view raw(patch.data() + pos,
+                             nl == std::string::npos ? patch.size() - pos : nl - pos);
+        if (!raw.empty() && raw.back() == '\r') raw.remove_suffix(1);
+        pos = (nl == std::string::npos) ? (patch.size() + 1) : (nl + 1);
+
+        std::string trimmed = trim(raw);
+        if (trimmed == "*** Begin Patch" || trimmed == "*** End Patch" ||
+            trimmed == "*** End of File" || trimmed.starts_with("*** Environment ID:")) {
+            continue;
+        }
+        if (trimmed.starts_with("*** Add File: ")) {
+            in_add = true;
+            in_update = false;
+            if (++file_count <= kMaxFiles)
+                rows.push_back("  [新增文件] " + line(printable(trim(trimmed.substr(14))), room));
+            else
+                ++omitted_files;
+            continue;
+        }
+        if (trimmed.starts_with("*** Delete File: ")) {
+            in_add = false;
+            in_update = false;
+            ++file_count;
+            // Always surface file deletions even in large multi-hunk patches.
+            rows.push_back("  [删除文件] " + line(printable(trim(trimmed.substr(17))), room));
+            continue;
+        }
+        if (trimmed.starts_with("*** Update File: ")) {
+            in_add = false;
+            in_update = true;
+            if (++file_count <= kMaxFiles)
+                rows.push_back("  [修改文件] " + line(printable(trim(trimmed.substr(17))), room));
+            else
+                ++omitted_files;
+            continue;
+        }
+        if (trimmed.starts_with("*** Move to: ")) {
+            if (file_count <= kMaxFiles)
+                rows.push_back("  [移动至] " + line(printable(trim(trimmed.substr(13))), room));
+            continue;
+        }
+        if (in_update && trimmed.starts_with("@@")) {
+            auto ctx = trim(trimmed.substr(2));
+            if (!ctx.empty() && diff_shown < kMaxDiffLines)
+                rows.push_back("  ⋮ " + line(printable(ctx), diff_room));
+            continue;
+        }
+        if ((in_add || in_update) && !raw.empty() && (raw.front() == '+' || raw.front() == '-')) {
+            if (diff_shown < kMaxDiffLines) {
+                ++diff_shown;
+                const char* marker = raw.front() == '+' ? "  + " : "  - ";
+                rows.push_back(std::string(marker) + line(printable(raw.substr(1)), diff_room));
+            } else {
+                ++diff_omitted;
+            }
+        }
+    }
+    if (omitted_files > 0)
+        rows.push_back("  … (+" + std::to_string(omitted_files) + " 个文件)");
+    if (diff_omitted > 0)
+        rows.push_back("  … (+" + std::to_string(diff_omitted) + " 行)");
+    return rows;
+}
+
 std::vector<std::string> approval_card_lines(const Json& req, int cols, bool can_whitelist,
                                              const char* wl_disabled_hint, bool full_exec_args,
                                              const std::string& args_text) {
@@ -138,8 +223,24 @@ std::vector<std::string> approval_card_lines(const Json& req, int cols, bool can
         args.at("command").is_string()) {
         // Security invariant: never hide the tail of an executable shell command.
         push_wrapped("  $ ", printable(clip(args.at("command").get<std::string>(), 36000)));
+    } else if (tool == "exec_command" && args.is_object() && args.contains("cmd") &&
+               args.at("cmd").is_string()) {
+        if (args.contains("workdir") && args.at("workdir").is_string() &&
+            !args.at("workdir").get_ref<const std::string&>().empty()) {
+            rows.push_back("  目录: " +
+                           line(printable(args.at("workdir").get<std::string>()),
+                                std::max(12, cols - 8)));
+        }
+        push_wrapped("  $ ", printable(clip(args.at("cmd").get<std::string>(), 36000)));
     } else if (full_exec_args) {
         push_wrapped("  ", args_text);
+    } else if (tool == "apply_patch") {
+        auto patch_rows = format_apply_patch_approval(req, cols);
+        if (!patch_rows.empty()) {
+            for (auto& pr : patch_rows) rows.push_back(std::move(pr));
+        } else {
+            push_wrapped("  ", args_text);
+        }
     } else if (tool == "edit_file" && args.is_object() && args.contains("path") &&
                args.at("path").is_string()) {
         rows.push_back("  文件: " +
@@ -196,16 +297,20 @@ std::vector<std::string> approval_card_lines(const Json& req, int cols, bool can
 void render_approval(const Json& req) {
     auto& out = SessionScreen::display();
     const auto tool_name = req.value("tool_name", "");
-    const bool full_exec_args = (tool_name == "shell" || req.contains("plugin"));
+    const bool full_exec_args =
+        (tool_name == "shell" || tool_name == "exec_command" || req.contains("plugin"));
     const bool can_whitelist = req.value("allow_whitelist", true);
     auto reason = printable(clip(req.value("audit_reason", ""), 800));
     auto raw_args = dump(req.at("arguments"), 2);
     if (full_exec_args && raw_args.size() > 36000) raw_args = dump(req.at("arguments"));
     auto args = printable(full_exec_args ? clip(raw_args, 36000) : clip(raw_args, 1600));
     auto task = printable(one_line(req.value("task", ""), 200));
-    const char* wl_disabled_hint = req.value("arguments_truncated", false)
-                                       ? "参数已截断，不可加入白名单"
-                                       : "参数已脱敏，不可加入白名单";
+    const char* wl_disabled_hint =
+        req.value("arguments_truncated", false)
+            ? "参数已截断，不可加入白名单"
+            : (req.value("arguments_redacted", false)
+                   ? "参数已脱敏，不可加入白名单"
+                   : "安全策略禁止加入白名单");
     if (isatty(STDIN_FILENO)) tcflush(STDIN_FILENO, TCIFLUSH);
     auto term = std::getenv("TERM");
     if (isatty(STDERR_FILENO) && (!term || std::string_view(term) != "dumb")) {
@@ -219,12 +324,19 @@ void render_approval(const Json& req) {
         }
         out << "\033[?1049h\033[H";
     }
+    const auto patch_rows =
+        tool_name == "apply_patch" ? format_apply_patch_approval(req, width()) : std::vector<std::string>{};
     if (std::getenv("NO_COLOR") || !g_alt_screen || width() < 56) {
         out << "需要裁决 · " << printable(req.value("actor", "")) << " ("
                   << printable(req.value("approval_id", "")) << ")\n";
         if (!task.empty()) out << "任务: " << task << "\n";
         out << "原因: " << reason << "\n";
-        out << "工具: " << printable(tool_name) << "\n" << args << "\n";
+        out << "工具: " << printable(tool_name) << "\n";
+        if (!patch_rows.empty()) {
+            for (const auto& pr : patch_rows) out << pr << "\n";
+        } else {
+            out << args << "\n";
+        }
         if (can_whitelist) {
             out << "1 放行一次 | 2 放行并加入白名单\n"
                    "3 拒绝，可在数字后补充原因\n";
@@ -243,7 +355,23 @@ void render_approval(const Json& req) {
     body.push_back(paragraph(" " + reason));
     body.push_back(separator());
     body.push_back(text(" " + printable(tool_name)) | bold);
-    body.push_back(paragraph(args));
+    if (!patch_rows.empty()) {
+        for (const auto& pr : patch_rows) {
+            auto elem = text(pr);
+            if (pr.starts_with("  + ")) elem = elem | color(Color::GreenLight);
+            else if (pr.starts_with("  - ")) elem = elem | color(Color::RedLight);
+            else if (pr.starts_with("  [删除文件]") || pr.starts_with("  [包含删除文件]"))
+                elem = elem | bold | color(Color::RedLight);
+            else if (pr.starts_with("  [新增文件]") || pr.starts_with("  [修改文件]") ||
+                     pr.starts_with("  [移动至]"))
+                elem = elem | bold | color(teal);
+            else if (pr.starts_with("  ⋮ ") || pr.starts_with("  … "))
+                elem = elem | dim;
+            body.push_back(std::move(elem));
+        }
+    } else {
+        body.push_back(paragraph(args));
+    }
     body.push_back(separator());
     if (can_whitelist) {
         body.push_back(text(" 1  放行一次     2  放行并加入白名单") | color(teal));

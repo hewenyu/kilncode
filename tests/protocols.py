@@ -3,7 +3,7 @@ import json
 import signal
 import unittest
 
-from support import CLI, answer, anthropic, call, completed, profiles, stream
+from support import CLI, answer, anthropic, call, completed, profiles, resp_msg, stream, wire_conv
 
 
 class Protocols(CLI):
@@ -152,7 +152,7 @@ class Protocols(CLI):
         self.assertEqual(len(self.api.requests), 5)
         self.assertEqual(self.rows()[0]["status"], "halted")
         self.cli("resume", "replay")
-        self.assertEqual(self.api.requests[-1][2]["input"], [{"role": "user", "content": "original"}])
+        self.assertEqual(wire_conv(self.api.requests[-1][2]), [resp_msg("user", "original")])
         self.assertEqual(sum(e["type"] == "user_input" for e in self.events("replay")), 1)
 
     def test_discovery_permanent_error_and_interrupt_are_not_retried(self):
@@ -182,7 +182,7 @@ class Protocols(CLI):
         self.assertEqual(self.context("switch", 2), body)
         self.assertEqual(body["reasoning"]["effort"], "none")
         self.assertNotIn("include", body)
-        self.assertIn({"role": "assistant", "content": "prior"}, body["input"])
+        self.assertIn(resp_msg("assistant", "prior"), body["input"])
         self.assertNotIn("opaque", json.dumps(body["input"]))
 
     def test_unset_reasoning_keeps_same_profile_history_only(self):

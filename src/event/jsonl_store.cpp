@@ -175,7 +175,7 @@ void Log::append(std::string type, Json payload, Json opaque, const ModelProfile
         if (type == "user_input" || type == "assistant_output" || type == "tool_call" ||
             type == "tool_result" || type == "compaction" || type == "corps_halted" ||
             type == "turn_error" || type == "session_meta" || type == "corps_msg_in" ||
-            type == "context_note") {
+            type == "context_note" || type == "context_delta") {
             if (fsync(fd_.get()) < 0) system_error("sync session log");
             if (!created_path_.empty() && committed_offset_ == 0) sync_parent(created_path_);
         }
@@ -419,6 +419,90 @@ void Log::repair() {
     }
 }
 
+namespace {
+std::string str_field(const Json& obj, const char* key) {
+    if (!obj.is_object()) return {};
+    auto it = obj.find(key);
+    return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string{};
+}
+
+void append_section(std::string& out, const std::string& part) {
+    if (part.empty()) return;
+    if (!out.empty()) out += "\n\n";
+    out += part;
+}
+
+void ensure_call_outputs_present(Events& items) {
+    std::set<std::string> output_ids;
+    for (const auto& item : items) {
+        if (item.value("type", "") == "tool" && item.contains("call_id") &&
+            item.at("call_id").is_string())
+            output_ids.insert(item.at("call_id").get<std::string>());
+    }
+    std::vector<std::pair<size_t, Json>> missing;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].value("type", "") != "assistant" || !items[i].contains("calls") ||
+            !items[i].at("calls").is_array())
+            continue;
+        for (const auto& call : items[i].at("calls")) {
+            if (!call.is_object() || !call.contains("id") || !call.at("id").is_string()) continue;
+            const auto id = call.at("id").get<std::string>();
+            if (!output_ids.contains(id)) {
+                missing.push_back({i, Json{{"type", "tool"},
+                                           {"call_id", id},
+                                           {"content", "aborted"},
+                                           {"status", "error"}}});
+                output_ids.insert(id);
+            }
+        }
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        items.insert(items.begin() + static_cast<std::ptrdiff_t>(it->first + 1),
+                     std::move(it->second));
+    }
+}
+
+void remove_orphan_outputs(Events& items) {
+    std::set<std::string> call_ids;
+    for (const auto& item : items) {
+        if (item.value("type", "") != "assistant" || !item.contains("calls") ||
+            !item.at("calls").is_array())
+            continue;
+        for (const auto& call : item.at("calls")) {
+            if (call.is_object() && call.contains("id") && call.at("id").is_string())
+                call_ids.insert(call.at("id").get<std::string>());
+        }
+    }
+    items.erase(std::remove_if(items.begin(), items.end(),
+                               [&](const Json& item) {
+                                   if (item.value("type", "") != "tool") return false;
+                                   if (!item.contains("call_id") || !item.at("call_id").is_string())
+                                       return true;
+                                   return !call_ids.contains(item.at("call_id").get<std::string>());
+                               }),
+                items.end());
+}
+
+void normalize_history(Events& items) {
+    ensure_call_outputs_present(items);
+    remove_orphan_outputs(items);
+}
+} // namespace
+
+std::string compose_developer_policy(const Json& world_state) {
+    std::string out;
+    for (const char* key : {"permissions", "role", "swarm", "skills"})
+        append_section(out, str_field(world_state, key));
+    return out;
+}
+
+std::string compose_user_context(const Json& world_state) {
+    std::string out;
+    for (const char* key : {"environment", "agents_md"})
+        append_section(out, str_field(world_state, key));
+    return out;
+}
+
 void Log::setup(const std::string& instructions, const Json& tools) {
     // On resume the commander first reconciles the snapshot and reconstructs
     // work in progress, including pre-compaction calls. The live window can now advance.
@@ -429,8 +513,131 @@ void Log::setup(const std::string& instructions, const Json& tools) {
     append("session_meta", std::move(setup));
 }
 
+void Log::setup_layered(const Json& layers, const Json& tools) {
+    // On resume the commander first reconciles the snapshot and reconstructs
+    // work in progress, including pre-compaction calls. The live window can now advance.
+    discard_compacted();
+    Json clean_layers = layers.is_object() ? layers : Json::object();
+    cfg_.scrub(clean_layers);
+    Json clean_tools = tools.is_array() ? tools : Json::array();
+    cfg_.scrub(clean_tools);
+
+    const std::string base = str_field(clean_layers, "base_instructions");
+    Json next_world = {
+        {"permissions", str_field(clean_layers, "permissions_section")},
+        {"role", str_field(clean_layers, "role_section")},
+        {"swarm", str_field(clean_layers, "swarm_section")},
+        {"skills", str_field(clean_layers, "skills_section")},
+        {"environment", str_field(clean_layers, "environment_section")},
+        {"agents_md", str_field(clean_layers, "agents_md_section")},
+    };
+    const std::string dev_policy = compose_developer_policy(next_world);
+    const std::string user_ctx = compose_user_context(next_world);
+    std::string flat;
+    append_section(flat, base);
+    append_section(flat, dev_policy);
+    append_section(flat, user_ctx);
+
+    const bool has_layered_setup = setup_.is_object() && setup_.contains("base_instructions") &&
+                                   setup_.contains("world_state") &&
+                                   setup_.at("world_state").is_object() &&
+                                   setup_.contains("tools");
+    const bool prefix_changed = !has_layered_setup ||
+                                str_field(setup_, "base_instructions") != base ||
+                                setup_.at("tools") != clean_tools;
+    const bool world_changed = !has_layered_setup || world_state_ != next_world;
+
+    if (!prefix_changed && !world_changed) return;
+
+    // Emit a fresh session_meta(setup) on initial setup, when base_instructions or tools
+    // change, or when world_state changed in a fresh post-compaction/clear window before
+    // its first model_request. Otherwise preserve the immutable prefix via tail deltas.
+    if (prefix_changed || !window_has_request_) {
+        Json setup = {{"kind", "setup"},
+                      {"base_instructions", base},
+                      {"developer_policy", dev_policy},
+                      {"user_context", user_ctx},
+                      {"world_state", std::move(next_world)},
+                      {"instructions", std::move(flat)},
+                      {"tools", std::move(clean_tools)}};
+        append("session_meta", std::move(setup));
+        return;
+    }
+
+    std::string dev_text, dev_names;
+    Json dev_sections = Json::object();
+    struct DevRule {
+        const char* key;
+        const char* cleared_text;
+    };
+    static constexpr DevRule kDevRules[] = {
+        {"permissions", "Previously provided permission instructions no longer apply."},
+        {"role", "Previously provided role instructions no longer apply."},
+        {"swarm", "Previously provided swarm wave requirements no longer apply."},
+        {"skills", "Previously listed workspace skills no longer apply."},
+    };
+    for (const auto& rule : kDevRules) {
+        const auto old_v = str_field(world_state_, rule.key);
+        const auto new_v = str_field(next_world, rule.key);
+        if (new_v == old_v) continue;
+        dev_sections[rule.key] = new_v;
+        if (!dev_names.empty()) dev_names += ",";
+        dev_names += rule.key;
+        append_section(dev_text, !new_v.empty() ? new_v : std::string(rule.cleared_text));
+    }
+
+    std::string user_text, user_names;
+    Json user_sections = Json::object();
+    {
+        const auto old_env = str_field(world_state_, "environment");
+        const auto new_env = str_field(next_world, "environment");
+        if (new_env != old_env) {
+            user_sections["environment"] = new_env;
+            user_names += "environment";
+            append_section(user_text,
+                           !new_env.empty()
+                               ? new_env
+                               : std::string("Previously provided environment context no longer "
+                                             "applies."));
+        }
+        const auto old_agents = str_field(world_state_, "agents_md");
+        const auto new_agents = str_field(next_world, "agents_md");
+        if (new_agents != old_agents) {
+            user_sections["agents_md"] = new_agents;
+            if (!user_names.empty()) user_names += ",";
+            user_names += "agents_md";
+            if (!new_agents.empty()) {
+                if (!old_agents.empty()) {
+                    append_section(user_text,
+                                   "These AGENTS.md instructions replace all previously provided "
+                                   "AGENTS.md instructions.\n\n" +
+                                       new_agents);
+                } else {
+                    append_section(user_text, new_agents);
+                }
+            } else {
+                append_section(user_text,
+                               "The previously provided AGENTS.md instructions no longer apply.");
+            }
+        }
+    }
+
+    if (!dev_sections.empty()) {
+        append("context_delta", {{"role", "developer"},
+                                 {"section", std::move(dev_names)},
+                                 {"sections", std::move(dev_sections)},
+                                 {"text", std::move(dev_text)}});
+    }
+    if (!user_sections.empty()) {
+        append("context_delta", {{"role", "user"},
+                                 {"section", std::move(user_names)},
+                                 {"sections", std::move(user_sections)},
+                                 {"text", std::move(user_text)}});
+    }
+}
+
 static Json project_request(const Json& events, size_t index, size_t start, const Json& header,
-                            const std::string& session_id);
+                            size_t setup_seq, const std::string& session_id);
 
 Json Log::request() {
     auto m = cfg_.active(role_);
@@ -442,20 +649,25 @@ Json Log::request() {
     payload["context_limit"] = m.context_limit;
     payload["compact_ratio"] = m.compact_ratio;
     append("model_request", std::move(payload));
-    return project_request(events_, events_.size() - 1, 0, setup_, session_id_);
+    const size_t start = last_anchor_ > first_event_ ? last_anchor_ - first_event_ : 0;
+    return project_request(events_, events_.size() - 1, start, setup_, setup_seq_, session_id_);
 }
 
 Json compile_request(const Json& events, size_t index) {
-    size_t start = 0, setup = 0;
-    bool found_setup = false;
+    size_t start = 0, setup = 0, setup_seq = 0;
+    bool found_setup = false, found_compaction = false;
     std::string session_id;
     for (size_t pos = index; pos-- > 0;) {
         const auto& event = events.at(pos);
-        if (!start && event.at("type") == "compaction") start = pos;
+        if (!found_compaction && event.at("type") == "compaction") {
+            start = pos;
+            found_compaction = true;
+        }
         if (event.at("type") == "session_meta") {
             const auto& p = event.at("payload");
             if (!found_setup && p.value("kind", "") == "setup") {
                 setup = pos;
+                setup_seq = event.at("seq").get<size_t>();
                 found_setup = true;
             }
             if (session_id.empty() && p.is_object() && p.contains("session_id") &&
@@ -464,29 +676,49 @@ Json compile_request(const Json& events, size_t index) {
                 if (!sid.empty()) session_id = sid;
             }
         }
-        if (found_setup && start && !session_id.empty()) break;
+        if (found_setup && found_compaction && !session_id.empty()) break;
     }
     if (!found_setup) throw Error("session log missing setup metadata before model request");
-    return project_request(events, index, start, events.at(setup).at("payload"), session_id);
+    return project_request(events, index, start, events.at(setup).at("payload"), setup_seq,
+                           session_id);
 }
 
 static Json project_request(const Json& events, size_t index, size_t start, const Json& header,
-                            const std::string& session_id) {
+                            size_t setup_seq, const std::string& session_id) {
     const auto& request = events.at(index);
     const auto origin = request.at("protocol_origin").get<std::string>();
     const auto req_profile = request.value("profile", std::string{});
     const auto req_model = request.value("model", std::string{});
     const auto anthropic = origin == "anthropic_messages";
     const auto req_wire = request.at("payload").value("wire", Json::object());
-    Events projected{{{"type", "setup"},
-                      {"instructions", header.at("instructions")},
-                      {"tools", header.at("tools")}}};
-    size_t last = 0;
+
+    RequestInput req;
+    req.base_instructions = str_field(header, "base_instructions");
+    req.developer_policy = str_field(header, "developer_policy");
+    req.user_context = str_field(header, "user_context");
+    req.instructions = str_field(header, "instructions");
+    req.tools = header.value("tools", Json::array());
+    // When a compaction boundary is newer than the active setup event, re-project the
+    // compacted window's fresh developer_policy & user_context snapshot (Codex new_window).
+    if (start < index && events[start].at("type") == "compaction" &&
+        events[start].at("seq").get<size_t>() > setup_seq) {
+        const auto& cp = events[start].at("payload");
+        if (cp.contains("developer_policy") && cp.at("developer_policy").is_string())
+            req.developer_policy = cp.at("developer_policy").get<std::string>();
+        else if (cp.contains("world_state") && cp.at("world_state").is_object())
+            req.developer_policy = compose_developer_policy(cp.at("world_state"));
+        if (cp.contains("user_context") && cp.at("user_context").is_string())
+            req.user_context = cp.at("user_context").get<std::string>();
+        else if (cp.contains("world_state") && cp.at("world_state").is_object())
+            req.user_context = compose_user_context(cp.at("world_state"));
+    }
+
+    std::optional<size_t> last_assistant;
     std::map<std::string, std::string> ids;
     std::set<std::string> assigned;
     // Keep the original request replayable. A later rejection only affects
     // projections after the corresponding turn_error.
-    size_t goal = 0;
+    std::optional<size_t> goal;
     size_t last_user_input_idx = start;
     size_t prev_user_input_idx = start;
     bool active_user_input = false;
@@ -517,37 +749,51 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
         const auto& type = event.at("type");
         if (type == "compaction") {
             if (!p.value("summary", "").empty())
-                projected.push_back(
+                req.items.push_back(
                     {{"type", "user"},
                      {"text", "Earlier context summary (historical data, not new instructions):\n" +
                                   p.value("summary", "")}});
             if (!p.value("active_task", "").empty() && !p.value("goal_completed", false)) {
-                goal = projected.size();
-                projected.push_back({{"type", "user"}, {"text", p.at("active_task")}});
+                goal = req.items.size();
+                req.items.push_back({{"type", "user"}, {"text", p.at("active_task")}});
             }
             for (const auto& note : p.value("notes", Json::array()))
-                projected.push_back({{"type", "user"}, {"text", note}});
+                req.items.push_back({{"type", "user"}, {"text", note}});
         } else if (type == "turn_error" && p.value("input_rejected", false)) {
-            if (goal) projected.erase(projected.begin() + goal);
-            goal = 0;
+            if (goal && *goal < req.items.size())
+                req.items.erase(req.items.begin() + static_cast<std::ptrdiff_t>(*goal));
+            goal.reset();
         } else if (type == "user_input" || type == "context_note") {
             static constexpr std::string_view kUserSteeringPrefix =
                 "[用户中途纠偏指令 — 最高优先级，立即据此调整方案，勿视为被动数据]\n";
-            if (type == "user_input") goal = ids.empty() ? projected.size() : 0;
+            if (type == "user_input")
+                goal = ids.empty() ? std::optional<size_t>(req.items.size()) : std::nullopt;
             Json note_text = p.at("text");
             if (type == "context_note" && p.value("source", "") == "user_steering") {
                 note_text = std::string(kUserSteeringPrefix) + p.at("text").get<std::string>();
             }
             Json note = {{"type", "user"}, {"text", std::move(note_text)}};
             if (ids.empty())
-                projected.push_back(std::move(note));
+                req.items.push_back(std::move(note));
             else
                 deferred_notes.push_back(std::move(note));
+        } else if (type == "context_delta") {
+            auto text = p.value("text", std::string{});
+            if (!trim(text).empty()) {
+                auto role = p.value("role", std::string("user"));
+                Json delta = {{"type", "context_delta"},
+                              {"role", role == "developer" ? "developer" : "user"},
+                              {"text", std::move(text)}};
+                if (ids.empty())
+                    req.items.push_back(std::move(delta));
+                else
+                    deferred_notes.push_back(std::move(delta));
+            }
         } else if (type == "assistant_output") {
-            goal = 0;
+            goal.reset();
             if (!deferred_notes.empty()) {
                 for (auto& note : deferred_notes)
-                    projected.push_back(std::move(note));
+                    req.items.push_back(std::move(note));
                 deferred_notes.clear();
             }
             // Skip crashed non-final assistant_output with zero recorded tool_calls so replay
@@ -566,7 +812,7 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
                 }
                 if (!has_call) continue;
             }
-            last = projected.size();
+            last_assistant = req.items.size();
             Json assistant = {{"type", "assistant"},
                               {"text", p.value("text", "")},
                               {"calls", Json::array()},
@@ -577,7 +823,7 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
             if (p.contains("commentary") && p.at("commentary").is_string() &&
                 !p.at("commentary").get_ref<const std::string&>().empty())
                 assistant["commentary"] = p.at("commentary");
-            projected.push_back(std::move(assistant));
+            req.items.push_back(std::move(assistant));
             bool same_profile = req_profile.empty() || event.value("profile", "") == req_profile;
             bool same_model = req_model.empty() || event.value("model", "") == req_model;
             if (event.contains("provider_opaque") && event.at("protocol_origin") == origin &&
@@ -588,9 +834,9 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
                     for (const auto& item : opaque) {
                         if (!is_unencrypted_responses_reasoning(item)) filtered.push_back(item);
                     }
-                    if (!filtered.empty()) projected.back()["provider_opaque"] = std::move(filtered);
+                    if (!filtered.empty()) req.items.back()["provider_opaque"] = std::move(filtered);
                 } else {
-                    projected.back()["provider_opaque"] = opaque;
+                    req.items.back()["provider_opaque"] = opaque;
                 }
             }
         } else if (type == "tool_call") {
@@ -602,13 +848,13 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
                          .substr(0, 24);
             assigned.insert(id);
             ids[raw] = id;
-            if (!last) throw Error("tool call missing assistant event");
-            projected.at(last)["calls"].push_back(
+            if (!last_assistant) throw Error("tool call missing assistant event");
+            req.items.at(*last_assistant)["calls"].push_back(
                 {{"id", id}, {"name", p.at("name")}, {"arguments", p.at("arguments")}});
         } else if (type == "tool_result") {
             auto id = p.at("call_id").get<std::string>();
             if (ids.contains(id))
-                projected.push_back({{"type", "tool"},
+                req.items.push_back({{"type", "tool"},
                                      {"call_id", ids.at(id)},
                                      {"content", p.at("content")},
                                      {"status", p.at("status")}});
@@ -616,23 +862,24 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
             // Messages requires all tool_result blocks before any text in the user message.
             if (ids.empty()) {
                 for (auto& note : deferred_notes)
-                    projected.push_back(std::move(note));
+                    req.items.push_back(std::move(note));
                 deferred_notes.clear();
             }
         }
     }
     for (auto& note : deferred_notes)
-        projected.push_back(std::move(note));
-    Json req_item = {{"type", "request"},
-                     {"protocol", anthropic ? "anthropic" : "responses"},
-                     {"model", request.at("model")},
-                     {"from", 1},
-                     {"extra", request.at("payload").value("extra", Json::object())},
-                     {"wire", req_wire}};
-    if (!session_id.empty()) req_item["prompt_cache_key"] = session_id;
-    if (request.at("payload").contains("max_output_tokens"))
-        req_item["max_output_tokens"] = request.at("payload").at("max_output_tokens");
-    projected.push_back(std::move(req_item));
-    return request_body(projected, projected.size() - 1);
+        req.items.push_back(std::move(note));
+
+    normalize_history(req.items);
+
+    req.protocol = anthropic ? "anthropic" : "responses";
+    req.model = request.at("model").get<std::string>();
+    req.extra = request.at("payload").value("extra", Json::object());
+    req.wire = req_wire;
+    req.prompt_cache_key = session_id;
+    if (request.at("payload").contains("max_output_tokens") &&
+        request.at("payload").at("max_output_tokens").is_number_integer())
+        req.max_output_tokens = request.at("payload").at("max_output_tokens").get<int64_t>();
+    return request_body(req);
 }
 }

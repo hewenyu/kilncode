@@ -12,7 +12,7 @@ import time
 import unittest
 
 from collaboration_extra import CollaborationExtra
-from support import BIN, CLI, answer, call, outputs, profiles
+from support import BIN, CLI, answer, call, outputs, profiles, wire_user_prompts
 
 
 class Collaboration(CollaborationExtra, CLI):
@@ -156,7 +156,7 @@ class Collaboration(CollaborationExtra, CLI):
         operator.send("@peer peer task")
         peer.expect("received peer task")
         operator.expect("received peer task")
-        self.assertIn("From @operator", self.api.requests[-1][2]["input"][0]["content"])
+        self.assertIn("From @operator", wire_user_prompts(self.api.requests[-1][2])[0])
         self.assertEqual(len(self.api.requests), 2)
 
     def test_live_receiver_declines_stale_target_and_reply_cannot_cross_sessions(self):
@@ -352,7 +352,7 @@ class Collaboration(CollaborationExtra, CLI):
 
         def respond(body):
             past = outputs(body)
-            if body["input"][0]["content"] == "compile":
+            if wire_user_prompts(body)[0] == "compile":
                 if not past:
                     started.set()
                     release.wait(5)
@@ -387,7 +387,7 @@ class Collaboration(CollaborationExtra, CLI):
         barrier = threading.Barrier(2, timeout=4)
 
         def respond(body):
-            name = body["input"][0]["content"]
+            name = wire_user_prompts(body)[0]
             out = outputs(body)
             if not out:
                 return answer(call("read_file", {"path": "value"}))
@@ -429,7 +429,7 @@ class Collaboration(CollaborationExtra, CLI):
         def respond(body):
             if outputs(body):
                 return answer(text="ok")
-            who = body["input"][0]["content"]
+            who = wire_user_prompts(body)[0]
             barrier.wait()
             return answer(call("shell", {"lease": "build-test", "command":
                 f"echo start-{who} >> trace; sleep .18; echo end-{who} >> trace; echo created > {who}"}))

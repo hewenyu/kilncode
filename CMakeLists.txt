@@ -119,15 +119,16 @@ add_executable(kilncode
     src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/responses_decoder.cpp src/protocol/adapters_request.cpp
     src/protocol/discovery.cpp src/protocol/http_sse_client.cpp src/protocol/retry_policy.cpp
     src/harness/files.cpp src/harness/file_harness.cpp src/harness/file_scanner.cpp src/harness/shell_runner.cpp
+    src/harness/apply_patch.cpp src/harness/file_search.cpp src/harness/sandbox.cpp src/harness/pty_exec.cpp
     src/ops/history.cpp src/ops/forge.cpp
-    src/corps/commander.cpp src/corps/tool_batch.cpp src/corps/turn_steering.cpp src/corps/session_lifecycle.cpp src/corps/control.cpp src/corps/setup_wizard.cpp src/corps/setup_helpers.cpp
+    src/corps/commander.cpp src/corps/tool_batch.cpp src/corps/turn_outcome.cpp src/corps/turn_steering.cpp src/corps/session_lifecycle.cpp src/corps/control.cpp src/corps/setup_wizard.cpp src/corps/setup_helpers.cpp
     src/corps/worker_entry.cpp src/corps/blackboard.cpp
-    src/security/approval_broker.cpp src/security/permission_gate.cpp
+    src/security/approval_broker.cpp src/security/permission_gate.cpp src/security/exec_policy.cpp
     src/swarm/wave_scheduler.cpp src/swarm/wave_process.cpp
     src/swarm/swarm_board.cpp src/swarm/swarm_board_store.cpp src/swarm/swarm_board_cli.cpp
     src/plugin/registry.cpp src/tools/bootstrap_tools.cpp src/tools/prompt_builder.cpp
     src/tui/terminal.cpp src/tui/terminal_input.cpp src/tui/terminal_frame.cpp
-    src/tui/screen.cpp src/tui/activity.cpp src/tui/dock.cpp src/tui/app_ui.cpp
+    src/tui/screen.cpp src/tui/markdown.cpp src/tui/activity.cpp src/tui/dock.cpp src/tui/app_ui.cpp
     src/web/server.cpp src/web/overview_server.cpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     config/defaults.json config/model-context.json ui/index.html ui/style.css ui/app.js
@@ -163,7 +164,7 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/contracts.py")
-    foreach(suite cli_args clean_scope board_cli board_resume board_input board_stop board_interrupted board_outcome board_messages board_paging overview_live overview_partial overview_waves batch_context kernel collaboration swarm swarm_board extensions web overview rollback scans sessions protocols protocols_telemetry wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context activity cockpit steering_and_feedback forge_and_skills harness_alignment)
+    foreach(suite cli_args clean_scope board_cli board_resume board_input board_stop board_interrupted board_outcome board_messages board_paging overview_live overview_partial overview_waves batch_context kernel collaboration swarm swarm_board extensions web overview rollback scans sessions protocols protocols_telemetry wave_recovery routing terminal terminal_exit tui_session providers onboarding catalog model_context activity cockpit steering_and_feedback forge_and_skills harness_alignment codex_parity_v2)
         add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:kilncode>)
         set_tests_properties(${suite} PROPERTIES TIMEOUT 120)

@@ -4,7 +4,7 @@ import subprocess
 import threading
 import unittest
 
-from support import BIN, CLI, answer, call, outputs, profiles
+from support import BIN, CLI, answer, call, outputs, profiles, wire_user_prompts
 
 
 class BoardInterrupted(CLI):
@@ -25,7 +25,7 @@ class BoardInterrupted(CLI):
         release = threading.Event()
 
         def respond(body):
-            task = body["input"][0]["content"]
+            task = wire_user_prompts(body)[0]
             if "fast-task" in task:
                 return answer(text="fast completed")
             if "after-task" in task and not outputs(body):

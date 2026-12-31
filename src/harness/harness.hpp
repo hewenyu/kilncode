@@ -1,6 +1,10 @@
 #pragma once
 #include "core/types.hpp"
+#include "harness/apply_patch.hpp"
+#include "harness/file_search.hpp"
 #include "harness/files.hpp"
+#include "harness/pty_exec.hpp"
+#include "harness/sandbox.hpp"
 #include <list>
 #include <memory>
 #include <mutex>
@@ -15,11 +19,13 @@ class Child {
     std::string pending_;
     int status_ = -1;
     bool finished_ = false;
+    std::shared_ptr<SandboxHold> sandbox_hold_;
     bool reap();
 
   public:
     Child(const std::vector<std::string>& args, bool shell, int unit_channel,
-          const std::vector<std::string>& extra_env = {});
+          const std::vector<std::string>& extra_env = {},
+          const std::optional<SandboxSpec>& sandbox = std::nullopt);
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
     ~Child();
@@ -34,7 +40,8 @@ class Child {
 Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
                      const std::function<std::string(std::string)>& clean = {},
                      size_t redact_margin = 0, bool direct_exec = false,
-                     const std::function<void(std::string_view)>& on_output = {});
+                     const std::function<void(std::string_view)>& on_output = {},
+                     const std::optional<SandboxSpec>& sandbox = std::nullopt);
 std::string lease_for(const std::string& command);
 Fd acquire_lease(const Paths& paths, const std::string& name, const Pump& pump);
 
@@ -96,6 +103,10 @@ class Harness {
     Result read(const Json& args, ReadCommit* deferred_commit = nullptr);
     void commit_read(ReadCommit commit);
     Result edit(const Json& args);
+    PatchPreview preview_patch(std::string_view patch_text) const;
+    PatchOutcome apply_patch(std::string_view patch_text,
+                             const std::function<bool(std::string_view)>& path_allowed = {});
+    std::string search_files(const SearchRequest& req) const;
     Result track(const std::string& name, const std::function<Result()>& invoke);
     Result rollback(const std::string& owner, uint64_t turn = 0);
     std::string territory(const std::string& path) const;

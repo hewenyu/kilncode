@@ -76,7 +76,74 @@ size_t estimate_opaque_text(const Json& opaque) {
     return total;
 }
 
-std::string abstract(const Json& row) {
+struct CompactCallInfo {
+    std::string name;
+    std::string target;
+    std::string inspected;
+};
+
+CompactCallInfo parse_call_info(const Json& payload) {
+    CompactCallInfo info;
+    info.name = payload.value("name", std::string{});
+    const auto& args = payload.contains("arguments") && payload.at("arguments").is_object()
+                           ? payload.at("arguments")
+                           : Json::object();
+    if (info.name == "read_file") {
+        const auto p = args.contains("path") && args.at("path").is_string()
+                           ? trim(args.at("path").get<std::string>())
+                           : std::string{};
+        info.target = p;
+        if (args.contains("offset") && args.at("offset").is_number_integer()) {
+            info.target += ":" + std::to_string(args.at("offset").get<int64_t>());
+            if (args.contains("limit") && args.at("limit").is_number_integer())
+                info.target += "+" + std::to_string(args.at("limit").get<int64_t>());
+        }
+        if (!p.empty() && p != ".") info.inspected = p;
+    } else if (info.name == "search_files") {
+        std::string label;
+        auto add_kv = [&](const char* k) {
+            if (!args.contains(k) || !args.at(k).is_string()) return;
+            auto v = trim(args.at(k).get<std::string>());
+            if (v.empty()) return;
+            if (!label.empty()) label += " ";
+            label += std::string(k) + "=" + one_line(v, 48);
+        };
+        add_kv("pattern");
+        add_kv("glob");
+        if (args.contains("path") && args.at("path").is_string()) {
+            auto p = trim(args.at("path").get<std::string>());
+            if (!p.empty() && p != ".") add_kv("path");
+        }
+        info.target = label.empty() ? std::string(".") : label;
+        info.inspected = "search_files(" + one_line(info.target, 72) + ")";
+    } else if (info.name == "edit_file") {
+        if (args.contains("path") && args.at("path").is_string())
+            info.target = trim(args.at("path").get<std::string>());
+    } else if (info.name == "shell") {
+        if (args.contains("command") && args.at("command").is_string())
+            info.target = one_line(args.at("command").get<std::string>(), 80);
+    }
+    return info;
+}
+
+std::string strip_inspected_header(std::string_view summary) {
+    size_t pos = 0;
+    while (pos < summary.size()) {
+        auto nl = summary.find('\n', pos);
+        auto line = nl == std::string_view::npos ? summary.substr(pos) : summary.substr(pos, nl - pos);
+        if (line.starts_with("Inspected files:") ||
+            line.starts_with("Already inspected (do NOT re-read")) {
+            if (nl == std::string_view::npos) return {};
+            pos = nl + 1;
+            continue;
+        }
+        break;
+    }
+    return std::string(summary.substr(pos));
+}
+
+std::string abstract_event(const Json& row, const std::map<std::string, CompactCallInfo>& calls,
+                           const std::set<std::string>& paired_results, bool is_recent_step) {
     auto type = row.at("type").get<std::string>();
     auto& p = row.at("payload");
     if (type == "user_input") return "Goal: " + one_line(p.at("text").get<std::string>(), 1500);
@@ -87,21 +154,41 @@ std::string abstract(const Json& row) {
             return "Steering: " + one_line(p.value("text", ""), 1500);
         return "Context: " + one_line(p.value("text", ""), 400);
     }
-    if (type == "tool_call")
-        return "Call: " + p.value("name", "") + " " + one_line(dump(p.at("arguments")), 260);
+    if (type == "tool_call") {
+        auto name = p.value("name", "");
+        auto cid = p.value("call_id", "");
+        if ((name == "read_file" || name == "search_files") && !cid.empty() &&
+            paired_results.contains(cid))
+            return {};
+        return "Call: " + name + " " + one_line(dump(p.at("arguments")), 260);
+    }
     if (type == "tool_result") {
+        auto name = p.value("name", "");
         auto status = p.value("status", "");
         auto content = p.value("content", "");
-        auto summary = status != "ok" ? head_and_tail(content, 240, 320) : one_line(content, 560);
+        auto cid = p.value("call_id", "");
+        std::string target;
+        if (auto it = calls.find(cid); it != calls.end() && !it->second.target.empty())
+            target = one_line(it->second.target, 120);
+        std::string head = target.empty() ? name : (name + "(" + target + ")");
+        std::string summary;
+        if (status != "ok") {
+            summary = head_and_tail(content, 240, 320);
+        } else if (content.size() > 560) {
+            const size_t half = is_recent_step ? 280 : 220;
+            summary = head_and_tail(content, half, half);
+        } else {
+            summary = one_line(content, 560);
+        }
         if (content.size() > 560) {
             const size_t line_count =
                 static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
-            return p.value("name", "") + " [" + status + ", seq#" +
+            return head + " [" + status + ", seq#" +
                    std::to_string(row.value("seq", size_t{0})) + ", " +
                    std::to_string(line_count) + "L/" + std::to_string(content.size()) +
                    "B]: " + summary;
         }
-        return p.value("name", "") + " [" + status + "]: " + summary;
+        return head + " [" + status + "]: " + summary;
     }
     if (type == "subagent_result") {
         auto actor = p.value("actor", "");
@@ -111,8 +198,34 @@ std::string abstract(const Json& row) {
         return "Subagent " + actor + " [" + ok + "]: " + summary + " files=" + files;
     }
     if (type == "file_mutation") return "Changed: " + p.value("path", "");
-    if (type == "compaction") return "Prior: " + one_line(p.value("summary", ""), 2400);
+    if (type == "compaction") {
+        auto prior = strip_inspected_header(p.value("summary", ""));
+        if (prior.empty()) return {};
+        return "Prior: " + one_line(prior, 2000);
+    }
     return {};
+}
+size_t estimate_setup_tokens(const Json& setup, const Json* world_override = nullptr) {
+    if (!setup.is_object() || setup.empty()) return 0;
+    size_t total = 16;
+    if (setup.contains("base_instructions") && setup.at("base_instructions").is_string()) {
+        total += estimate(setup.at("base_instructions").get_ref<const std::string&>());
+        std::string dev;
+        std::string usr;
+        if (world_override && world_override->is_object() && !world_override->empty()) {
+            dev = compose_developer_policy(*world_override);
+            usr = compose_user_context(*world_override);
+        } else {
+            dev = setup.value("developer_policy", std::string{});
+            usr = setup.value("user_context", std::string{});
+        }
+        if (!dev.empty()) total += estimate(dev) + 4;
+        if (!usr.empty()) total += estimate(usr) + 4;
+    } else if (setup.contains("instructions") && setup.at("instructions").is_string()) {
+        total += estimate(setup.at("instructions").get_ref<const std::string&>());
+    }
+    if (setup.contains("tools")) total += estimate(dump(setup.at("tools")));
+    return total;
 }
 } // namespace
 
@@ -121,13 +234,25 @@ void Log::account(const Json& event) {
     const auto& payload = event.at("payload");
     if (type == "session_meta" && payload.value("kind", "") == "setup") {
         setup_ = payload;
-        const auto next = estimate(dump(payload));
+        setup_seq_ = event.at("seq").get<size_t>();
+        if (payload.contains("world_state") && payload.at("world_state").is_object())
+            world_state_ = payload.at("world_state");
+        const auto next = estimate_setup_tokens(setup_);
         if (reported_tokens_ && next > setup_tokens_) reported_tokens_ += next - setup_tokens_;
         setup_tokens_ = next;
         return;
     }
+    if (type == "model_request") {
+        window_has_request_ = true;
+        return;
+    }
     if (type == "compaction") {
         last_anchor_ = event.at("seq").get<size_t>() - 1;
+        window_has_request_ = false;
+        if (payload.contains("world_state") && payload.at("world_state").is_object()) {
+            world_state_ = payload.at("world_state");
+            setup_tokens_ = estimate_setup_tokens(setup_, &world_state_);
+        }
         // Account only for fields compile_request() actually replays to the model.
         size_t total = 0;
         const auto summary = payload.value("summary", std::string{});
@@ -145,6 +270,18 @@ void Log::account(const Json& event) {
         }
         estimated_tokens_ = total;
         reported_tokens_ = 0;
+        return;
+    }
+    if (type == "context_delta") {
+        if (payload.contains("sections") && payload.at("sections").is_object()) {
+            if (!world_state_.is_object()) world_state_ = Json::object();
+            for (const auto& [k, v] : payload.at("sections").items()) {
+                if (v.is_string()) world_state_[k] = v;
+            }
+        }
+        const auto cost = estimate(payload.value("text", std::string{})) + 4;
+        if (reported_tokens_) reported_tokens_ += cost;
+        estimated_tokens_ += cost;
         return;
     }
     if (type == "turn_error" && payload.value("input_rejected", false)) {
@@ -194,12 +331,18 @@ size_t Log::tokens() const {
 size_t Log::clear_context() {
     // A summary-free anchor shares compaction's durable replay and accounting
     // boundary. The setup and all historical request steps remain addressable.
-    append("compaction", {{"trigger", "clear"},
-                          {"through_seq", seq()},
-                          {"input_tokens", tokens()},
-                          {"summary", ""},
-                          {"active_task", ""},
-                          {"notes", pending_mail_}});
+    Json payload = {{"trigger", "clear"},
+                    {"through_seq", seq()},
+                    {"input_tokens", tokens()},
+                    {"summary", ""},
+                    {"active_task", ""},
+                    {"notes", pending_mail_}};
+    if (world_state_.is_object() && !world_state_.empty()) {
+        payload["world_state"] = world_state_;
+        payload["developer_policy"] = compose_developer_policy(world_state_);
+        payload["user_context"] = compose_user_context(world_state_);
+    }
+    append("compaction", std::move(payload));
     return pending_mail_.size();
 }
 
@@ -217,7 +360,10 @@ bool Log::compact(bool manual, bool preparing_request) {
     };
     std::string task;
     std::vector<PendingNote> collected;
-    size_t setup = setup_tokens_ + 16;
+    const size_t next_setup = (world_state_.is_object() && !world_state_.empty())
+                                  ? estimate_setup_tokens(setup_, &world_state_)
+                                  : setup_tokens_;
+    size_t setup = next_setup + 16;
     size_t goal_index = events_.size();
     bool unsent = true, saw_final = false, rejected = false;
     for (size_t i = events_.size(); i-- > 0;) {
@@ -322,10 +468,71 @@ bool Log::compact(bool manual, bool preparing_request) {
                         "select a larger profile");
         return false;
     }
+
+    // Index tool call targets and deduplicated inspected files across the live window
+    // (stopping at the most recent /clear boundary) so compaction never loses file provenance.
+    size_t scan_start = 0;
+    for (size_t i = events_.size(); i-- > 0;) {
+        if (clears_context(events_[i])) {
+            scan_start = i + 1;
+            break;
+        }
+    }
+    std::map<std::string, CompactCallInfo> calls_by_id;
+    std::set<std::string> paired_results;
+    std::vector<std::string> inspected_files;
+    std::set<std::string> inspected_seen;
+    auto remember_inspected = [&](const std::string& item) {
+        if (item.empty() || inspected_files.size() >= 64) return;
+        if (inspected_seen.insert(item).second) inspected_files.push_back(item);
+    };
+    size_t last_step_start = scan_start;
+    for (size_t i = scan_start; i < events_.size(); ++i) {
+        const auto& ev = events_[i];
+        const auto& type = ev.at("type");
+        const auto& p = ev.at("payload");
+        if (type == "compaction" && !clears_context(ev)) {
+            if (p.contains("inspected_files") && p.at("inspected_files").is_array()) {
+                for (const auto& item : p.at("inspected_files")) {
+                    if (item.is_string()) remember_inspected(item.get<std::string>());
+                }
+            }
+        } else if (type == "assistant_output") {
+            last_step_start = i;
+        } else if (type == "tool_call") {
+            const auto cid = p.value("call_id", std::string{});
+            if (!cid.empty()) calls_by_id[cid] = parse_call_info(p);
+        } else if (type == "tool_result") {
+            const auto cid = p.value("call_id", std::string{});
+            if (!cid.empty()) {
+                paired_results.insert(cid);
+                if (p.value("status", "") == "ok") {
+                    if (auto it = calls_by_id.find(cid); it != calls_by_id.end())
+                        remember_inspected(it->second.inspected);
+                }
+            }
+        }
+    }
+
+    std::string inspected_header;
+    size_t used = 0;
+    if (!inspected_files.empty() && budget >= 100) {
+        std::string raw_ledger = "Inspected files: ";
+        for (size_t idx = 0; idx < inspected_files.size(); ++idx) {
+            if (idx) raw_ledger += ", ";
+            raw_ledger += one_line(inspected_files[idx], 120);
+        }
+        raw_ledger += "\nAlready inspected (do NOT re-read all at once; use search_files or "
+                      "targeted read_file offset/limit).";
+        const size_t ledger_budget = std::min<size_t>(budget / 4, 384);
+        inspected_header = clip_tokens(raw_ledger, ledger_budget);
+        if (!inspected_header.empty()) used += estimate(inspected_header) + 2;
+    }
+
     // A rejected input belongs to the audit trail, never to a later summary.
     bool omit_goal = false;
     std::vector<std::string> facts;
-    size_t used = 0, first = 0;
+    size_t first = 0;
     bool fresh = false;
     for (size_t i = events_.size(); i-- > 0;) {
         const auto& entry = events_[i];
@@ -339,15 +546,17 @@ bool Log::compact(bool manual, bool preparing_request) {
             (type == "context_note" && protected_notes.contains(i)))
             continue;
         if (clears_context(entry)) break;
-        auto line = abstract(entry);
-        if (line.empty()) continue;
+        auto line = abstract_event(entry, calls_by_id, paired_results, i > last_step_start);
         if (type == "compaction") {
             if (!fresh && goal_index == events_.size()) return false;
             auto prior_task = entry.at("payload").value("active_task", "");
             if (!omit_goal && !prior_task.empty() && prior_task != task &&
-                !entry.at("payload").value("goal_completed", false))
-                line += "\nGoal: " + one_line(prior_task, 700);
+                !entry.at("payload").value("goal_completed", false)) {
+                if (!line.empty()) line += "\n";
+                line += "Goal: " + one_line(prior_task, 700);
+            }
         }
+        if (line.empty()) continue;
         fresh = true;
         first = entry.at("seq").get<size_t>();
         if (used < budget) {
@@ -363,16 +572,24 @@ bool Log::compact(bool manual, bool preparing_request) {
     }
     if (!fresh) return false;
     std::string summary;
+    if (!inspected_header.empty()) summary = inspected_header;
     for (auto it = facts.rbegin(); it != facts.rend(); ++it)
         summary += "\n" + *it;
-    append("compaction", {{"summary", trim(summary)},
-                          {"active_task", task},
-                          {"goal_completed", goal_completed},
-                          {"notes", notes},
-                          {"from_seq", first},
-                          {"through_seq", seq()},
-                          {"input_tokens", consumed},
-                          {"trigger", manual ? "manual" : "threshold"}});
+    Json payload = {{"summary", trim(summary)},
+                    {"active_task", task},
+                    {"goal_completed", goal_completed},
+                    {"notes", notes},
+                    {"from_seq", first},
+                    {"through_seq", seq()},
+                    {"input_tokens", consumed},
+                    {"trigger", manual ? "manual" : "threshold"}};
+    if (!inspected_files.empty()) payload["inspected_files"] = inspected_files;
+    if (world_state_.is_object() && !world_state_.empty()) {
+        payload["world_state"] = world_state_;
+        payload["developer_policy"] = compose_developer_policy(world_state_);
+        payload["user_context"] = compose_user_context(world_state_);
+    }
+    append("compaction", std::move(payload));
     return true;
 }
 

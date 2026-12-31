@@ -521,6 +521,143 @@ bool Terminal::take_queued(std::string& prompt, bool steer_only, bool echo_promp
     return true;
 }
 
+bool Terminal::apply_typeahead_edit(Draft& cand, size_t& cursor, const std::string& tok) const {
+    using namespace tui_detail;
+    if (tok == "\177" || tok == "\b") {
+        size_t p = previous(cand.text, cursor);
+        cand.erase(p, cursor - p);
+        cursor = p;
+    } else if (tok == "\027" || tok == "\033\177" || tok == "\033\b") {
+        size_t p = word_prev(cand.text, cursor);
+        cand.erase(p, cursor - p);
+        cursor = p;
+    } else if (tok == "\025") {
+        size_t p = line_start(cand.text, cursor);
+        cand.erase(p, cursor - p);
+        cursor = p;
+    } else if (tok == "\013") {
+        auto end = line_end(cand.text, cursor);
+        size_t stop = (end == cursor && end < cand.text.size()) ? end + 1 : end;
+        cand.erase(cursor, stop - cursor);
+    } else if (tok == "\033d" || tok == "\033D") {
+        cand.erase(cursor, word_next(cand.text, cursor) - cursor);
+    } else if (tok == "\033[3~") {
+        cand.erase(cursor, following(cand.text, cursor) - cursor);
+    } else if (tok == "\n" || tok == "\033\r" || tok == "\033\n" || tok == "\033[13;2u" ||
+               tok == "\033[27;2;13~" || tok == "\033[13;3u") {
+        if (cand.bytes() >= input_limit) return false;
+        cand.text.insert(cursor++, 1, '\n');
+    } else if (tok == "\033[D") {
+        cursor = previous(cand.text, cursor);
+    } else if (tok == "\033[C") {
+        cursor = following(cand.text, cursor);
+    } else if (tok == "\033b" || tok == "\033B" || tok == "\033[1;3D" || tok == "\033[1;5D") {
+        cursor = word_prev(cand.text, cursor);
+    } else if (tok == "\033f" || tok == "\033F" || tok == "\033[1;3C" || tok == "\033[1;5C") {
+        cursor = word_next(cand.text, cursor);
+    } else if (tok == "\001" || tok == "\033[H" || tok == "\033OH" || tok == "\033[1~" ||
+               tok == "\033[7~") {
+        cursor = line_start(cand.text, cursor);
+    } else if (tok == "\005" || tok == "\033[F" || tok == "\033OF" || tok == "\033[4~" ||
+               tok == "\033[8~") {
+        cursor = line_end(cand.text, cursor);
+    } else if (tok == "\033[A" || tok == "\033[B" || tok == "\033[I" || tok == "\033[O") {
+        return true;
+    } else if (text_key(tok)) {
+        if (cand.bytes() + tok.size() > input_limit) return false;
+        cand.text.insert(cursor, tok);
+        cursor += tok.size();
+    } else {
+        return false;
+    }
+    return true;
+}
+
+void Terminal::sync_tool_composer() {
+    using namespace tui_detail;
+    auto* screen = SessionScreen::current();
+    if (!screen || screen->in_overlay() || screen->details_open() || screen->editing()) return;
+
+    const size_t ta_sz = screen->typeahead.size();
+    const size_t ta_front = ta_sz ? screen->typeahead.front().size() : 0;
+    const size_t ta_back = ta_sz ? screen->typeahead.back().size() : 0;
+    if (composer_sig_.valid && composer_sig_.gen == typeahead_gen_ && composer_sig_.ta == ta_sz &&
+        composer_sig_.ta_front == ta_front && composer_sig_.ta_back == ta_back &&
+        composer_sig_.in == input_.text.size() && composer_sig_.cur == cursor_ &&
+        composer_sig_.q == queued_.size() && composer_sig_.paused == queue_paused_) {
+        return;
+    }
+    composer_sig_ = {typeahead_gen_, ta_sz,        ta_front,     ta_back,
+                     input_.text.size(), cursor_, queued_.size(), queue_paused_, true};
+
+    ToolComposerState state;
+    state.queue_paused = queue_paused_;
+    for (const auto& item : queued_) {
+        auto label = item.draft.expand(true);
+        if (login_argument(label)) label = "/login ***";
+        state.pending.push_back({std::move(label), item.kind == QueueKind::Steer});
+    }
+
+    // Non-destructively simulate input_ + screen->typeahead so live typing during tools
+    // is immediately visible while keeping typeahead / saved_typeahead_ intact for approvals.
+    Draft cand = input_;
+    size_t cursor = std::min(cursor_, cand.text.size());
+    bool in_paste = paste_state_.pasting;
+    bool paste_cr = paste_state_.paste_cr;
+    std::string paste_buf = in_paste ? paste_state_.paste : std::string{};
+    bool overflowed = paste_state_.overflow;
+
+    for (const auto& tok : screen->typeahead) {
+        if (in_paste) {
+            if (tok == "\033[201~") {
+                in_paste = false;
+                if (!overflowed && cand.bytes() + paste_buf.size() <= input_limit)
+                    cursor += cand.paste(cursor, paste_buf);
+                paste_buf.clear();
+                overflowed = false;
+            } else if (!overflowed && paste_text(tok)) {
+                for (char c : tok) {
+                    if (c != '\n' || !paste_cr) paste_buf += c == '\r' ? '\n' : c;
+                    paste_cr = c == '\r';
+                }
+                if (cand.bytes() + paste_buf.size() > input_limit) overflowed = true;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if (tok == "\033[200~") {
+            in_paste = true;
+            paste_cr = false;
+            paste_buf.clear();
+            overflowed = false;
+            continue;
+        }
+        if (tok == "\r" || tok == "\t") {
+            auto expanded = cand.expand(false);
+            auto value = trim(expanded);
+            if (value.empty() || local_input(value) || login_argument(expanded)) break;
+            if (state.pending.size() < 8) {
+                state.pending.push_back({cand.expand(true), tok == "\r"});
+                cand = {};
+                cursor = 0;
+            }
+            continue;
+        }
+        if (!apply_typeahead_edit(cand, cursor, tok)) break;
+    }
+
+    if (in_paste && !paste_buf.empty() && !overflowed) {
+        const std::string_view pview =
+            paste_buf.size() > 256 ? "[粘贴中…]" : std::string_view(paste_buf);
+        cand.text.insert(std::min(cursor, cand.text.size()), pview);
+    }
+    state.draft = cand.expand(true);
+    if (login_argument(state.draft)) state.draft = "/login ***";
+    state.has_draft = !state.draft.empty();
+    screen->set_tool_composer(std::move(state));
+}
+
 // Full-screen approval owns a line until Enter. The ordinary (canonical)
 // fallback in app_ui.cpp remains available when no screen owns the TTY.
 bool SessionScreen::read_approval(std::string& line) {

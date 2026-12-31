@@ -14,10 +14,13 @@ namespace {
 std::string extract_tool_target(const Settings& cfg, const Json& args, bool unit_active,
                                 bool batch) {
     if (unit_active || batch || !args.is_object()) return {};
-    for (auto field : {"path", "command", "to", "corps_id"}) {
-        if (args.contains(field) && args.at(field).is_string())
+    for (auto field : {"pattern", "glob", "path", "command", "cmd", "to", "corps_id"}) {
+        if (args.contains(field) && args.at(field).is_string() &&
+            !args.at(field).get_ref<const std::string&>().empty())
             return cfg.clean(args.at(field).get<std::string>());
     }
+    if (args.contains("session_id") && args.at("session_id").is_number_integer())
+        return "#" + std::to_string(args.at("session_id").get<int64_t>());
     return {};
 }
 
@@ -182,7 +185,7 @@ Result run_board_read(const Settings& cfg, const Json& a) {
 } // namespace
 
 bool is_parallel_read_only_tool(std::string_view name) {
-    return name == "read_file" || name == "corps_list" ||
+    return name == "read_file" || name == "search_files" || name == "corps_list" ||
            name == "corps_inspect" || name == "board_read";
 }
 
@@ -258,7 +261,7 @@ std::vector<Result> dispatch_wave(ToolDispatcher& tools, const Json& calls, cons
 bool Corps::is_parallel_read_only_call(const Json& call, const Json& schemas) const {
     const auto name = call.value("name", "");
     if (!is_parallel_read_only_tool(name)) return false;
-    if (unit_.active() && name != "read_file") return false;
+    if (unit_.active() && name != "read_file" && name != "search_files") return false;
     if (plugins_.find(name) != nullptr) return false;
     if (!plugins_.hooks("pre_tool").empty() || !plugins_.hooks("post_tool").empty()) return false;
     if (!call.contains("arguments") || !call.at("arguments").is_object()) return false;
@@ -279,18 +282,128 @@ bool Corps::is_parallel_read_only_call(const Json& call, const Json& schemas) co
 Result Corps::invoke_parallel_read_only(const std::string& name, const Json& args,
                                         Harness::ReadCommit& read_commit) {
     if (name == "read_file") return files_.read(args, &read_commit);
+    if (name == "search_files") {
+        SearchRequest req;
+        req.pattern = args.value("pattern", std::string{});
+        req.glob = args.value("glob", std::string{});
+        req.path = args.value("path", std::string("."));
+        if (req.path.empty()) req.path = ".";
+        req.case_insensitive = args.value("case_insensitive", false);
+        req.max_results = args.value("max_results", 100);
+        return {files_.search_files(req)};
+    }
     if (name == "corps_list") return run_corps_list(cfg_, args);
     if (name == "corps_inspect") return run_corps_inspect(cfg_, args);
     if (name == "board_read") return run_board_read(cfg_, args);
     throw Error("unsupported parallel read-only tool: " + name);
 }
 
+bool ReadPrefetchMap::try_emplace(std::string call_id, std::string name, Json arguments,
+                                  std::function<ParallelToolExecResult()> task) {
+    if (call_id.empty() || !task) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (entries_.size() >= kMaxEntries || entries_.contains(call_id)) return false;
+    try {
+        auto fut = std::async(std::launch::async, std::move(task));
+        entries_.emplace(std::move(call_id),
+                         Entry{std::move(name), std::move(arguments), std::move(fut)});
+        return true;
+    } catch (const std::system_error&) {
+        return false;
+    }
+}
+
+std::optional<std::future<ParallelToolExecResult>>
+ReadPrefetchMap::take(const std::string& call_id, const std::string& name, const Json& arguments) {
+    std::optional<Entry> entry;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = entries_.find(call_id);
+        if (it == entries_.end()) return std::nullopt;
+        entry.emplace(std::move(it->second));
+        entries_.erase(it);
+    }
+    if (entry->name == name && entry->arguments == arguments)
+        return std::move(entry->future);
+    if (entry->future.valid()) {
+        try {
+            (void)entry->future.get();
+        } catch (...) {
+        }
+    }
+    return std::nullopt;
+}
+
+void ReadPrefetchMap::drain_and_clear() {
+    std::unordered_map<std::string, Entry> pending;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        pending.swap(entries_);
+    }
+    for (auto& [id, entry] : pending) {
+        (void)id;
+        if (entry.future.valid()) {
+            try {
+                (void)entry.future.get();
+            } catch (...) {
+            }
+        }
+    }
+}
+
+ParallelToolExecResult Corps::run_parallel_read_only(const std::string& name, const Json& args) {
+    ParallelToolExecResult out;
+    const auto task_start = Clock::now();
+    try {
+        out.result = invoke_parallel_read_only(name, args, out.read_commit);
+    } catch (const Cancelled& e) {
+        out.cancelled = true;
+        out.cancel_reason = e.what();
+    } catch (const std::exception& e) {
+        out.result = Result{clip(cfg_.clean(e.what())), "error"};
+    } catch (...) {
+        out.result = Result{"unknown tool error", "error"};
+    }
+    out.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          Clock::now() - task_start)
+                          .count();
+    return out;
+}
+
 void Corps::execute_tool_calls(const Json& calls, const Json& schemas, const ModelProfile& used,
-                               bool batch, const ToolTrackFn& track) {
+                               bool batch, const ToolTrackFn& track, ReadPrefetchMap* prefetch) {
+    if (batch && prefetch) prefetch->drain_and_clear();
+    static constexpr std::string_view kBatchTrimNotice =
+        "\n[batch trimmed to fit context window; inspect fewer files per batch or use "
+        "search_files / read_file offset+limit]";
+    auto trim_to_budget = [&](std::string& text, size_t cap) {
+        if (text.size() <= cap) return;
+        if (cap > kBatchTrimNotice.size() + 160) {
+            text = clip_middle(text, cap - kBatchTrimNotice.size()) + std::string(kBatchTrimNotice);
+        } else if (cap > kBatchTrimNotice.size() + 16) {
+            text = clip(text, cap - kBatchTrimNotice.size() - 12) + std::string(kBatchTrimNotice);
+        } else {
+            text = std::string(kBatchTrimNotice.substr(1));
+        }
+    };
+    const size_t context_limit = static_cast<size_t>(used.context_limit);
+    const size_t step_read_cap = std::min<size_t>(
+        output_limit * 2, std::max<size_t>(size_t{8192}, context_limit * 3 / 4));
+    size_t total_step_reads = 0;
+    if (!batch) {
+        for (const auto& c : calls) {
+            if (is_parallel_read_only_tool(c.value("name", ""))) ++total_step_reads;
+        }
+    }
+    size_t remaining_step_read_budget = step_read_cap;
+    size_t remaining_step_reads = total_step_reads;
+
     auto commit_result = [&](const Json& item, Result& result, int64_t elapsed_ms,
                              const std::string& target, SessionScreen* view, bool is_wave_batch,
-                             const std::string* first_batch_content) {
-        result.content = finalize_tool_content(cfg_, std::move(result.content));
+                             const std::string* first_batch_content,
+                             bool already_finalized = false) {
+        if (!already_finalized)
+            result.content = finalize_tool_content(cfg_, std::move(result.content));
         result.details.update({{"call_id", item.at("id")},
                                {"name", item.at("name")},
                                {"status", result.status},
@@ -318,12 +431,15 @@ void Corps::execute_tool_calls(const Json& calls, const Json& schemas, const Mod
     for (size_t i = 0; i < calls.size();) {
         check();
         if (!unit_.active() && consume_steering(true)) {
+            if (prefetch) prefetch->drain_and_clear();
             skip_remaining_calls_for_steering(calls, i, used, track);
             break;
         }
         size_t parallel_len = 0;
         if (!batch) {
-            while (i + parallel_len < calls.size() && parallel_len < kMaxParallelReadCalls &&
+            // Collect the full contiguous read-only run so step-wide budgeting covers N > 8
+            // reads fairly, while still capping concurrent threads to kMaxParallelReadCalls.
+            while (i + parallel_len < calls.size() &&
                    is_parallel_read_only_call(calls.at(i + parallel_len), schemas)) {
                 ++parallel_len;
             }
@@ -358,13 +474,6 @@ void Corps::execute_tool_calls(const Json& calls, const Json& schemas, const Mod
                     }
                 }
             }
-            struct ParallelOutcome {
-                Result result;
-                Harness::ReadCommit read_commit;
-                int64_t duration_ms = 0;
-                bool cancelled = false;
-                std::string cancel_reason;
-            };
             std::vector<std::optional<Result>> pre_denied(parallel_len);
             for (size_t k = 0; k < parallel_len; ++k) {
                 const auto& item = calls.at(i + k);
@@ -376,51 +485,100 @@ void Corps::execute_tool_calls(const Json& calls, const Json& schemas, const Mod
                 }
             }
             check();
-            auto run_one = [this](const std::string& name, const Json& args) -> ParallelOutcome {
-                ParallelOutcome out;
-                const auto task_start = Clock::now();
-                try {
-                    out.result = invoke_parallel_read_only(name, args, out.read_commit);
-                } catch (const Cancelled& e) {
-                    out.cancelled = true;
-                    out.cancel_reason = e.what();
-                } catch (const std::exception& e) {
-                    out.result = Result{clip(cfg_.clean(e.what())), "error"};
-                } catch (...) {
-                    out.result = Result{"unknown tool error", "error"};
+            std::vector<ParallelToolExecResult> outcomes(parallel_len);
+            for (size_t chunk_start = 0; chunk_start < parallel_len;
+                 chunk_start += kMaxParallelReadCalls) {
+                const size_t chunk_end = std::min(parallel_len, chunk_start + kMaxParallelReadCalls);
+                const size_t chunk_len = chunk_end - chunk_start;
+                std::vector<std::future<ParallelToolExecResult>> futures(chunk_len);
+                std::vector<bool> ready(chunk_len, false);
+                for (size_t k = chunk_start; k < chunk_end; ++k) {
+                    const size_t slot = k - chunk_start;
+                    const auto call_id = calls.at(i + k).at("id").get<std::string>();
+                    auto item_name = calls.at(i + k).at("name").get<std::string>();
+                    auto item_args = calls.at(i + k).at("arguments");
+                    if (pre_denied[k]) {
+                        if (prefetch) {
+                            if (auto dropped = prefetch->take(call_id, item_name, item_args);
+                                dropped && dropped->valid()) {
+                                try {
+                                    (void)dropped->get();
+                                } catch (...) {
+                                }
+                            }
+                        }
+                        outcomes[k].result = std::move(*pre_denied[k]);
+                        ready[slot] = true;
+                        continue;
+                    }
+                    if (prefetch) {
+                        if (auto pre = prefetch->take(call_id, item_name, item_args);
+                            pre && pre->valid()) {
+                            futures[slot] = std::move(*pre);
+                            continue;
+                        }
+                    }
+                    try {
+                        futures[slot] = std::async(
+                            std::launch::async,
+                            [this, item_name = std::move(item_name),
+                             item_args = std::move(item_args)]() mutable {
+                                return run_parallel_read_only(item_name, item_args);
+                            });
+                    } catch (const std::system_error&) {
+                        outcomes[k] = run_parallel_read_only(item_name, item_args);
+                        ready[slot] = true;
+                    }
                 }
-                out.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      Clock::now() - task_start)
-                                      .count();
-                return out;
-            };
-            std::vector<std::future<ParallelOutcome>> futures(parallel_len);
-            std::vector<ParallelOutcome> outcomes(parallel_len);
-            std::vector<bool> ready(parallel_len, false);
+                for (size_t k = chunk_start; k < chunk_end; ++k) {
+                    const size_t slot = k - chunk_start;
+                    if (!ready[slot] && futures[slot].valid()) outcomes[k] = futures[slot].get();
+                }
+                for (size_t k = chunk_start; k < chunk_end; ++k) {
+                    if (outcomes[k].cancelled) throw Cancelled(outcomes[k].cancel_reason);
+                }
+                check();
+            }
+            // Enforce a context-aware combined read budget across the full read run and step so
+            // wide batches (including N > kMaxParallelReadCalls) cannot blow past context_limit.
+            size_t total_batch_bytes = 0;
             for (size_t k = 0; k < parallel_len; ++k) {
-                if (pre_denied[k]) {
-                    outcomes[k].result = std::move(*pre_denied[k]);
-                    ready[k] = true;
-                    continue;
+                outcomes[k].result.content =
+                    finalize_tool_content(cfg_, std::move(outcomes[k].result.content));
+                total_batch_bytes += outcomes[k].result.content.size();
+            }
+            const size_t run_cap =
+                remaining_step_reads <= parallel_len
+                    ? remaining_step_read_budget
+                    : (remaining_step_read_budget * parallel_len) / remaining_step_reads;
+            if (total_batch_bytes > run_cap) {
+                size_t remaining_budget = run_cap;
+                size_t remaining_items = parallel_len;
+                std::vector<bool> fixed(parallel_len, false);
+                for (;;) {
+                    bool progressed = false;
+                    const size_t share = remaining_items ? (remaining_budget / remaining_items) : 0;
+                    for (size_t k = 0; k < parallel_len; ++k) {
+                        if (!fixed[k] && outcomes[k].result.content.size() <= share) {
+                            fixed[k] = true;
+                            const size_t sz = outcomes[k].result.content.size();
+                            remaining_budget = remaining_budget > sz ? remaining_budget - sz : 0;
+                            --remaining_items;
+                            progressed = true;
+                        }
+                    }
+                    if (!progressed) break;
                 }
-                auto item_name = calls.at(i + k).at("name").get<std::string>();
-                auto item_args = calls.at(i + k).at("arguments");
-                try {
-                    futures[k] = std::async(std::launch::async,
-                                            [run_one, item_name = std::move(item_name),
-                                             item_args = std::move(item_args)]() mutable {
-                                                return run_one(item_name, item_args);
-                                            });
-                } catch (const std::system_error&) {
-                    outcomes[k] = run_one(item_name, item_args);
-                    ready[k] = true;
+                const size_t per_item_cap =
+                    remaining_items ? (remaining_budget / remaining_items) : (run_cap / parallel_len);
+                for (size_t k = 0; k < parallel_len; ++k) {
+                    if (fixed[k]) continue;
+                    trim_to_budget(outcomes[k].result.content, per_item_cap);
                 }
             }
+            size_t committed_bytes = 0;
             for (size_t k = 0; k < parallel_len; ++k) {
-                if (!ready[k] && futures[k].valid()) outcomes[k] = futures[k].get();
-            }
-            for (size_t k = 0; k < parallel_len; ++k) {
-                if (outcomes[k].cancelled) throw Cancelled(outcomes[k].cancel_reason);
+                committed_bytes += outcomes[k].result.content.size();
                 if (unit_.active() && k > 0) {
                     const auto& item = calls.at(i + k);
                     const auto& item_args = item.at("arguments");
@@ -433,8 +591,13 @@ void Corps::execute_tool_calls(const Json& calls, const Json& schemas, const Mod
                 }
                 files_.commit_read(std::move(outcomes[k].read_commit));
                 commit_result(calls.at(i + k), outcomes[k].result, outcomes[k].duration_ms,
-                              targets[k], view, false, nullptr);
+                              targets[k], view, false, nullptr, /*already_finalized=*/true);
             }
+            remaining_step_read_budget = remaining_step_read_budget > committed_bytes
+                                             ? remaining_step_read_budget - committed_bytes
+                                             : 0;
+            remaining_step_reads =
+                remaining_step_reads > parallel_len ? remaining_step_reads - parallel_len : 0;
             i += parallel_len;
             check();
             continue;
@@ -442,6 +605,14 @@ void Corps::execute_tool_calls(const Json& calls, const Json& schemas, const Mod
         const auto& call = calls.at(i);
         auto name = batch ? "spawn_unit" : call.value("name", "");
         const auto& args = call.at("arguments");
+        std::optional<std::future<ParallelToolExecResult>> prefetched;
+        if (!batch && prefetch && parallel_len == 1) {
+            prefetched = prefetch->take(call.at("id").get<std::string>(), name, args);
+        } else if (prefetch) {
+            // Barrier before any mutating/non-read-only call: never consume a pre-mutation
+            // read prefetch after this call executes.
+            prefetch->drain_and_clear();
+        }
         meta_["tool"] = name;
         if (unit_.active())
             meta_["tool_path"] = args.contains("path") && args.at("path").is_string()
@@ -458,17 +629,55 @@ void Corps::execute_tool_calls(const Json& calls, const Json& schemas, const Mod
         }
         auto start = Clock::now();
         std::vector<Result> results;
-        if (batch)
+        std::optional<int64_t> prefetched_ms;
+        if (prefetched && prefetched->valid()) {
+            auto gate = authorize(name, args);
+            if (!gate.value("allowed", false)) {
+                try {
+                    (void)prefetched->get();
+                } catch (...) {
+                }
+                results.push_back(Result{"Permission rejected: " + gate.value("reason", "") + " " +
+                                             gate.value("note", ""),
+                                         "denied"});
+                prefetched_ms = 0;
+            } else {
+                check();
+                auto outcome = prefetched->get();
+                if (outcome.cancelled) throw Cancelled(outcome.cancel_reason);
+                files_.commit_read(std::move(outcome.read_commit));
+                prefetched_ms = outcome.duration_ms;
+                results.push_back(std::move(outcome.result));
+            }
+        } else if (batch) {
             results = dispatch_wave(tools_, calls, schemas, cfg_.slots);
-        else
+        } else {
             results.push_back(tools_.dispatch(call, schemas));
-        auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+        }
+        auto elapsed = prefetched_ms.value_or(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
         for (size_t idx = 0; idx < results.size(); ++idx) {
             const auto& item = calls.at(i++);
             const std::string* first_content =
                 (batch && idx > 0) ? &results.front().content : nullptr;
-            commit_result(item, results[idx], elapsed, target, view, batch, first_content);
+            bool finalized = false;
+            if (!batch && total_step_reads >= 2 &&
+                is_parallel_read_only_tool(item.value("name", ""))) {
+                results[idx].content =
+                    finalize_tool_content(cfg_, std::move(results[idx].content));
+                finalized = true;
+                const size_t item_cap =
+                    remaining_step_reads <= 1 ? remaining_step_read_budget
+                                              : (remaining_step_read_budget / remaining_step_reads);
+                trim_to_budget(results[idx].content, item_cap);
+                const size_t used_bytes = results[idx].content.size();
+                remaining_step_read_budget = remaining_step_read_budget > used_bytes
+                                                 ? remaining_step_read_budget - used_bytes
+                                                 : 0;
+                if (remaining_step_reads > 0) --remaining_step_reads;
+            }
+            commit_result(item, results[idx], elapsed, target, view, batch, first_content,
+                          finalized);
         }
         // Commit every result of the completed wave before delivering cancellation.
         check();

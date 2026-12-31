@@ -51,6 +51,47 @@ size_t Decoder::tool_slot(const Json& e, const Json& item) {
     return *pos;
 }
 
+void Decoder::maybe_notify_tool_call_done(ToolSlot& slot) {
+    if (!on_tool_call_done_ || slot.prefetch_emitted) return;
+    if (str_or(slot.item, "status", "completed") != "completed") return;
+    auto name = str_or(slot.item, "name");
+    auto call_id = str_or(slot.item, "call_id", slot.call_id);
+    if (name.empty() || call_id.empty()) return;
+    Json args;
+    if (slot.item.contains("arguments") && !slot.item["arguments"].is_null()) {
+        const auto& raw_args = slot.item.at("arguments");
+        if (raw_args.is_object()) {
+            args = raw_args;
+        } else if (raw_args.is_string()) {
+            auto trimmed = trim(raw_args.get<std::string>());
+            if (trimmed.empty()) {
+                args = Json::object();
+            } else {
+                auto parsed = Json::parse(trimmed, nullptr, false);
+                if (!parsed.is_object()) return;
+                args = std::move(parsed);
+            }
+        } else {
+            return;
+        }
+    } else if (!slot.streamed_args.empty()) {
+        auto trimmed = trim(slot.streamed_args);
+        if (trimmed.empty()) {
+            args = Json::object();
+        } else {
+            auto parsed = Json::parse(trimmed, nullptr, false);
+            if (!parsed.is_object()) return;
+            args = std::move(parsed);
+        }
+    } else {
+        args = Json::object();
+    }
+    slot.prefetch_emitted = true;
+    on_tool_call_done_(Json{{"id", std::move(call_id)},
+                            {"name", std::move(name)},
+                            {"arguments", std::move(args)}});
+}
+
 size_t Decoder::message_slot(const Json& e, const Json& item) {
     std::optional<int64_t> index;
     if (e.contains("output_index") && e.at("output_index").is_number_integer())
@@ -625,6 +666,7 @@ void Decoder::responses_event(const std::string& type, const Json& e) {
             if (item.contains("arguments") && item["arguments"].is_null()) item["arguments"] = "";
             slot.item = std::move(item);
             slot.done = true;
+            maybe_notify_tool_call_done(slot);
         } else if (itype == "reasoning") {
             auto rid = str_or(item, "id");
             bool replaced = false;

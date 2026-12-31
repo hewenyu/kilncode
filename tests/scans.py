@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import unittest
 
-from support import BIN, CLI, answer, call, outputs
+from support import BIN, CLI, answer, call, outputs, wire_user_prompts
 
 
 def locked(path):
@@ -27,7 +27,7 @@ class Scans(CLI):
         leases = {"alpha": "build-test", "bravo": "git-write"}
 
         def respond(body):
-            who = body["input"][0]["content"]
+            who = wire_user_prompts(body)[0]
             if outputs(body):
                 return answer(text=who + " finished")
             command = f"printf {who} > {who}; while [ ! -f ../release-{who} ]; do sleep .02; done"
@@ -135,7 +135,7 @@ class Scans(CLI):
     def test_concurrent_edit_in_vendor_and_env_example(self):
         import threading
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             if prompt == "run sh":
                 return (answer(call("shell", {"command": "touch started; while [ ! -f ../release ]; do sleep .02; done"}, "s1"))
                         if not outputs(body) else answer(text="sh done"))
@@ -269,7 +269,7 @@ class Scans(CLI):
         cmd = "printf B > x; touch ../ready; while ! test -f ../go; do sleep .02; done"
 
         def respond(body):
-            task = body["input"][0]["content"]
+            task = wire_user_prompts(body)[0]
             if task == "scan first":
                 if outputs(body):
                     return answer(text="scanned")

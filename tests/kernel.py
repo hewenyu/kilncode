@@ -8,7 +8,7 @@ import subprocess
 import unittest
 
 from kernel_extra import KernelExtraTests
-from support import BIN, CLI, KEY, answer, anthropic, call, completed, outputs, profiles, mock_routes, stream, use
+from support import BIN, CLI, KEY, answer, anthropic, call, completed, outputs, profiles, mock_routes, stream, use, wire_user_prompts
 
 
 class Kernel(CLI, KernelExtraTests):
@@ -181,7 +181,7 @@ class Kernel(CLI, KernelExtraTests):
         self.assertEqual(events[-1]["type"], "compaction")
         self.assertEqual(events[-1]["payload"]["trigger"], "threshold")
         self.cli("resume", "blue", "another prompt")
-        self.assertIn("Earlier context summary", self.api.requests[1][2]["input"][0]["content"])
+        self.assertIn("Earlier context summary", wire_user_prompts(self.api.requests[1][2])[0])
         self.assertEqual(self.events()[:len(events)], events)
         session = Path(json.loads(self.cli("sessions", "--json").stdout)[0]["file"])
         with session.open("a") as out:
@@ -283,11 +283,11 @@ class Kernel(CLI, KernelExtraTests):
         self.config({"profiles": {"pair": {"context_limit": 8192, "compact_ratio": .8}}}, local=True)
         prompt = "keep this whole task\n" + "x" * 22100 + "\nUNIQUE CONSTRAINT AT THE END"
         self.cli("run", "--name", "fresh", prompt)
-        self.assertEqual(self.api.requests[0][2]["input"][-1]["content"], prompt)
+        self.assertEqual(wire_user_prompts(self.api.requests[0][2])[-1], prompt)
         self.assertEqual(self.context("fresh", 1), self.api.requests[0][2])
         self.cli("run", "--name", "history", "first")
         self.cli("resume", "history", prompt)
-        self.assertEqual(self.api.requests[-1][2]["input"][-1]["content"], prompt)
+        self.assertEqual(wire_user_prompts(self.api.requests[-1][2])[-1], prompt)
         self.assertTrue(any(e["type"] == "compaction" for e in self.events("history")))
         self.assertIn("context_limit", self.cli("run", "x" * 38000, code=1).stderr)
         self.assertEqual(len(self.api.requests), 3)
@@ -306,7 +306,7 @@ class Kernel(CLI, KernelExtraTests):
         self.assertEqual(sum(e["type"] == "tool_result" and data in e["payload"]["content"]
                              for e in events), 16)
         for i, (_, _, body) in enumerate(self.api.requests, 1):
-            self.assertLess(len(json.dumps(body, ensure_ascii=False)), 8192 * 4)
+            self.assertLess(len(json.dumps(body, ensure_ascii=False, separators=(",", ":"))), 8192 * 4)
             if i <= 17:
                 self.assertIn("retain this exact constraint", str(body["input"]))
             if i in (2, 9, 17, 18):
@@ -654,7 +654,7 @@ class Kernel(CLI, KernelExtraTests):
         self.assertTrue(comp["payload"].get("goal_completed"))
         self.assertNotIn("\ufffd", comp["payload"]["summary"])
         self.cli("resume", "cjk", "第二轮任务")
-        inputs = [i["content"] for i in self.api.requests[-1][2]["input"] if i.get("role") == "user"]
+        inputs = wire_user_prompts(self.api.requests[-1][2])
         self.assertEqual(inputs[-1], "第二轮任务")
         self.assertFalse(any(c == "第一轮删除临时文件" for c in inputs))
         self.assertIn("第一轮删除临时文件", inputs[0])

@@ -316,6 +316,7 @@ void Corps::check() {
 }
 
 void Corps::finish() {
+    tools_.terminate_pty_sessions(/*graceful=*/false);
     if (unit_.active()) return;
     approvals_.clear_all();
     meta_["online"] = false;
@@ -552,6 +553,7 @@ T parse_positive_uint(const std::string& arg, const std::string& error_msg) {
 void Corps::reset_conversation() {
     // Keep the workspace, routing, mailbox cursors and wave numbering. No old
     // model observations, including read-before-edit records, carry over.
+    tools_.terminate_pty_sessions(/*graceful=*/true);
     turn_id_ = 0;
     files_.turn_id = 0;
     files_.forget_reads();

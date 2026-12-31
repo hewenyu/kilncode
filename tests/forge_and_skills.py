@@ -5,7 +5,7 @@ import os
 import threading
 import unittest
 
-from support import CLI, Window, answer, call, outputs, profiles
+from support import CLI, Window, answer, call, outputs, profiles, wire_system_text
 
 
 class ForgeAndSkills(CLI):
@@ -132,8 +132,10 @@ class ForgeAndSkills(CLI):
         w.send("hello")
         w.expect("ok", timeout=4)
         req = self.api.requests[-1][2]
-        self.assertIn("check_flow", req["instructions"])
-        self.assertIn(".kilncode/skills/check_flow.md", req["instructions"])
+        self.assertNotIn("instructions", req)
+        sys_text = wire_system_text(req)
+        self.assertIn("check_flow", sys_text)
+        self.assertIn(".kilncode/skills/check_flow.md", sys_text)
         self.assertNotIn("check_flow", [t["name"] for t in req["tools"]])
 
     def test_workspace_skill_symlink_rejected(self):

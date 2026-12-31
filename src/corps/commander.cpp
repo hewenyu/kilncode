@@ -1,9 +1,11 @@
 #include "corps/commander.hpp"
 #include "corps/session_lifecycle.hpp"
+#include "corps/turn_outcome.hpp"
 #include "protocol/protocol.hpp"
 #include "tui/delivery.hpp"
 #include "tui/screen.hpp"
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <poll.h>
 
@@ -95,84 +97,22 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     telemetry_.turn_started = Clock::now();
     outcome_ = WaveOutcome::Required;
     opt_.swarm = swarm;
-    std::map<std::string, std::string> blocked;
-    struct PendingWave {
-        uint64_t response = 0;
-        bool partial = false;
-        size_t succeeded = 0;
-    };
-    std::map<std::string, PendingWave> unverified;
+    TurnOutcomeTracker tracker;
     uint64_t response = 0;
     auto track = [&](const std::string& name, const Json& args, const std::string& status,
                      const std::string& id, const Json& details) {
         if (!unit_.active()) delivery_.record(name, args, status, details);
-        auto path = args.is_object() && args.contains("path") ? dump(args.at("path")) : "";
-        // Only a retry of the same plugin action or shell command resolves its failure.
-        // Don't expose arbitrary arguments in the report; point to the failing call in the log.
-        bool plugin = plugins_.find(name) != nullptr;
-        std::string key;
-        if (name == "shell") {
-            auto cmd = args.is_object() && args.contains("command") && args.at("command").is_string()
-                           ? trim(args.at("command").get<std::string>())
-                           : dump(args);
-            key = "shell " + one_line(cmd, 80) + " [" + sha256(cmd).substr(0, 12) + "]";
-        } else {
-            key = name + " " + (plugin ? dump(args) : path);
-        }
-        if (status == "ok")
-            blocked.erase(key);
-        else if (status != "skipped_by_steering" &&
-                 (plugin || status == "denied" || name == "edit_file" || name == "shell"))
-            blocked[key] = plugin ? name + " (" + id + "): " + status
-                           : name == "shell" ? "shell (" + id + "): " + status + " [" +
-                                                   sha256(args.is_object() && args.contains("command") &&
-                                                                  args.at("command").is_string()
-                                                              ? trim(args.at("command").get<std::string>())
-                                                              : dump(args))
-                                                       .substr(0, 12) +
-                                                   "]"
-                                             : key;
-        if (!opt_.swarm || outcome_ == WaveOutcome::Succeeded) return;
-        if (name == "spawn_unit") {
-            auto report = Json::parse(details.value("content", ""), nullptr, false);
-            if (!report.is_object() || !report.contains("wave") || !report.contains("reports"))
-                return; // Validation or transport errors supply no results to verify.
-            const auto& members = report.at("reports");
-            auto& pending = unverified[report.at("wave").get<std::string>()];
-            pending.response = response;
-            // A successful sibling cannot satisfy /swarm for a partially failed or missing wave.
-            if (status == "ok") {
-                if (++pending.succeeded == report.value("wave_size", size_t{1}))
-                    outcome_ = WaveOutcome::Succeeded;
-            } else if (status == "unknown") {
-                outcome_ = WaveOutcome::Incomplete;
-            } else if (status == "error" && !members.empty()) {
-                if (outcome_ != WaveOutcome::Incomplete) outcome_ = WaveOutcome::Failed;
-            } else {
-                return;
-            }
-            pending.partial |= std::any_of(members.begin(), members.end(),
-                                           [](const Json& row) { return row.value("ok", false); });
-        } else if (!unverified.empty() && status == "ok" &&
-                   ((name == "read_file" && details.value("read_file", false)) ||
-                    (name == "shell" && details.value("check_output", false)))) {
-            auto wave = unverified.find(args.value("verify_wave", ""));
-            // Older clients verified a single partial wave by inspecting a file.
-            if (!args.contains("verify_wave") && name == "read_file" && unverified.size() == 1 &&
-                unverified.begin()->second.partial)
-                wave = unverified.begin();
-            // A check issued alongside dispatch cannot have considered its result.
-            if (wave != unverified.end() && wave->second.response != response) {
-                unverified.erase(wave);
-                if (unverified.empty()) outcome_ = WaveOutcome::Verified;
-            }
-        }
+        tracker.record(name, args, status, id, details, plugins_.find(name) != nullptr, response,
+                       unit_.active(), opt_.swarm, outcome_);
     };
     struct Done {
         bool& value;
         LiveTelemetry& telemetry;
         std::deque<std::string>& rpc_steers;
+        ToolDispatcher& tools;
+        std::function<bool()> is_cancelled;
         ~Done() {
+            if (is_cancelled && is_cancelled()) tools.terminate_pty_sessions(/*graceful=*/true);
             value = false;
             telemetry.active = false;
             telemetry.compacting = false;
@@ -180,7 +120,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             rpc_steers.clear();
             if (auto* view = SessionScreen::current()) view->end_turn();
         }
-    } done{busy_, telemetry_, rpc_steers_};
+    } done{busy_, telemetry_, rpc_steers_, tools_, [this] { return cancelled(); }};
     user = cfg_.clean(trim(user));
     const bool resume_halted = halted_turn_ && !continuing &&
                                (user == "继续" || user == "continue" || user == "Continue" ||
@@ -244,7 +184,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         if (!note.empty()) log_->append("context_note", {{"source", "pre_turn"}, {"text", note}});
         // Every call in this response must match the definitions sent in this step.
         const auto schemas = tools_.schemas();
-        log_->setup(tools_.instructions(), schemas);
+        log_->setup_layered(tools_.prompt_layers(outcome_).to_json(), schemas);
         {
             struct CompactGuard {
                 LiveTelemetry& t;
@@ -306,7 +246,11 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             check();
         };
         int64_t attempt_wall_start_ms = now_ms();
+        ReadPrefetchMap read_prefetch;
+        bool saw_non_readonly_call = false;
         auto retry = [&](const Json& data) {
+            read_prefetch.drain_and_clear();
+            saw_non_readonly_call = false;
             before_commit();
             waiting.flush();
             log_->append("upstream_retry", data, nullptr, &used);
@@ -331,13 +275,33 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         auto should_preempt = [&] {
             return preempt_count < kMaxPreemptsPerTurn && has_pending_steer();
         };
+        auto on_tool_call_done = [&](const Json& raw_call) {
+            if (saw_non_readonly_call || cancelled() || has_pending_steer()) return;
+            Json call_copy = raw_call;
+            cfg_.scrub(call_copy);
+            if (!is_parallel_read_only_call(call_copy, schemas)) {
+                saw_non_readonly_call = true;
+                return;
+            }
+            auto call_id = call_copy.value("id", "");
+            auto call_name = call_copy.value("name", "");
+            auto call_args = call_copy.at("arguments");
+            auto task_name = call_name;
+            auto task_args = call_args;
+            read_prefetch.try_emplace(
+                std::move(call_id), std::move(call_name), std::move(call_args),
+                [this, name = std::move(task_name), args = std::move(task_args)]() mutable {
+                    return run_parallel_read_only(name, args);
+                });
+        };
         Json reply;
         try {
             attempt_wall_start_ms = now_ms();
             telemetry_.timing.request_sent_ms = attempt_wall_start_ms;
             reply = exchange_model(cfg_, used, body, pump, delta, retry, on_progress,
-                                   should_preempt);
+                                   should_preempt, on_tool_call_done);
         } catch (const SteeringPreempted&) {
+            read_prefetch.drain_and_clear();
             waiting.retract();
             telemetry_.reset_attempt();
             if (!unit_.active()) {
@@ -351,6 +315,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             if (injected && preempt_count <= kMaxPreemptsPerTurn) --step;
             continue;
         } catch (const AuthenticationError& e) {
+            read_prefetch.drain_and_clear();
             if (interactive_ && !step && !continuing && !inbound) throw RejectedInput(e.what());
             throw;
         }
@@ -424,6 +389,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         }
         if (unit_.active()) refresh(true);
         if (calls.empty()) {
+            read_prefetch.drain_and_clear();
             if (swarm_rejected)
                 throw Error(outcome_ == WaveOutcome::Incomplete ? "incomplete wave; verify missing reports"
                                              : "swarm did not complete a successful wave");
@@ -457,11 +423,11 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             meta_["unfinished"] = false;
             transition(CorpsState::Idle);
             if (interactive_) std::cerr << delivery_.render(cfg_, changes_, cache_rate_);
-            Json risks = Json::array();
-            for (auto& [key, risk] : blocked) risks.push_back(risk);
-            Json turn_result = {{"actor", actor_},     {"ok", blocked.empty()},
+            Json risks = tracker.finalize_risks(response, unit_.active(), changes_.empty());
+            const bool ok = risks.empty();
+            Json turn_result = {{"actor", actor_},          {"ok", ok},
                                 {"summary", clip(msg, 4000)}, {"changes", changes_},
-                                {"risks", risks},      {"turn_id", turn_id_},
+                                {"risks", std::move(risks)},  {"turn_id", turn_id_},
                                 {"session", actor_}};
             if (truncated) turn_result["truncated"] = true;
             return turn_result;
@@ -483,7 +449,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             if (!trim(msg).empty())
                 std::cerr << "  • " << printable(trim(msg)) << "\n" << std::flush;
         }
-        execute_tool_calls(calls, schemas, used, batch, track);
+        execute_tool_calls(calls, schemas, used, batch, track, &read_prefetch);
         if (!unit_.active()) {
             gather_mail();
             while (!inbox_.empty()) {

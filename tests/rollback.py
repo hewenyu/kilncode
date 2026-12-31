@@ -5,7 +5,7 @@ import os
 import subprocess
 import unittest
 
-from support import BIN, CLI, answer, call, outputs
+from support import BIN, CLI, answer, call, outputs, wire_user_prompts
 
 
 def create(path):
@@ -416,7 +416,7 @@ class Rollback(CLI):
             (self.root / name).write_text(name)
 
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             if outputs(body):
                 return answer(text="done")
             if prompt in names:
@@ -441,7 +441,7 @@ class Rollback(CLI):
         # Direction 1: child rollback first, then parent rollback completes remaining sibling without CAS conflict.
         def make_responder(file_map, done_text):
             def respond(body):
-                prompt = body["input"][0]["content"]
+                prompt = wire_user_prompts(body)[0]
                 out = outputs(body)
                 if prompt in file_map:
                     if not out:

@@ -5,7 +5,7 @@ from pathlib import Path
 import socket
 import subprocess
 
-from support import BIN, KEY, answer, anthropic, call, outputs, profiles
+from support import BIN, KEY, answer, anthropic, call, outputs, profiles, wire_user_prompts
 
 
 class KernelExtraTests:
@@ -102,7 +102,7 @@ class KernelExtraTests:
         def respond(body):
             nonlocal batch_idx
             if body["model"] == "auditor":
-                req = json.loads(body["input"][0]["content"])
+                req = json.loads(wire_user_prompts(body)[0])
                 audited_cmds.append(req["arguments"]["command"])
                 return answer(text='{"decision":"reject","reason":"blocked bypass"}')
             if batch_idx < len(batches):
@@ -386,7 +386,7 @@ class KernelExtraTests:
 
         def respond_shell(body):
             if body["model"] == "auditor":
-                audited.append(json.loads(body["input"][0]["content"]))
+                audited.append(json.loads(wire_user_prompts(body)[0]))
                 return answer(text='{"decision":"reject","reason":"review shell"}')
             if not outputs(body):
                 return answer(call("shell", {"command": medium_cmd}, "sh_med"),
@@ -423,11 +423,11 @@ class KernelExtraTests:
 
         def respond_ipc(body):
             if body["model"] == "auditor":
-                req = json.loads(body["input"][0]["content"])
+                req = json.loads(wire_user_prompts(body)[0])
                 if req["tool_name"] == "spawn_unit":
                     return answer(text='{"decision":"allow","reason":"allow spawn"}')
                 return answer(text='{"decision":"reject","reason":"worker review"}')
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             outs = outputs(body)
             if prompt == "delegate ipc check":
                 if not outs:

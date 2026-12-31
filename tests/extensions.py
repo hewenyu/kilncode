@@ -7,7 +7,7 @@ import shutil
 import time
 import unittest
 
-from support import CLI, answer, anthropic, call, outputs, profiles, use
+from support import CLI, answer, anthropic, call, outputs, profiles, use, wire_system_text, wire_user_prompts
 
 
 class Extensions(CLI):
@@ -153,7 +153,7 @@ print(json.dumps({"action":action, "message":"hook/" + msg["hook_point"]}))""",
         self.assertEqual(len(self.api.requests), 3)
         worker = self.api.requests[1][2]
         self.assertEqual({t["name"] for t in worker["tools"]}, {"read_file", "unit_send", "unit_receive"})
-        self.assertIn("blocked", worker["instructions"])
+        self.assertIn("blocked", wire_system_text(worker))
 
     def test_preset_restricts_tools_without_changing_executor_selection(self):
         self.install("reviewer", kind="preset", allowed_tools=["read_file", "spawn_unit", "corps_send"],
@@ -163,7 +163,7 @@ print(json.dumps({"action":action, "message":"hook/" + msg["hook_point"]}))""",
         self.cli("swarm", "review")
         body = self.api.requests[1][2]
         self.assertEqual([t["name"] for t in body["tools"]], ["read_file"])
-        self.assertIn("Only review the change.", body["instructions"])
+        self.assertIn("Only review the change.", wire_system_text(body))
         self.assertEqual(body["model"], "none")
         self.assertNotIn("reasoning", body)
         self.install("reviewer", kind="preset", system_prompt="Review", preferred_profile="locked")
@@ -558,7 +558,7 @@ print(json.dumps({"action": "continue"}))""",
 
         def respond_tail(body):
             if body["model"] == "auditor":
-                req = json.loads(body["input"][0]["content"])
+                req = json.loads(wire_user_prompts(body)[0])
                 if req["tool_name"] == "tailcheck":
                     hook_audits.append(req["arguments"]["arguments"]["command"])
                     return answer(text='{"decision":"reject","reason":"review hook"}')
@@ -611,7 +611,7 @@ print(json.dumps({"action": "continue"}))""",
 
         def respond_volatile(body):
             if body["model"] == "auditor":
-                req = json.loads(body["input"][0]["content"])
+                req = json.loads(wire_user_prompts(body)[0])
                 audited_tools.append(req["tool_name"])
                 if req["tool_name"] in ("step_hook", "msg_hook"):
                     return answer(text='{"decision":"reject","reason":"review volatile hook"}')

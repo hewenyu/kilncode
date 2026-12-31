@@ -7,7 +7,7 @@ import threading
 import time
 import unittest
 
-from support import BIN, CLI, KEY, answer, call, outputs, profiles
+from support import BIN, CLI, KEY, answer, call, outputs, profiles, wire_user_prompts
 from swarm_board_extra import SwarmBoardExtra
 
 
@@ -90,7 +90,7 @@ class SwarmBoard(SwarmBoardExtra, CLI):
             names = {t["name"] for t in body["tools"]}
             # L2 workers have zero commander/delegation tools.
             self.assertTrue({"spawn_unit", "corps_send", "corps_list", "corps_inspect"}.isdisjoint(names))
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             out = outputs(body)
             if "worker-one" in prompt:
                 self.assertNotIn("SECRET-CONTEXT-TWO", json.dumps(body))
@@ -367,7 +367,7 @@ class SwarmBoard(SwarmBoardExtra, CLI):
         edit_outputs = {}
 
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             out = outputs(body)
             who = "corps" if "corps-edit" in prompt else "swarm"
             if not out:
@@ -413,7 +413,7 @@ class SwarmBoard(SwarmBoardExtra, CLI):
         peer_outputs = {}
 
         def peer_respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
             out = outputs(body)
             who = "alpha" if "peer-alpha" in prompt else "beta"
             if not out:

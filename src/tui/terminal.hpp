@@ -39,7 +39,15 @@ class Terminal {
     Input edit(Frame& frame, std::string& prompt, const std::function<bool()>& tick);
     bool details_key(const std::string& key, bool pasting);
     void pump_tool_typeahead();
+    bool apply_typeahead_edit(Draft& cand, size_t& cursor, const std::string& tok) const;
+    void sync_tool_composer();
     bool details_paste_ = false, typeahead_paste_ = false;
+    uint64_t typeahead_gen_ = 0;
+    struct {
+        uint64_t gen = 0;
+        size_t ta = 0, ta_front = 0, ta_back = 0, in = 0, cur = 0, q = 0;
+        bool paused = false, valid = false;
+    } composer_sig_;
     // A bracketed paste may span the final packet of a response.
     struct {
         bool pasting = false, overflow = false, paste_cr = false;

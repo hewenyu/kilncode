@@ -15,8 +15,10 @@ class Log {
     bool poisoned_ = false;
     Json events_ = Json::array();
     Json setup_;
+    Json world_state_ = Json::object();
     Json pending_mail_ = Json::array();
-    size_t first_event_ = 0, last_anchor_ = 0;
+    size_t first_event_ = 0, last_anchor_ = 0, setup_seq_ = 0;
+    bool window_has_request_ = false;
     std::deque<uint64_t> turn_offsets_;
     size_t setup_tokens_ = 0, estimated_tokens_ = 0, reported_tokens_ = 0;
     size_t pending_input_tokens_ = 0;
@@ -36,6 +38,7 @@ class Log {
                 const ModelProfile* used = nullptr);
     void repair();
     void setup(const std::string& instructions, const Json& tools);
+    void setup_layered(const Json& layers, const Json& tools);
     Json request();
     size_t tokens() const;
     size_t clear_context();
@@ -46,6 +49,8 @@ inline bool clears_context(const Json& event) {
     return event.at("type") == "compaction" && event.at("payload").value("trigger", "") == "clear";
 }
 
+std::string compose_developer_policy(const Json& world_state);
+std::string compose_user_context(const Json& world_state);
 Json compile_request(const Json& events, size_t index);
 std::string encode_wave_report(Json& report);
 Json tail_turns(const Json& events, int count);

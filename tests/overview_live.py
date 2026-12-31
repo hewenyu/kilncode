@@ -4,7 +4,7 @@ import subprocess
 import unittest
 
 import overview
-from support import BIN, CLI, KEY, answer, call, outputs, profiles
+from support import BIN, CLI, KEY, answer, call, outputs, profiles, wire_user_prompts
 
 
 class OverviewLive(CLI):
@@ -29,7 +29,7 @@ class OverviewLive(CLI):
                 if outputs(body):
                     return answer(text="observed")
                 return answer(call("board_read", {"target": sid}))
-            if "hold-edit" in body["input"][0]["content"] and not outputs(body):
+            if "hold-edit" in wire_user_prompts(body)[0] and not outputs(body):
                 return answer(call("edit_file", {"path": "review.txt", "new_str": "private-body"}))
             return answer(text="left-finished")
 

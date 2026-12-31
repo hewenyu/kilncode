@@ -3,7 +3,7 @@ import os
 import threading
 import unittest
 
-from support import CLI, KEY, Window, answer, call
+from support import CLI, KEY, Window, answer, call, wire_conv, wire_user_prompts
 
 
 class Activity(CLI):
@@ -55,12 +55,13 @@ class Activity(CLI):
         (self.root / "guide.md").write_text("guide")
 
         def respond(body):
-            prompt = body["input"][0]["content"]
+            prompt = wire_user_prompts(body)[0]
+            conv = wire_conv(body)
             if prompt == "project":
-                return answer(call("spawn_unit", {"units": tasks})) if len(body["input"]) == 1 else answer(text="finished wave")
-            if len(body["input"]) == 1:
+                return answer(call("spawn_unit", {"units": tasks})) if len(conv) == 1 else answer(text="finished wave")
+            if len(conv) == 1:
                 barrier.wait()
-            if prompt == "check docs" and len(body["input"]) == 1:
+            if prompt == "check docs" and len(conv) == 1:
                 return answer(call("read_file", {"path": "guide.md"}))
             if prompt.startswith("check tests"):
                 release.wait(8)

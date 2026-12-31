@@ -33,7 +33,10 @@ void SessionScreen::begin_turn() {
     reasoning_summary_.clear();
     reasoning_tokens_ = 0;
     pulse_dirty_ = false;
-    read_count_ = detail_top_ = 0;
+    md_.reset();
+    tool_composer_ = {};
+    read_count_ = search_count_ = detail_top_ = 0;
+    explore_seen_.clear();
     dock_focus_ = -1;
 }
 
@@ -41,6 +44,7 @@ void SessionScreen::end_turn() {
     turn_start_ = {};
     action_.clear();
     tool_preview_.clear();
+    tool_composer_ = {};
     reasoning_tokens_ = 0;
     pulse_dirty_ = false;
     dirty_ = true;
@@ -65,24 +69,79 @@ void SessionScreen::record_thinking(int64_t ms) {
     std::string dur = ms >= 1000 ? format_elapsed(ms) : "<1s";
     if (events_.size() == 64) events_.pop_front();
     events_.push_back("· 思考 " + dur);
-    read_count_ = 0;
+    read_count_ = search_count_ = 0;
+    explore_seen_.clear();
     std::cerr << "  · 思考 " << dur << " (ctrl+o 展开)\n";
     dirty_ = true;
     pulse_dirty_ = true;
 }
 
-std::vector<std::string> SessionScreen::progress(const TerminalSize& size) const {
+SessionScreen::ProgressPanel SessionScreen::progress(const TerminalSize& size) const {
+    ProgressPanel prog;
     const auto elapsed = elapsed_ms();
-    if (elapsed < 0) return {"  ·  正在处理…"};
-    const auto snap = telemetry();
-    std::vector<std::string> rows;
-    rows.push_back(pulse_line(size.cols, snap, false));
-    int dock_budget = std::clamp(size.rows - 3, 0, 8);
-    if (dock_budget >= 2) {
-        for (auto& r : dock_rows(size.cols, dock_budget, snap)) rows.push_back(std::move(r));
+    if (elapsed < 0) {
+        prog.rows = {"  ·  正在处理…"};
+        return prog;
     }
-    rows.push_back(mode_strip(size.cols, snap, false, false));
-    return rows;
+    const auto snap = telemetry();
+    prog.rows.push_back(pulse_line(size.cols, snap, false));
+    const bool has_draft = tool_composer_.has_draft;
+    const int draft_reserve = (has_draft && size.rows >= 4) ? 1 : 0;
+    int dock_budget = std::clamp(size.rows - 3 - draft_reserve, 0, 6);
+    if (dock_budget >= 2) {
+        for (auto& r : dock_rows(size.cols, dock_budget, snap)) prog.rows.push_back(std::move(r));
+    }
+    if (!tool_composer_.pending.empty()) {
+        int pending_budget = std::max(0, size.rows - int(prog.rows.size()) - draft_reserve - 2);
+        if (pending_budget >= 1) {
+            append_pending_preview_rows(prog.rows, tool_composer_.pending,
+                                        tool_composer_.queue_paused, size.cols, pending_budget);
+        }
+    }
+    if (has_draft && int(prog.rows.size()) + 1 < size.rows) {
+        const std::string lead = "  › ";
+        const int indent = cells(lead);
+        const int room = std::max(4, size.cols - indent);
+        const int max_lines = (size.rows - int(prog.rows.size()) >= 3) ? 2 : 1;
+        std::vector<std::string> wrapped_draft;
+        std::string flat = printable(tool_composer_.draft);
+        size_t pos = 0;
+        while (pos <= flat.size()) {
+            auto nl = flat.find('\n', pos);
+            auto seg = std::string_view(flat).substr(
+                pos, nl == std::string::npos ? flat.size() - pos : nl - pos);
+            if (seg.empty()) {
+                wrapped_draft.emplace_back();
+            } else {
+                while (!seg.empty()) {
+                    auto n = fit(seg, room);
+                    if (!n) break;
+                    wrapped_draft.emplace_back(seg.substr(0, n));
+                    seg.remove_prefix(n);
+                }
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        if (wrapped_draft.empty()) wrapped_draft.emplace_back();
+        const int total_lines = int(wrapped_draft.size());
+        const int start_line = std::max(0, total_lines - max_lines);
+        prog.offset = int(prog.rows.size());
+        for (int i = start_line; i < total_lines; ++i) {
+            std::string prefix = (i == start_line) ? lead : std::string(size_t(indent), ' ');
+            if (i == start_line && start_line > 0) prefix = "  … ";
+            prog.rows.push_back(prefix + wrapped_draft[size_t(i)]);
+        }
+        prog.band = int(prog.rows.size()) - prog.offset;
+        prog.row = int(prog.rows.size()) - 1;
+        prog.col = std::min(size.cols, cells(prog.rows.back()));
+    }
+    prog.rows.push_back(mode_strip(size.cols, snap, has_draft, has_draft));
+    if (!has_draft) {
+        prog.row = int(prog.rows.size()) - 1;
+        prog.col = 0;
+    }
+    return prog;
 }
 
 void SessionScreen::start_tool(const std::string& name, const std::string& target) {
@@ -92,7 +151,9 @@ void SessionScreen::start_tool(const std::string& name, const std::string& targe
     tool_preview_.clear();
     dirty_ = true;
     pulse_dirty_ = true;
-    if (name == "shell" || name == "edit_file" || name == "read_file") refresh(true);
+    if (name == "shell" || name == "exec_command" || name == "edit_file" ||
+        name == "apply_patch" || name == "read_file" || name == "search_files")
+        refresh(true);
 }
 
 void SessionScreen::finish_tool(const std::string& name, const std::string& target, const Json& result) {
@@ -103,12 +164,29 @@ void SessionScreen::finish_tool(const std::string& name, const std::string& targ
     const bool skipped = status == "skipped_by_steering";
     const auto& body = result.at("content").get_ref<const std::string&>();
     auto info = one_line(name) + (target.empty() ? "" : "  " + one_line(target, 1024));
+    if (ok && name == "apply_patch" && target.empty() && result.contains("files") &&
+        result.at("files").is_array() && !result.at("files").empty()) {
+        const auto& files = result.at("files");
+        int total_add = 0, total_rem = 0;
+        for (const auto& f : files) {
+            if (!f.is_object()) continue;
+            total_add += f.value("added", 0);
+            total_rem += f.value("removed", 0);
+        }
+        std::string counts = " (+" + std::to_string(total_add) + " -" + std::to_string(total_rem) + ")";
+        if (files.size() == 1 && files[0].is_object()) {
+            info = "apply_patch  " + one_line(files[0].value("path", ""), 512) + counts;
+        } else {
+            info = "apply_patch  " + std::to_string(files.size()) + " files" + counts;
+        }
+    }
     if (skipped) {
         if (events_.size() == 64) events_.pop_front();
         events_.push_back("↷ " + info + "  ·  已跳过（新引导）");
         action_.clear();
         tool_preview_.clear();
-        read_count_ = 0;
+        read_count_ = search_count_ = 0;
+        explore_seen_.clear();
         const int cols = TerminalSize{}.cols;
         const std::string note = "  已跳过（新引导）";
         std::cerr << "  ↷ " << line(info, std::max(18, cols - cells(note) - 4)) << note << "\n";
@@ -118,7 +196,7 @@ void SessionScreen::finish_tool(const std::string& name, const std::string& targ
     auto timing = "  ·  " + std::to_string(duration) + " ms";
     auto outcome = ok ? "✓ " : status == "denied" ? "◇ 拒绝 " : "× ";
     std::string output;
-    if (name == "shell" || !ok) {
+    if (name == "shell" || name == "exec_command" || !ok) {
         auto first = body.find('\n');
         auto head = body.substr(0, first);
         bool code = name == "shell" && (head.starts_with("exit ") || head.starts_with("signal "));
@@ -128,37 +206,68 @@ void SessionScreen::finish_tool(const std::string& name, const std::string& targ
         output = printable(clip(code ? std::string_view(body).substr(first == body.npos ? body.size() : first + 1)
                                      : std::string_view(body), 4096));
     }
+    std::string diff_detail;
+    if (ok && (name == "edit_file" || name == "apply_patch")) {
+        diff_detail = extract_plain_diff_detail(result);
+    }
     const bool wave = name == "spawn_unit" && !meta_.at("last_units").empty() &&
                       (ok || Json::parse(body, nullptr, false).contains("reports"));
     if (events_.size() == 64) events_.pop_front();
-    events_.push_back(outcome + info + timing + (output.empty() || wave ? "" : "\n" + output));
+    const std::string& detail_body = !output.empty() ? output : diff_detail;
+    events_.push_back(outcome + info + timing + (detail_body.empty() || wave ? "" : "\n" + detail_body));
     action_.clear();
     tool_preview_.clear();
-    if (name == "read_file" && ok) {
-        // Only merge the adjacent, committed transcript row. A message or
-        // failure in between must never be overwritten by the next read.
-        if (read_count_ && !history_.empty() && history_.back() == read_line_ && partial_.empty()) {
-            bytes_ -= history_.back().size();
+    const bool is_explore = (name == "read_file" || name == "search_files");
+    if (is_explore && ok) {
+        // Fold adjacent read_file / search_files calls into one Codex-style Exploring row.
+        if ((read_count_ + search_count_) > 0 && !history_.empty() && !history_.back().styled &&
+            history_.back().text == read_line_ && partial_.empty()) {
+            bytes_ -= history_.back().text.size();
             history_.pop_back();
             pending_ = 0;
         } else {
-            read_count_ = 0;
+            read_count_ = search_count_ = 0;
             read_ms_ = 0;
             read_names_.clear();
+            explore_seen_.clear();
         }
-        if (++read_count_ <= 3)
-            read_names_ += (read_count_ == 1 ? "" : "、") + line(target, 28);
+        if (name == "read_file") ++read_count_;
+        else ++search_count_;
         read_ms_ += duration;
-        read_line_ = "  ✓ 已读 " + std::to_string(read_count_) + " 项  ·  " + read_names_ +
-                     (read_count_ > 3 ? " 等" : "") + "  ·  " + std::to_string(read_ms_) + " ms";
+        std::string label = name == "search_files"
+                                ? ("搜 " + line(target.empty() ? "." : target, 24))
+                                : line(target.empty() ? "." : target, 28);
+        if (std::find(explore_seen_.begin(), explore_seen_.end(), label) == explore_seen_.end()) {
+            explore_seen_.push_back(label);
+            if (explore_seen_.size() <= 3)
+                read_names_ += (explore_seen_.size() == 1 ? "" : "、") + label;
+        }
+        std::string counts;
+        if (read_count_ > 0 && search_count_ > 0) {
+            counts = "已读 " + std::to_string(read_count_) + " 项 · 已搜 " +
+                     std::to_string(search_count_) + " 项";
+        } else if (read_count_ > 0) {
+            counts = "已读 " + std::to_string(read_count_) + " 项";
+        } else {
+            counts = "已搜 " + std::to_string(search_count_) + " 项";
+        }
+        const int total_explore = read_count_ + search_count_;
+        read_line_ = "  • 已探索 · " + counts + "  ·  " + read_names_ +
+                     (total_explore > 3 || explore_seen_.size() > 3 ? " 等" : "") + "  ·  " +
+                     std::to_string(read_ms_) + " ms";
         std::cerr << read_line_ << "\n";
     } else {
-        read_count_ = 0;
+        read_count_ = search_count_ = 0;
+        explore_seen_.clear();
         if (!wave) {
             const int cols = TerminalSize{}.cols;
             std::cerr << "  " << outcome << line(info, std::max(18, cols - cells(timing) - 4))
                       << timing << "\n";
-            if (!output.empty()) {
+            if (ok && (name == "edit_file" || name == "apply_patch")) {
+                flush_partial_line();
+                for (auto& dl : format_diff_preview(result, cols, color_, light_, 10))
+                    push_history(std::move(dl));
+            } else if (!output.empty()) {
                 auto preview_lines = non_empty_lines(output);
                 const size_t shown = std::min<size_t>(preview_lines.size(), 3);
                 for (size_t i = 0; i < shown; ++i) {

@@ -76,8 +76,9 @@ std::string unit_live_activity(const Json& row) {
     }
     const auto tool = row.value("tool", "");
     if (!tool.empty()) {
-        std::string label = tool == "read_file" ? "读取" : tool == "edit_file" ? "编辑" :
-                            tool == "shell" ? "命令" : tool;
+        std::string label = tool == "read_file" ? "读取" : tool == "search_files" ? "搜索" :
+                            tool == "edit_file" ? "编辑" : tool == "apply_patch" ? "补丁" :
+                            (tool == "shell" || tool == "exec_command") ? "命令" : tool;
         auto path = short_path(row.value("path", ""));
         return path.empty() ? label : (label + " " + path);
     }
@@ -168,7 +169,9 @@ std::string SessionScreen::pulse_line(int cols, const TelemetrySnapshot& snap, b
 
     std::string label;
     if (!action_.empty()) {
-        label = "正在执行 " + line(action_, std::max(10, cols / 3));
+        const bool exploring =
+            action_.starts_with("read_file") || action_.starts_with("search_files");
+        label = (exploring ? "正在探索 " : "正在执行 ") + line(action_, std::max(10, cols / 3));
     } else if (snap.active && !snap.label.empty()) {
         label = snap.label;
     } else if (streaming) {
@@ -343,6 +346,124 @@ std::vector<std::string> SessionScreen::dock_rows(int cols, int max_rows,
         rows.push_back(line("  + " + std::to_string(total - shown) + " more · ↓ 管理", cols));
     }
     return rows;
+}
+
+void append_pending_preview_rows(std::vector<std::string>& rows,
+                                 const std::vector<PendingPreviewItem>& items, bool queue_paused,
+                                 int cols, int max_rows) {
+    if (items.empty() || cols < 8 || max_rows <= 0) return;
+
+    constexpr int kPreviewLineLimit = 3;
+    const int body_room = std::max(4, cols - 4);
+
+    auto wrap_item = [&](std::string_view raw) -> std::vector<std::string> {
+        std::string clean = printable(raw);
+        std::vector<std::string> wrapped;
+        bool truncated = false;
+        size_t pos = 0;
+        while (pos <= clean.size() && !truncated) {
+            auto nl = clean.find('\n', pos);
+            auto seg = std::string_view(clean).substr(
+                pos, nl == std::string::npos ? clean.size() - pos : nl - pos);
+            if (!seg.empty() && seg.back() == '\r') seg.remove_suffix(1);
+            if (seg.empty()) {
+                if (int(wrapped.size()) >= kPreviewLineLimit) {
+                    truncated = true;
+                    break;
+                }
+                wrapped.emplace_back();
+            } else {
+                while (!seg.empty()) {
+                    if (int(wrapped.size()) >= kPreviewLineLimit) {
+                        truncated = true;
+                        break;
+                    }
+                    auto n = fit(seg, body_room);
+                    if (!n) break;
+                    wrapped.emplace_back(seg.substr(0, n));
+                    seg.remove_prefix(n);
+                }
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        std::vector<std::string> out;
+        if (wrapped.empty()) wrapped.emplace_back();
+        out.reserve(wrapped.size() + (truncated ? 1 : 0));
+        for (size_t i = 0; i < wrapped.size(); ++i) {
+            out.push_back((i == 0 ? "  ↳ " : "    ") + wrapped[i]);
+        }
+        if (truncated) out.push_back("    …");
+        return out;
+    };
+
+    auto push_section_items = [&](const std::vector<std::string_view>& texts, int& budget) {
+        if (budget <= 0 || texts.empty()) return;
+        std::vector<std::vector<std::string>> rendered;
+        rendered.reserve(texts.size());
+        for (auto t : texts) rendered.push_back(wrap_item(t));
+        // Keep the most recent items visible when many messages are queued.
+        size_t start = rendered.size();
+        int used = 0;
+        while (start > 0) {
+            const int need = int(rendered[start - 1].size());
+            if (used > 0 && used + need > budget) break;
+            used += need;
+            --start;
+            if (used >= budget) break;
+        }
+        for (size_t i = start; i < rendered.size() && budget > 0; ++i) {
+            for (auto& r : rendered[i]) {
+                if (budget <= 0) break;
+                rows.push_back(std::move(r));
+                --budget;
+            }
+        }
+    };
+
+    int budget = max_rows;
+    if (queue_paused) {
+        std::string full = "队列已暂停 " + std::to_string(items.size()) +
+                           " 条 · 退出会丢弃 · Shift+← 或 Alt+↑ 取回编辑";
+        std::string compact =
+            "队列已暂停 " + std::to_string(items.size()) + " 条 · 退出会丢弃";
+        rows.push_back(cells(full) <= cols ? full : line(compact, cols));
+        --budget;
+        std::vector<std::string_view> all_texts;
+        all_texts.reserve(items.size());
+        for (const auto& it : items) all_texts.push_back(it.text);
+        push_section_items(all_texts, budget);
+        return;
+    }
+
+    std::vector<std::string_view> steers, followups;
+    for (const auto& it : items) {
+        if (it.steer) steers.push_back(it.text);
+        else followups.push_back(it.text);
+    }
+
+    if (!steers.empty() && budget > 0) {
+        std::string full = "⚡ 中途引导 " + std::to_string(steers.size()) +
+                           " 条 · 已加入中途引导（即将抢占注入）";
+        std::string compact = "⚡ 已加入中途引导 " + std::to_string(steers.size()) + " 条";
+        rows.push_back(cells(full) <= cols ? full : line(compact, cols));
+        --budget;
+        const int reserve_followup = !followups.empty() ? 1 : 0;
+        int steer_budget = std::max(0, budget - reserve_followup);
+        int before = int(rows.size());
+        push_section_items(steers, steer_budget);
+        budget -= (int(rows.size()) - before);
+    }
+
+    if (!followups.empty() && budget > 0) {
+        std::string full = "⏳ 排队消息 · 已排队 " + std::to_string(followups.size()) +
+                           " 条 · 当前步骤后注入 · Shift+← 取回";
+        std::string compact =
+            "已排队 " + std::to_string(followups.size()) + " 条 · 当前步骤后注入";
+        rows.push_back(cells(full) <= cols ? full : line(compact, cols));
+        --budget;
+        push_section_items(followups, budget);
+    }
 }
 
 } // namespace kilncode

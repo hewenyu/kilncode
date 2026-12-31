@@ -1,6 +1,7 @@
 #pragma once
 #include "core/common.hpp"
 #include "core/telemetry.hpp"
+#include "protocol/protocol.hpp"
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -32,6 +33,7 @@ class Decoder {
         std::string streamed_args;
         bool done = false;
         bool target_emitted = false;
+        bool prefetch_emitted = false;
     };
 
     struct MessageSlot {
@@ -49,6 +51,7 @@ class Decoder {
     TextSink output_;
     std::function<std::string(std::string)> scrub_;
     ProgressSink progress_;
+    ToolCallDoneSink on_tool_call_done_;
     StreamPhase current_phase_ = StreamPhase::Connecting;
     std::string current_tool_;
     std::string current_target_;
@@ -99,6 +102,7 @@ class Decoder {
 
     // Implemented in src/protocol/responses_decoder.cpp.
     size_t tool_slot(const Json& e, const Json& item = nullptr);
+    void maybe_notify_tool_call_done(ToolSlot& slot);
     size_t message_slot(const Json& e, const Json& item = nullptr);
     size_t message_slot_for_delta(const Json& e);
     void emit_message_delta(size_t pos, const std::string& chunk);
@@ -111,7 +115,7 @@ class Decoder {
 
   public:
     Decoder(TextSink output, std::function<std::string(std::string)> scrub,
-            ProgressSink progress = {});
+            ProgressSink progress = {}, ToolCallDoneSink on_tool_call_done = {});
 
     void receive(const Json& e, bool anthropic, const std::string& sse_event = {});
     bool done() const { return finished_; }

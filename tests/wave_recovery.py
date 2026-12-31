@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 
-from support import BIN, CLI, answer, call, outputs, profiles
+from support import BIN, CLI, answer, call, outputs, profiles, wire_dev_texts, wire_user_prompts
 import extensions
 
 
@@ -59,7 +59,7 @@ class Waves(CLI):
             if len(self.api.requests) == 1:
                 return answer(call("spawn_unit", {"units": [
                     {"task": "inspect", "name": "reader"}, {"task": "review", "name": "blocked"}]}))
-            self.assertEqual(body["input"][0]["content"], "inspect")
+            self.assertEqual(wire_user_prompts(body)[0], "inspect")
             reader_started.set()
             release.wait()
             return answer(text="late")
@@ -155,7 +155,7 @@ class Waves(CLI):
         self.assertEqual(len(self.api.requests), 5)
         self.assertEqual(self.rows("lead")[0]["wave"], 1)
         body = self.api.requests[-1][2]
-        self.assertNotIn("MUST call spawn_unit", body["instructions"])
+        self.assertNotIn("MUST call spawn_unit", wire_dev_texts(body)[-1])
         row, = [e["payload"] for e in self.events("lead") if e["type"] == "tool_result"]
         self.assertEqual(row["call_id"], "dispatch")
         report = json.loads(outputs(body)[0])
@@ -178,7 +178,7 @@ class Waves(CLI):
                               answer(call(name, arguments, "unrelated")), answer(text="done"))
                 res = self.cli("--name", name, "swarm", "inspect", code=1)
                 self.assertIn("did not complete a successful wave", res.stderr)
-                self.assertNotIn("has completed successfully", self.api.requests[-1][2]["instructions"])
+                self.assertNotIn("has completed successfully", "\n".join(wire_dev_texts(self.api.requests[-1][2])))
                 replies = [r["payload"] for r in self.events(name) if r["type"] == "assistant_output"]
                 self.assertFalse(replies[-1]["final"])
 
@@ -212,9 +212,10 @@ class Waves(CLI):
                               answer(call("read_file", args, "inspect")), answer(text="reviewed"))
                 self.cli("--name", name, "swarm", "inspect", code=3)
                 self.cli("resume", name, code=0 if target == "wave-01" else 1)
-                self.assertNotIn("has completed successfully", self.api.requests[-1][2]["instructions"])
+                devs = wire_dev_texts(self.api.requests[-1][2])
+                self.assertNotIn("has completed successfully", "\n".join(devs))
                 if target == "wave-01":
-                    self.assertIn("failed", self.api.requests[-1][2]["instructions"])
+                    self.assertIn("failed", devs[-1])
 
     def test_rebuild_latest_members_even_if_snapshot_already_saw_last_result(self):
         for completed in (1, 2):
@@ -269,7 +270,7 @@ class Waves(CLI):
             if not row["ok"]:
                 self.assertIn("max_turns", row["summary"])
         if any(order):
-            self.assertNotIn("MUST call spawn_unit", body["instructions"])
+            self.assertNotIn("MUST call spawn_unit", wire_dev_texts(body)[-1])
             self.assertIn("reviewed", result.stdout)
         else:
             self.assertIn("did not complete a successful wave", result.stderr)
@@ -587,7 +588,7 @@ int posix_spawn(pid_t *pid, const char *path,
                 self.env.update(extra_env)
 
             def respond(body):
-                prompt = body["input"][0]["content"]
+                prompt = wire_user_prompts(body)[0]
                 out = outputs(body)
                 if prompt == "run " + name:
                     if not out:
