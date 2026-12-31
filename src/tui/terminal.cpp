@@ -41,42 +41,45 @@ bool Terminal::details_key(const std::string& key, bool pasting) {
     return true;
 }
 
+void Terminal::pump_tool_typeahead() {
+    auto* screen = SessionScreen::current();
+    if (!screen || g_raw_active || screen->in_overlay()) return;
+    // During tools, handle navigation and interruption immediately. Track
+    // paste delimiters in the deferred input until the editor consumes it.
+    auto& queued = screen->typeahead;
+    if (queued.empty()) typeahead_paste_ = paste_state_.pasting;
+    for (int n = 0; n < 8192 && queued.size() < 4096 && device_readable(0); ++n) {
+        auto key = read_device_key();
+        if (key.empty()) break;
+        if (mouse_report(key) || details_key(key, typeahead_paste_)) continue;
+        if (!paste_packet(key, typeahead_paste_) && key == "\033" && screen->elapsed_ms() >= 0) {
+            interrupted = 1;
+            break;
+        }
+        // Coalesce only paste text. A full 128 KiB paste must leave room
+        // for its terminator and an interrupt, without unbounded buffering.
+        if (typeahead_paste_ && paste_text(key) && !queued.empty() &&
+            queued.back().size() < 128 && paste_text(queued.back()))
+            queued.back() += key;
+        else queued.push_back(std::move(key));
+    }
+}
+
 void Terminal::refresh_screen() {
     auto* screen = SessionScreen::current();
     if (!screen) return;
-    if (!g_raw_active && !screen->in_overlay()) {
-        // During tools, handle navigation and interruption immediately. Track
-        // paste delimiters in the deferred input until the editor consumes it.
-        auto& queued = screen->typeahead;
-        if (queued.empty()) typeahead_paste_ = paste_state_.pasting;
-        for (int n = 0; n < 8192 && queued.size() < 4096 && device_readable(0); ++n) {
-            auto key = read_device_key();
-            if (key.empty()) break;
-            if (mouse_report(key) || details_key(key, typeahead_paste_)) continue;
-            if (!paste_packet(key, typeahead_paste_) && key == "\033" && screen->elapsed_ms() >= 0) {
-                interrupted = 1;
-                break;
-            }
-            // Coalesce only paste text. A full 128 KiB paste must leave room
-            // for its terminator and an interrupt, without unbounded buffering.
-            if (typeahead_paste_ && paste_text(key) && !queued.empty() &&
-                queued.back().size() < 128 && paste_text(queued.back()))
-                queued.back() += key;
-            else queued.push_back(std::move(key));
-        }
-    }
-    screen->refresh();
+    pump_tool_typeahead();
+    screen->tick();
 }
 
 bool Terminal::drain_tool_typeahead() {
     auto* screen = SessionScreen::current();
-    if (!screen || screen->in_overlay() || screen->details_open() || typeahead_paste_ ||
-        paste_state_.pasting || paste_state_.overflow || queue_paused_ || !route_ ||
-        queued_.size() >= 8)
+    if (!screen || screen->in_overlay() || screen->details_open()) return false;
+    pump_tool_typeahead();
+    if (typeahead_paste_ || paste_state_.pasting || paste_state_.overflow || queue_paused_ ||
+        !route_ || queued_.size() >= 8)
         return false;
     if (position_ < history_.size() && !draft_.text.empty()) return false;
-    if ((!input_.text.empty() || !input_.blocks.empty()) && cursor_ != input_.text.size())
-        return false;
     const auto current_route = route_();
     if (current_route.empty() || (has_queued() && queue_route_ != current_route)) return false;
 
@@ -84,10 +87,12 @@ bool Terminal::drain_tool_typeahead() {
     while (queued_.size() < 8 && !screen->typeahead.empty()) {
         const bool has_existing = !input_.text.empty() || !input_.blocks.empty();
         Draft cand = has_existing ? input_ : Draft{};
+        size_t cursor = has_existing ? std::min(cursor_, cand.text.size()) : 0;
         bool in_paste = false, paste_cr = false;
         std::string paste_buf;
         size_t consumed = 0;
         bool committed = false;
+        QueueKind kind = QueueKind::FollowUp;
 
         for (size_t i = 0; i < screen->typeahead.size(); ++i) {
             const auto& tok = screen->typeahead[i];
@@ -95,7 +100,7 @@ bool Terminal::drain_tool_typeahead() {
                 if (tok == "\033[201~") {
                     in_paste = false;
                     if (cand.bytes() + paste_buf.size() > input_limit) return extracted;
-                    cand.paste(cand.text.size(), paste_buf);
+                    cursor += cand.paste(cursor, paste_buf);
                     paste_buf.clear();
                 } else if (paste_text(tok)) {
                     for (char c : tok) {
@@ -121,20 +126,67 @@ bool Terminal::drain_tool_typeahead() {
                     return extracted;
                 consumed = i + 1;
                 committed = true;
+                kind = tok == "\r" ? QueueKind::Steer : QueueKind::FollowUp;
                 break;
             }
-            if (text_key(tok)) {
+            if (tok == "\177" || tok == "\b") {
+                size_t p = previous(cand.text, cursor);
+                cand.erase(p, cursor - p);
+                cursor = p;
+            } else if (tok == "\027" || tok == "\033\177" || tok == "\033\b") {
+                size_t p = word_prev(cand.text, cursor);
+                cand.erase(p, cursor - p);
+                cursor = p;
+            } else if (tok == "\025") {
+                size_t p = line_start(cand.text, cursor);
+                cand.erase(p, cursor - p);
+                cursor = p;
+            } else if (tok == "\013") {
+                auto end = line_end(cand.text, cursor);
+                size_t stop = (end == cursor && end < cand.text.size()) ? end + 1 : end;
+                cand.erase(cursor, stop - cursor);
+            } else if (tok == "\033d" || tok == "\033D") {
+                cand.erase(cursor, word_next(cand.text, cursor) - cursor);
+            } else if (tok == "\033[3~") {
+                cand.erase(cursor, following(cand.text, cursor) - cursor);
+            } else if (tok == "\n" || tok == "\033\r" || tok == "\033\n" ||
+                       tok == "\033[13;2u" || tok == "\033[27;2;13~" || tok == "\033[13;3u") {
+                if (cand.bytes() >= input_limit) return extracted;
+                cand.text.insert(cursor++, 1, '\n');
+            } else if (tok == "\033[D") {
+                cursor = previous(cand.text, cursor);
+            } else if (tok == "\033[C") {
+                cursor = following(cand.text, cursor);
+            } else if (tok == "\033b" || tok == "\033B" || tok == "\033[1;3D" ||
+                       tok == "\033[1;5D") {
+                cursor = word_prev(cand.text, cursor);
+            } else if (tok == "\033f" || tok == "\033F" || tok == "\033[1;3C" ||
+                       tok == "\033[1;5C") {
+                cursor = word_next(cand.text, cursor);
+            } else if (tok == "\001" || tok == "\033[H" || tok == "\033OH" ||
+                       tok == "\033[1~" || tok == "\033[7~") {
+                cursor = line_start(cand.text, cursor);
+            } else if (tok == "\005" || tok == "\033[F" || tok == "\033OF" ||
+                       tok == "\033[4~" || tok == "\033[8~") {
+                cursor = line_end(cand.text, cursor);
+            } else if (tok == "\033[A" || tok == "\033[B" || tok == "\033[I" ||
+                       tok == "\033[O") {
+                // Ignore harmless vertical arrow / focus sequences so they never strand a
+                // completed steering line; unsubmitted drafts stay intact in typeahead.
+                continue;
+            } else if (text_key(tok)) {
                 if (cand.bytes() + tok.size() > input_limit) return extracted;
-                cand.text += tok;
+                cand.text.insert(cursor, tok);
+                cursor += tok.size();
             } else {
-                // Preserve complex editing/navigation sequences for edit().
+                // Preserve complex control sequences for edit().
                 return extracted;
             }
         }
 
         if (!committed) break;
         queue_route_ = current_route;
-        queued_.push_back(std::move(cand));
+        queued_.push_back({std::move(cand), kind});
         for (size_t j = 0; j < consumed; ++j) screen->typeahead.pop_front();
         if (has_existing) {
             input_ = {};
@@ -292,7 +344,8 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
             rows.push_back((queue_paused_ ? "队列已暂停 " : "已排队 ") + count +
                            (queue_paused_ ? " · 退出会丢弃" : " · 当前步骤后注入") +
                            " · Shift+← 或 Alt+↑ 取回编辑");
-            if (int(rows.size()) + 4 < size.rows) rows.push_back("  ↳ " + queued_.back().expand(true));
+            if (int(rows.size()) + 4 < size.rows)
+                rows.push_back("  ↳ " + queued_.back().draft.expand(true));
         }
         const int offset = int(rows.size());
         int padding = size.rows - offset >= 4 && (!(slash() || onboarding || help) || size.rows >= 6) ? 1 : 0;
@@ -602,7 +655,15 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
         }
         // Shift+Tab cycles permission mode (auto <-> full) when mentions aren't open.
         if (!help && key == "\033[Z" && mode_toggle_) {
+            const std::string before = route_ ? route_() : std::string{};
             frame.notice = mode_toggle_();
+            if (route_) {
+                const std::string after = route_();
+                if (!queue_paused_) {
+                    if (running && frame.route == before) frame.route = after;
+                    if (!has_queued() || queue_route_ == before) queue_route_ = after;
+                }
+            }
             continue;
         }
         if (has_queued() && (key == "\033[1;2D" || key == "\033[1;3A")) {
@@ -614,7 +675,7 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 displaced_ = std::move(input_);
                 displaced_cursor_ = cursor_;
             }
-            input_ = std::move(queued_.back());
+            input_ = std::move(queued_.back().draft);
             queued_.pop_back();
             if (!has_queued()) queue_paused_ = false;
             cursor_ = text.size();
@@ -633,10 +694,12 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                 frame.notice = "队列已暂停，请核对模型后重新发送";
             } else {
                 queue_route_ = frame.route;
-                queued_.push_back(std::move(input_));
+                queued_.push_back({std::move(input_),
+                                   key == "\r" ? QueueKind::Steer : QueueKind::FollowUp});
                 reset();
                 if (key == "\r") frame.notice = "已加入中途引导 · 将在下一步或写入前注入";
             }
+            dirty = true;
             continue;
         }
         // Never block the transport on a picker during an active turn.

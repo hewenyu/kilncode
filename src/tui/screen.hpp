@@ -25,9 +25,16 @@ bool light_background();
 // Only one foreground commander owns the TTY. Ordinary command output goes
 // into a bounded, reflowable transcript. Control sequences use display().
 class SessionScreen final : private std::streambuf {
+    struct ErrBuf final : std::streambuf {
+        SessionScreen* owner;
+        explicit ErrBuf(SessionScreen* o) : owner(o) {}
+        int_type overflow(int_type ch) override;
+        std::streamsize xsputn(const char* data, std::streamsize count) override;
+    };
     const Json& meta_;
     std::ostream tty_;
     std::streambuf *out_ = nullptr, *err_ = nullptr;
+    ErrBuf err_buf_{this};
     std::deque<std::string> history_;
     std::vector<std::string> wrapped_, painted_;
     size_t bytes_ = 0, pending_ = 0, report_ = std::string::npos;
@@ -36,6 +43,7 @@ class SessionScreen final : private std::streambuf {
     int total_ = 0, panel_top_ = 0;
     int columns_ = 0, height_ = 0, offset_ = 0, page_ = 0;
     bool color_, light_, overlay_ = false, dirty_ = false, editing_ = false;
+    bool pulse_dirty_ = false, partial_from_err_ = false;
     using Clock = std::chrono::steady_clock;
     Clock::time_point next_{};
     int phase_ = 0;
@@ -43,6 +51,7 @@ class SessionScreen final : private std::streambuf {
     std::string action_, read_line_, read_names_, tool_preview_;
     std::optional<StepTiming> last_timing_;
     std::string reasoning_summary_;
+    std::int64_t reasoning_tokens_ = 0;
     std::deque<std::string> saved_typeahead_;
     int read_count_ = 0;
     int64_t read_ms_ = 0;
@@ -57,6 +66,9 @@ class SessionScreen final : private std::streambuf {
 
     int_type overflow(int_type ch) override;
     std::streamsize xsputn(const char* data, std::streamsize count) override;
+    std::streamsize write_stream(const char* data, std::streamsize count, bool is_err);
+    void flush_partial_line();
+    void refresh_impl(bool force, bool mark_editing_pulse);
     void wrap(int cols);
     std::vector<std::string> home(int rows, int cols) const;
     std::string style(int dark, int light, bool bold = false) const;
@@ -81,7 +93,13 @@ class SessionScreen final : private std::streambuf {
     void record_thinking(int64_t ms);
     void update_tool_preview(std::string_view chunk);
     void record_step_timing(const StepTiming& timing);
-    void record_reasoning_summary(std::string_view summary);
+    void record_reasoning_summary(std::string_view delta, bool section_break = false);
+    void record_reasoning_tokens(std::int64_t tokens);
+    void update_pulse();
+    void mark_pulse_dirty() { pulse_dirty_ = true; }
+    bool pulse_dirty() const { return pulse_dirty_; }
+    void clear_pulse_dirty() { pulse_dirty_ = false; }
+    void discard_partial();
     void overlay(bool active);
     void open_approval_pane(const std::vector<std::string>& card_rows);
     bool in_overlay() const { return overlay_; }
@@ -99,10 +117,12 @@ class SessionScreen final : private std::streambuf {
     void restore_session_input() const;
     bool details_open() const { return details_; }
     void editing(bool value) { editing_ = value; }
+    bool editing() const { return editing_; }
     bool changed() const { return dirty_; }
     void clear(const std::string& notice);
     void follow(std::string_view prompt);
     bool scroll(const std::string& key);
+    void tick();
     void refresh(bool force = false);
     void show(const TerminalSize& size, const std::vector<std::string>& rows,
               int row, int col, int active, int band, bool placeholder, int offset,

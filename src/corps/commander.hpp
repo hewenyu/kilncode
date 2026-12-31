@@ -1,5 +1,6 @@
 #pragma once
 #include "core/telemetry.hpp"
+#include "corps/tool_batch.hpp"
 #include "event/log.hpp"
 #include "ipc/uds.hpp"
 #include "plugin/registry.hpp"
@@ -43,6 +44,7 @@ class Corps : public WaveHost, public ToolHost {
     std::set<std::string> changes_;
     TurnDelivery delivery_;
     std::deque<MailItem> inbox_;
+    std::deque<std::string> rpc_steers_;
     std::set<std::pair<std::string, std::string>> inline_replies_;
     uint64_t board_cursor_ = 0, mail_cursor_ = 0, mail_read_ = 0;
     uint64_t turn_id_ = 0, wave_ = 0;
@@ -60,11 +62,17 @@ class Corps : public WaveHost, public ToolHost {
     std::string toggle_permission_mode();
 
     void shell_output(std::string_view chunk) override;
-    bool consume_steering(bool before_tools);
+    bool has_pending_steer() const;
+    bool consume_steering(bool before_tools, bool stream_preempt = false);
     void skip_remaining_calls_for_steering(
         const Json& calls, size_t from_index, const ModelProfile& used,
         const std::function<void(const std::string&, const Json&, const std::string&,
                                  const std::string&, const Json&)>& track);
+    bool is_parallel_read_only_call(const Json& call, const Json& schemas) const;
+    Result invoke_parallel_read_only(const std::string& name, const Json& args,
+                                     Harness::ReadCommit& read_commit);
+    void execute_tool_calls(const Json& calls, const Json& schemas, const ModelProfile& used,
+                            bool batch, const ToolTrackFn& track);
     void record_step_metrics(Json& out_payload, int64_t attempt_wall_start_ms);
     void render_interrupted_delivery(const std::string& status_label) const;
 

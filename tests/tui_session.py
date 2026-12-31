@@ -12,7 +12,8 @@ class TuiSession(CLI):
     def start(self, name, configured=False):
         env = dict(self.env, NO_COLOR="1")
         if not configured:
-            env.pop("KILNCODE_API_KEY")
+            for key in ("KILNCODE_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+                env.pop(key, None)
         w = Window(env, self.root, name)
         self.addCleanup(w.exit)
         return w

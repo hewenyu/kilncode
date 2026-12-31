@@ -153,6 +153,7 @@ bool is_rate_limited_403(const ResponseHeaders& hdrs, std::string_view body) {
 struct Stream {
     CURL* curl;
     std::function<void(const Json&, const std::string&)> receive;
+    std::function<bool()> done;
     std::exception_ptr failure;
     std::string buffer;
     std::string data;
@@ -205,6 +206,7 @@ struct Stream {
     }
 
     void feed(std::string_view chunk) {
+        if (done && done()) return;
         total += chunk.size();
         if (total > 16 * 1024 * 1024) throw Error("API response exceeds 16 MiB");
         buffer.append(chunk);
@@ -257,6 +259,11 @@ struct Stream {
             }
             std::string_view line(buffer.data() + start, pos - start);
             process_line(line);
+            if (done && done()) {
+                buffer.clear();
+                scan_offset = 0;
+                return;
+            }
             if (buffer[pos] == '\r' && pos + 1 < buffer.size() && buffer[pos + 1] == '\n')
                 start = pos + 2;
             else
@@ -334,8 +341,22 @@ struct RawBuffer {
     }
 };
 
-int progress(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-    return interrupted ? 1 : 0;
+struct ProgressCtx {
+    const std::function<bool()>* should_preempt = nullptr;
+    const std::function<bool()>* done = nullptr;
+    bool preempted = false;
+};
+
+int progress(void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    if (interrupted) return 1;
+    if (auto* ctx = static_cast<ProgressCtx*>(userdata); ctx) {
+        if (ctx->done && *ctx->done && (*ctx->done)()) return 0;
+        if (ctx->should_preempt && *ctx->should_preempt && (*ctx->should_preempt)()) {
+            ctx->preempted = true;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 struct Headers {
@@ -351,33 +372,161 @@ struct Headers {
     }
 };
 
-bool drive_multi(CURL* curl, const std::function<void()>& pump, CURLcode& out_rc,
+// Reuses persistent CURLM* + CURL* handles across steps so libcurl keeps TCP+TLS
+// connections pooled. Concurrent callers fall back to isolated handles without blocking.
+class HttpClient {
+    std::mutex mu_;
+    CURLM* multi_ = nullptr;
+    CURL* easy_ = nullptr;
+    bool in_use_ = false;
+
+  public:
+    struct Lease {
+        HttpClient* owner = nullptr;
+        CURLM* multi = nullptr;
+        CURL* easy = nullptr;
+        bool pooled = false;
+        Lease() = default;
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&& other) noexcept
+            : owner(other.owner), multi(other.multi), easy(other.easy), pooled(other.pooled) {
+            other.owner = nullptr;
+            other.multi = nullptr;
+            other.easy = nullptr;
+            other.pooled = false;
+        }
+        Lease& operator=(Lease&&) = delete;
+        ~Lease() {
+            if (pooled && owner) {
+                owner->release(easy);
+            } else {
+                if (easy) curl_easy_cleanup(easy);
+                if (multi) curl_multi_cleanup(multi);
+            }
+        }
+    };
+
+    HttpClient() = default;
+    HttpClient(const HttpClient&) = delete;
+    HttpClient& operator=(const HttpClient&) = delete;
+    ~HttpClient() {
+        std::lock_guard lock(mu_);
+        if (easy_) curl_easy_cleanup(easy_);
+        if (multi_) curl_multi_cleanup(multi_);
+        easy_ = nullptr;
+        multi_ = nullptr;
+    }
+
+    Lease acquire() {
+        ensure_curl_init();
+        std::lock_guard lock(mu_);
+        if (!in_use_) {
+            if (!multi_) {
+                multi_ = curl_multi_init();
+                if (multi_) curl_multi_setopt(multi_, CURLMOPT_MAXCONNECTS, 8L);
+            }
+            if (!easy_) easy_ = curl_easy_init();
+            if (!multi_ || !easy_) throw Error("curl initialization failed");
+            curl_easy_reset(easy_);
+            in_use_ = true;
+            Lease lease;
+            lease.owner = this;
+            lease.multi = multi_;
+            lease.easy = easy_;
+            lease.pooled = true;
+            return lease;
+        }
+        Lease lease;
+        lease.multi = curl_multi_init();
+        lease.easy = curl_easy_init();
+        if (!lease.multi || !lease.easy) throw Error("curl initialization failed");
+        return lease;
+    }
+
+    void release(CURL* easy) {
+        std::lock_guard lock(mu_);
+        if (easy == easy_) {
+            curl_easy_reset(easy_);
+            in_use_ = false;
+        }
+    }
+};
+
+HttpClient& default_http_client() {
+    static HttpClient client;
+    return client;
+}
+
+bool drive_multi(CURLM* multi, CURL* curl, const std::function<void()>& pump, CURLcode& out_rc,
                  const std::function<bool()>& stalled = {},
-                 const std::function<bool()>& done = {}) {
-    std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi(curl_multi_init(),
-                                                                curl_multi_cleanup);
-    if (!multi || curl_multi_add_handle(multi.get(), curl) != CURLM_OK)
+                 const std::function<bool()>& done = {},
+                 const std::function<bool()>& should_preempt = {},
+                 const ProgressCtx* progress_ctx = nullptr) {
+    if (curl_multi_add_handle(multi, curl) != CURLM_OK)
         throw Error("curl multi initialization failed");
     struct Detach {
         CURLM* multi;
         CURL* easy;
         ~Detach() { curl_multi_remove_handle(multi, easy); }
-    } detach{multi.get(), curl};
+    } detach{multi, curl};
     int running = 1;
+    bool finished_early = false;
     while (running && !interrupted) {
         if (pump) pump();
-        if (done && done()) return true;
+        if (interrupted) break;
+        if (done && done()) {
+            finished_early = true;
+            break;
+        }
+        if (should_preempt && should_preempt()) throw SteeringPreempted("steering preempted");
         if (stalled && stalled()) throw TransportError("SSE stream stalled without data events");
-        if (curl_multi_perform(multi.get(), &running) != CURLM_OK)
+        if (curl_multi_perform(multi, &running) != CURLM_OK)
             throw TransportError("curl multi transfer failed");
-        if (running && done && done()) return true;
-        if (running && curl_multi_poll(multi.get(), nullptr, 0, 60, nullptr) != CURLM_OK)
+        if (pump) pump();
+        if (interrupted) break;
+        if (done && done()) {
+            finished_early = true;
+            break;
+        }
+        if ((progress_ctx && progress_ctx->preempted) ||
+            (should_preempt && should_preempt()))
+            throw SteeringPreempted("steering preempted");
+        if (running && curl_multi_poll(multi, nullptr, 0, 20, nullptr) != CURLM_OK)
             throw TransportError("curl multi poll failed");
     }
+    if (finished_early) {
+        // Brief non-blocking tail drain (up to 40ms) so clean HTTP/1.1 keep-alive /
+        // HTTP/2 EOF completes and libcurl returns the socket to the connection pool.
+        if (running > 0) {
+            const auto deadline = SteadyClock::now() + std::chrono::milliseconds(40);
+            while (running > 0 && !interrupted) {
+                if (curl_multi_perform(multi, &running) != CURLM_OK) break;
+                if (running == 0) break;
+                const auto now = SteadyClock::now();
+                if (now >= deadline) break;
+                const int wait_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                if (wait_ms <= 0) break;
+                if (curl_multi_poll(multi, nullptr, 0, std::min(10, wait_ms), nullptr) != CURLM_OK)
+                    break;
+            }
+        }
+        if (running == 0) {
+            int remaining = 0;
+            while (auto* msg = curl_multi_info_read(multi, &remaining)) (void)msg;
+        }
+        out_rc = CURLE_OK;
+        return true;
+    }
     if (interrupted) throw Cancelled("interrupted");
+    if (progress_ctx && progress_ctx->preempted) throw SteeringPreempted("steering preempted");
     int remaining = 0;
-    auto msg = curl_multi_info_read(multi.get(), &remaining);
-    if (!msg || msg->msg != CURLMSG_DONE) throw TransportError("missing HTTP completion");
+    CURLMsg* msg = nullptr;
+    while (auto* cur = curl_multi_info_read(multi, &remaining)) {
+        if (cur->easy_handle == curl && cur->msg == CURLMSG_DONE) msg = cur;
+    }
+    if (!msg) throw TransportError("missing HTTP completion");
     out_rc = msg->data.result;
     return false;
 }
@@ -387,7 +536,7 @@ Json http_get_json(const std::string& url,
                    const std::vector<std::pair<std::string, std::string>>& extra_headers,
                    bool allow_internal_http, const std::vector<std::string>& secret_values,
                    const std::function<void()>& pump) {
-    ensure_curl_init();
+    auto lease = default_http_client().acquire();
     std::string clean_url = url;
     if (clean_url.find('?') == std::string::npos) {
         while (clean_url.ends_with('/'))
@@ -400,14 +549,14 @@ Json http_get_json(const std::string& url,
         headers.add(name + ": " + val);
     RawBuffer buf;
     ResponseHeaders retry_after;
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
-    auto* curl = handle.get();
-    if (!curl) throw Error("curl initialization failed");
+    ProgressCtx progress_ctx;
+    auto* curl = lease.easy;
     curl_easy_setopt(curl, CURLOPT_URL, clean_url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "kilncode/" KILNCODE_VERSION);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.head);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, RawBuffer::write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
@@ -415,8 +564,9 @@ Json http_get_json(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &retry_after);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progress_ctx);
     CURLcode rc = CURLE_OK;
-    drive_multi(curl, pump, rc);
+    drive_multi(lease.multi, curl, pump, rc);
     if (buf.too_large) throw Error("connector response too large");
     if (buf.failure) std::rethrow_exception(buf.failure);
     if (rc != CURLE_OK)
@@ -440,8 +590,9 @@ Json http_get_json(const std::string& url,
 
 void post(const TransportOptions& config, const Json& body,
           const std::function<void(const Json&, const std::string&)>& receive,
-          const std::function<bool()>& done) {
-    ensure_curl_init();
+          const std::function<bool()>& done,
+          const std::function<bool()>& should_preempt) {
+    auto lease = default_http_client().acquire();
     auto url = endpoint(config);
     auto has_bad_secret_char = [](std::string_view s) {
         for (unsigned char c : s)
@@ -458,11 +609,11 @@ void post(const TransportOptions& config, const Json& body,
     for (const auto& [name, val] : config.headers)
         headers.add(name + ": " + val);
     auto payload = dump(body);
-    Stream stream{nullptr, receive, {}, {}, {}, {}};
+    Stream stream{nullptr, receive, done, {}, {}, {}, {}};
     ResponseHeaders retry_after;
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
-    auto* curl = handle.get();
-    if (!curl) throw Error("curl initialization failed");
+    ProgressCtx progress_ctx{should_preempt ? &should_preempt : nullptr, done ? &done : nullptr,
+                             false};
+    auto* curl = lease.easy;
     stream.curl = curl;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "kilncode/" KILNCODE_VERSION);
@@ -474,6 +625,7 @@ void post(const TransportOptions& config, const Json& body,
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 180L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 1800L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, Stream::write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &stream);
@@ -481,15 +633,16 @@ void post(const TransportOptions& config, const Json& body,
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &retry_after);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progress_ctx);
     CURLcode rc = CURLE_OK;
     const bool stopped_early = drive_multi(
-        curl, config.pump, rc,
+        lease.multi, curl, config.pump, rc,
         [&] {
             const auto now = SteadyClock::now();
             return (now - stream.last_data_at > std::chrono::seconds(180)) ||
                    (now - stream.last_content_at > std::chrono::seconds(600));
         },
-        done);
+        done, should_preempt, &progress_ctx);
     if (stream.failure) {
         try {
             std::rethrow_exception(stream.failure);

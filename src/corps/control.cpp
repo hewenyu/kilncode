@@ -227,6 +227,19 @@ Json Corps::control(const Json& req) {
         auto id = enqueue(cfg_.paths.run, opt_.id, message);
         return {{"queued", true}, {"id", id}, {"online", true}, {"to", opt_.id}};
     }
+    if (op == "steer") {
+        if (!req.contains("content") || !req.at("content").is_string())
+            throw Error("steer requires non-empty content");
+        const auto& raw = req.at("content").get_ref<const std::string&>();
+        if (raw.size() > 32 * 1024) throw Error("steer content exceeds 32 KiB");
+        auto text = cfg_.clean(trim(raw));
+        if (text.empty()) throw Error("steer requires non-empty content");
+        if (!busy_ || paused_)
+            return {{"ok", false}, {"error", "corps is idle; no active turn to steer"}};
+        if (rpc_steers_.size() >= 16) throw Error("steering queue is full");
+        rpc_steers_.push_back(std::move(text));
+        return {{"ok", true}, {"queued", true}, {"mode", "mid_turn_steer"}};
+    }
     if (op == "control") {
         auto action = req.at("action").get<std::string>();
         if (action == "pause") {
@@ -339,10 +352,10 @@ void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used
     };
     auto append_utf8_capped = [](std::string& dst, std::string_view src, size_t max_bytes) {
         if (src.empty() || dst.size() >= max_bytes) return;
-        size_t room = max_bytes - dst.size();
-        if (src.size() > room)
-            while (room > 0 && (static_cast<unsigned char>(src[room]) & 0xc0) == 0x80) --room;
-        dst.append(src.data(), room);
+        size_t take = std::min(src.size(), max_bytes - dst.size());
+        if (take < src.size())
+            while (take > 0 && (static_cast<unsigned char>(src[take]) & 0xc0) == 0x80) --take;
+        dst.append(src.data(), take);
     };
     auto update_rate = [&] {
         if (!telemetry_.has_delta) return;
@@ -482,15 +495,21 @@ void Corps::on_stream_progress(const StreamProgress& p, const ModelProfile& used
             if (phase_changed ||
                 (sec_changed && now - telemetry_.last_unit_emit >= std::chrono::seconds(1)))
                 refresh(true);
-        } else if ((phase_changed || sec_changed) && SessionScreen::current()) {
-            SessionScreen::current()->refresh();
+        } else if (auto* screen = SessionScreen::current()) {
+            if (phase_changed) screen->record_reasoning_tokens(0);
+            if (phase_changed || sec_changed) screen->refresh();
         }
     }
-    if (!p.reasoning_summary.empty()) {
-        append_utf8_capped(telemetry_.reasoning_summary, p.reasoning_summary, 2048);
+    if (!unit_.active() && p.reasoning_tokens > 0) {
+        if (auto* screen = SessionScreen::current())
+            screen->record_reasoning_tokens(p.reasoning_tokens);
+    }
+    if (!p.reasoning_summary.empty() || p.reasoning_summary_break) {
+        if (!p.reasoning_summary.empty())
+            append_utf8_capped(telemetry_.reasoning_summary, p.reasoning_summary, 2048);
         if (!unit_.active()) {
             if (auto* screen = SessionScreen::current())
-                screen->record_reasoning_summary(p.reasoning_summary);
+                screen->record_reasoning_summary(p.reasoning_summary, p.reasoning_summary_break);
         }
     }
 }

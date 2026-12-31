@@ -78,7 +78,7 @@ std::vector<SkillSummary> load_workspace_skills(const fs::path& root) {
             if (!name.empty() && !trigger.empty()) break;
         }
         if (name.empty()) name = one_line(path.stem().string(), 64);
-        if (trigger.empty()) trigger = "按需参考此工作流规范";
+        if (trigger.empty()) trigger = "Use when relevant to this workflow";
         out.push_back({std::move(name), std::move(trigger),
                        ".kilncode/skills/" + path.filename().string()});
     }

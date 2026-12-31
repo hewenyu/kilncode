@@ -1,0 +1,60 @@
+# Agent Note: Codex-grade layered harness, Responses wire alignment, parallel read-only tools, and instant stream preemption
+
+Status: implemented
+Touches: CMakeLists.txt, src/core/common.hpp, src/core/common.cpp, src/core/providers.cpp, src/core/telemetry.hpp, src/harness/files.hpp, src/harness/files.cpp, src/harness/harness.hpp, src/harness/file_harness.cpp, src/harness/file_scanner.cpp, src/plugin/registry.cpp, src/security/permission_gate.cpp, src/tools/dispatcher.hpp, src/tools/bootstrap_tools.cpp, src/tools/prompt_builder.hpp, src/tools/prompt_builder.cpp, src/protocol/protocol.hpp, src/protocol/adapters.cpp, src/protocol/adapters_internal.hpp, src/protocol/adapters_request.cpp, src/protocol/responses_decoder.cpp, src/protocol/http_sse_client.cpp, src/protocol/retry_policy.cpp, src/event/log.hpp, src/event/jsonl_store.cpp, src/corps/commander.hpp, src/corps/commander.cpp, src/corps/control.cpp, src/corps/tool_batch.hpp, src/corps/tool_batch.cpp, src/corps/turn_steering.cpp, src/tui/activity.cpp, src/tui/dock.cpp, src/tui/screen.hpp, src/tui/screen.cpp, src/tui/terminal.hpp, src/tui/terminal.cpp, src/tui/terminal_frame.cpp, src/tui/terminal_input.cpp, src/tui/terminal_internal.hpp, tests/steering_and_feedback.py, tests/harness_alignment.py, docs/architecture.md
+
+## Problem
+
+在相同上游 `deepseek-v4.1-flash`（OpenAI Responses 协议）模型上，KilnCode v1.0.34（`fbad491`）的交互体验、首字延迟与边界纪律显著落后于 OpenAI Codex，根因集中在五个结构性缺口：
+
+1. **长静默思考黑盒与缺失交互/环境边界**：`ToolDispatcher::instructions()` 将所有规则扁平混排，未提供结构化环境快照（目录路径、是否空目录或 Git 分支、Shell、日期与权限模式），且将 `AGENTS.md` 拼在靠前位置。模型在高推理档位下常陷入长时间无声 CoT 推演而不先检查工作区；对简单问候或能力问答容易过度扫仓、捏造仓库背景，甚至探查父目录（`..`）与宿主路径；在已有交付物的目录中也容易误覆盖原文件。
+2. **工作区 Skill 无法自读、编辑报错粗粒度与头部截断失真**：`.kilncode` 命中 `is_private_name()`，导致模型看到 `.kilncode/skills/*.md` 索引后调用 `read_file` 被拦截；`edit_file` 在 `old_str` 0 命中或多次命中（含 CRLF 换行）时仅报泛化错误，缺乏命中行号提示；超 24 KiB 工具输出只用 `clip()` 截断头部，丢失末尾关键的编译错误与测试失败栈。
+3. **Responses 协议线缆与 SSE 解码缺口、缺少连接复用**：请求体缺少 `prompt_cache_key`、`parallel_tool_calls: true` 与 `tool_choice: "auto"`；自定义 `providers:` Responses 配置默认未设 `max_output_tokens=32768` 与 `reasoning.summary="auto"`，在中大型文件生成时易触顶截断且无推理摘要；解码器未覆盖 `message.phase`（`commentary`/`final_answer`）、`response.reasoning.delta`/`done`、`response.reasoning_summary_part.added`/`done`、`response.content_part.*`、`response.output_text.done`、`response.refusal.*` 与 `response.incomplete(reason="max_output_tokens")`；且每次请求都创建并销毁 `CURLM*`/`CURL*`，无法复用 TCP+TLS Keep-Alive 连接。
+4. **纯只读工具串行执行与长达 ~90 秒的非抢占式纠偏等待**：一次响应中的多个独立 `read_file` 调用只能顺序执行；[prewrite-steering-and-forge](2026-12-30-prewrite-steering-and-forge.md) 仅在工具边界消费中途引导，当模型陷入数十秒的长思考流时，用户按 `Enter` 只能干等当前步流结束；同时 `Enter` 与 `Tab` 混用同一队列，且缺少 UDS 侧的中途纠偏 RPC。
+5. **终端流式重绘停滞与输入状态瑕疵**：`SessionScreen` 编辑态依赖 120ms/1000ms 整帧节拍导致流式输出卡顿，且 `stdout`/`stderr` 共用单 `streambuf` 易在正文与状态行之间发生行内拼接；`drain_tool_typeahead()` 遇 UTF-8 退格或光标键即中止吸收；运行中 `Shift+Tab` 切模式触发伪“队列已暂停”；被纠偏跳过的工具在屏幕渲染为报错红 `×`；流式 `reasoning_summary_text.delta` 被逐片拼换行撕碎。
+
+## Decision
+
+在严格保持 `full`/`auto` 双权限模型、[兵团与蜂群层级边界](2026-12-27-corps-and-waves.md)、[8 层无环模块依赖图](2026-12-30-module-dependency-dag.md)、[可重建本地规范事件日志](2026-12-27-local-event-log.md)与单文件 1000 行上限的前提下，分三个里程碑落地对齐改造：
+
+1. **分层顶层 `instructions`、只读 Skill 放行、审核器工作区约束与中段截断（Milestone 1）**
+   - 新增 `src/tools/prompt_builder.{hpp,cpp}`，将 `ToolDispatcher::instructions()` 拆为 `capture_workspace_env()` 与 `build_instructions(PromptContext)`。顶层 `instructions` 按固定顺序分层：身份与精炼约定 -> `# Interaction Modes & Restraint`（问候/能力问答 1–2 句免扫仓；解释/架构讨论只读不写；构建/编辑先快速 `read_file(".")`、调用工具前用 1 句前言并合并独立只读调用、大改前 2–4 行交底、已有文件目录默认写新文件名保留原文件、拒绝或纠偏后立即转向）-> `# Workspace Boundaries & Tool Discipline`（严守 `cwd`、`read_file` 优于 `shell("ls")`、Git 安全边界与不可信数据边界）-> `<environment_context>`（`cwd`、`workspace_state` 区分 `empty directory` / `non-git directory` / `git repository (branch: ...)` / `detached HEAD`、`shell`、UTC `current_date`、`permission_mode`）-> `# Role: Commander` / `# Role: Worker`（无 preset 时省略 `Installed presets:`）-> `# Workspace Skills` -> 末尾附 `# Project Conventions (AGENTS.md)` 并明确声明系统与用户指令及对话克制优先于 `AGENTS.md`。
+   - `ToolDispatcher` 构造时一次性抓取 `WorkspaceEnvSnapshot env_`，仅在构建指令时同步 `permission_mode`，确保空目录创建文件及多步工具循环期间 `instructions` 字节级稳定，维持 `len(setup_events) == 1` 与既有 `input` 重放契约不变。
+   - `src/harness/files.{hpp,cpp}` 新增 `is_workspace_skill_relpath()` 与 `Files::checked(name, allow_skill_read)`；`Harness::read()` 与 `PermissionGate::whitelisted()` 仅对只读路径放行顶层 `.kilncode/skills/<name>.md`（`fs::canonical` 验证位于 `root_` 内，拒绝符号链接、目录、隐藏文件、嵌套子目录与 `.kilncode/config.yaml` 等私有文件），写入与 `edit_file` 侧仍严格拒绝。
+   - `src/security/permission_gate.cpp` 在 `PermissionGate::authorize()` 传给审核器的请求对象中补充 `workspace_root`，并在 `audit_body()` 指示审核器拦截未明确要求的越界路径命令（`..`、兄弟目录、`$HOME`、`/tmp`），同时保持审核请求不含 `tools`、`tool_choice`、`parallel_tool_calls` 与 `prompt_cache_key`。
+   - `src/harness/file_harness.cpp` 改进 `edit_file` 诊断：0 命中提示重读并提供精确文本；多次命中（兼容 CRLF 匹配）枚举最多 `kMaxMatchLines = 6` 个行号提示扩大上下文；成功摘要追加 `(+added/-removed lines)`。
+   - `src/core/common.{hpp,cpp}` 新增 `clip_middle(s, max_bytes)`（UTF-8 与换行边界感知的 50/50 头尾保留，插入 `\n... [truncated <bytes> bytes / <lines> lines] ...\n`），由 `ToolDispatcher::dispatch()` 与 `finalize_tool_content()` 在 `output_limit`（24 KiB，非 JSON 文本）处应用。
+
+2. **Responses 线缆与 SSE 完整对齐、HTTP Keep-Alive 连接池与并发只读批处理（Milestone 2）**
+   - 拆分 `src/protocol/adapters.cpp`，新增 `src/protocol/adapters_internal.hpp` 与 `src/protocol/responses_decoder.cpp`（守住 1000 行上限）。完整处理 `response.created`/`in_progress`、`response.output_text.delta`/`done`、`response.content_part.added`/`done`、`response.refusal.delta`/`done`、`response.reasoning_summary_part.added`/`done`（发出 `StreamProgress::reasoning_summary_break`）、`response.reasoning_summary_text.delta`/`done`、`response.reasoning.delta`/`done` 与 `response.reasoning_text.delta`/`done`（估算 `reasoning_tokens`，绝不将原始 CoT 写入可见文本或推理摘要）、`message.phase`（追踪 `commentary` 与 `final_answer`，流式切换补 `\n\n`，非交互管道把 `commentary` 写入 `stderr`、仅把 `final_answer` 写入 `stdout`，并在 `jsonl_store.cpp` 与 `adapters_request.cpp` 中持久化与按原 `phase` 回放）以及 `response.incomplete`（当 `reason == "max_output_tokens"` 且无未完成 `function_call`、存在非空可见文本时由 `try_finish_incomplete_max_tokens()` 挽救部分正文并标记 `truncated=true`，存在截断工具调用则拒绝执行）。
+   - `src/event/log.hpp` 与 `src/event/jsonl_store.cpp` 在 `Log` 与 `compile_request()` 中追踪 `session_id_`，在 `project_request()` 注入 `prompt_cache_key`；`src/protocol/adapters_request.cpp` 在 Responses 请求体输出 `prompt_cache_key`，带工具时输出 `tool_choice: "auto"` 与 `parallel_tool_calls: true`，保证 `kilncode context <id> --step N` 在重试与 `resume` 后仍可字节级重放。同时，`project_request()` 在投影早于当前窗口最后一个有效 `user_input` 的历史轮次 `assistant_output` 时，仅裁剪缺少非空字符串 `encrypted_content` 的 Responses `type: "reasoning"` 原始未加密推理项，保留当前轮多步工具循环内的全部推理项、跨轮加密 `encrypted_content` 推理项与 Anthropic 思考块，且实时请求与 `kilncode context --step N` 共享同一投影逻辑。
+   - `src/core/providers.cpp` 在 `Settings::expand_providers()` 中为 `providers:` 自定义 Responses 配置默认补齐 `max_output_tokens = 32768` 与含 `summary: "auto"` 的 `response_levels()`（不覆盖显式配置，也不改变直写 `profiles:` 的默认值）。
+   - `src/protocol/http_sse_client.cpp` 引入进程级 `HttpClient`（单例 `default_http_client()`，复用持久化 `CURLM*` + `CURL*`，`CURLMOPT_MAXCONNECTS = 8L`、`CURLOPT_TCP_KEEPALIVE = 1L`，并发调用方降级为独立句柄），并在 SSE 提前完成时执行至多 40ms 非阻塞尾流排空以保证 HTTP/1.1 Keep-Alive / HTTP/2 套接字干净回池；同步在 `protocol.hpp`、`http_sse_client.cpp` 与 `retry_policy.cpp` 增加 `SteeringPreempted` 异常和 `should_preempt` 检查点（覆盖请求发起前、`drive_multi` 循环、libcurl `XFERINFO` 回调与退避倒计时）。
+   - 新增 `src/corps/tool_batch.{hpp,cpp}`：将连续 2..`kMaxParallelReadCalls`（8）个无 `pre_tool`/`post_tool` 钩子、无插件覆盖、不含 `verify_wave`、参数校验通过且已授权（`full` 模式或 `PermissionGate::whitelisted()`）的纯只读内置调用（`read_file`、`corps_list`、`corps_inspect`、`board_read`；L2 执行者仅限 `read_file`）经统一预授权检查后用 `std::async` 并发执行；`Harness`（`src/harness/harness.hpp`、`file_harness.cpp`、`file_scanner.cpp`）以 `seen_mu_` 与延迟提交结构 `Harness::ReadCommit` / `commit_read()` 保证并发读取按原始 `call_id` 顺序确定性更新 256 项 `seen_` LRU、追加 `tool_result` 并更新界面。写工具、`shell`、插件与带钩子工具维持严格串行与审批先于租约。
+
+3. **流中 `Enter` 即时抢占、`Tab` 队列分离、UDS `steer` RPC 与零卡顿 TUI（Milestone 3）**
+   - `src/tui/terminal.hpp` 与 `terminal_input.cpp` 引入 `enum class QueueKind { Steer, FollowUp }`：运行中按 **Enter** 压入 `QueueKind::Steer`，按 **Tab** 压入 `QueueKind::FollowUp`。`Terminal::has_pending_steer()` 仅响应 `Steer`（且要求路由匹配、队列未暂停），`take_queued(steer_only, echo_prompt)` 保证 `FollowUp` 仅在轮次/步间自然消费而不抢占当前流或拦截待执行工具。
+   - `src/corps/commander.cpp` 将 `should_preempt` 注入 `exchange_model()`（每轮上限 `kMaxPreemptsPerTurn = 16`）。触发 `SteeringPreempted` 时，调用 `waiting.retract()`（调用 `SessionScreen::discard_partial()` 撤回未提交草稿）、重置遥测与 `reasoning_tokens_`，不向 JSONL 写入残缺 `assistant_output` 或未配对调用，而是通过 `consume_steering(true, /*stream_preempt=*/true)` 追加 `context_note(source="user_steering")` 并将 `step` 回退一步立刻重推理；工具派发前或工具循环间拦截仍写入配对 `skipped_by_steering` 结果，并在 `src/tui/activity.cpp` 中以中性灰 `↷ ... 已跳过（新引导）` 展示而非红 `×`。
+   - `src/corps/control.cpp` 新增 UDS `op == "steer"`（要求非空 `content` 且 `<= 32 KiB`，空闲或暂停返回 `ok: false`，队列上限 16 条存入 `Corps::rpc_steers_`），统一纳入 `Corps::has_pending_steer()` 与 `consume_steering()`，并在无工具调用收尾前复查未消费的 `rpc_steers_`。
+   - `src/tui/screen.{hpp,cpp}`、`dock.cpp`、`terminal_frame.cpp` 与 `terminal.cpp` 修复渲染与输入摩擦：用独立 `SessionScreen::ErrBuf` 与 `partial_from_err_` 在 `stdout`/`stderr` 切换前自动 `flush_partial_line()` 消除行内串行；将重绘拆为首片 `0ms` 即时刷新、正文流式刷新 `stream_repaint`（彩色 33ms / 单色 250ms，编辑态只刷正文不碰底部输入框）、脉搏刷新 `pulse_repaint`（50ms / 250ms）与常规帧 `repaint`（120ms / 1000ms）；思考阶段在脉搏栏展示 `latest_reasoning_headline()` 与估算 `~<N> tok`；`record_reasoning_summary(delta, section_break)` 仅在 `reasoning_summary_part.added` 时分段避免逐片插换行；`drain_tool_typeahead()` 支持 UTF-8 退格、词/行删除与左右光标移动；运行中 `Shift+Tab` 切换权限模式同步更新 `frame.route` 与 `queue_route_`，消除伪“队列已暂停”。
+
+## Alternatives considered
+
+- **将 `<environment_context>`、角色说明与 `AGENTS.md` 作为多条 `developer` 项前插到 `input` 数组**：会破坏既有规范事件投影出的 `input` 布局，导致 Anthropic Messages（无 `developer` 角色）跨协议不对称，并增加 `session_meta` / `kilncode context --step N` 重放复杂度；改为在顶层 `instructions` 内分层拼装，并在 `ToolDispatcher` 构造时冻结一次 `WorkspaceEnvSnapshot` 维持 `len(setup_events) == 1` 与 Prompt Cache 前缀稳定。
+- **开启上游服务端会话存储（`store: true` / `previous_response_id`）替代本地事件日志与确定性块压缩**：会绑定单一提供方并破坏跨协议续接、本地脱敏审计、离线 `context` 重放与兼容网关可用性；保持无状态请求与本地阈值块压缩，以 `prompt_cache_key: session_id` 与稳定前缀换取缓存命中。
+- **将自定义 `providers:` Responses 的默认 `max_output_tokens` 设为省略（不限制）或沿用 16384**：省略参数在部分兼容网关会被静默回退到偏小上限甚至拒单，而 16384 在高推理档位生成长文件时容易触顶触发 `response.incomplete`；选定 `32768` 作为兼顾长输出与兼容性的默认值，并保留显式覆写与直写 `profiles:` 的旧默认。
+- **允许 `edit_file`、`shell`、插件或带钩子工具一并进入并发批次**：写入与副作用工具依赖单调文件账本序、路径锁、扫描租约与审批先后，并发执行会破坏审批先于租约及按轮确定性回滚；仅对 4 个无钩子、已过白名单/`full` 校验的纯只读内置工具开放上限 8 的并发执行，并通过 `ReadCommit` 按原始 `call_id` 顺序落盘。
+- **沿用 [prewrite-steering-and-forge](2026-12-30-prewrite-steering-and-forge.md) 拒绝中止在途 HTTP/SSE 流的保守策略**：在长推理模型上会造成数十秒无法纠偏的体验断层；改为仅在 `assistant_output` 尚未落盘的流式期间通过 `SteeringPreempted` 干净撤回内存与终端草稿（`waiting.retract()` / `discard_partial()`），不写入任何残缺响应或未配对调用，兼顾日志严谨性与秒级可打断性。
+
+## Consequences
+
+- 模型在空目录、已有仓库与含 `AGENTS.md` 仓库中遵循一致的交互克制与工作区边界；常规多文件探索通过并发只读与 HTTP Keep-Alive 显著缩短耗时；`prompt_cache_key` 与单次 `setup` 稳定提升缓存复用；运行中按 `Enter` 或经 UDS `op == "steer"` 可在流式期间秒级纠偏，而 `Tab` 排队与工具执行互不干扰；交互终端流式渲染零卡顿且不再出现行内串行或推理摘要撕碎。
+- 已知边界与代价：
+  - `WorkspaceEnvSnapshot` 仅在 `ToolDispatcher` 构造时采样一次，同进程内空目录首次建文件或切换 Git 分支后 `<workspace_state>` 不会中途刷新，以换取 `len(setup_events) == 1` 与 Prompt Cache 前缀不抖动。
+  - `.kilncode/skills/*.md` 仅允许顶层单级只读，拒绝符号链接、子目录与所有 `edit_file` 写入；修改 Skill 仍需通过 `/forge --skill` 或外部编辑。
+  - 流中抢占每轮上限 `kMaxPreemptsPerTurn = 16`，UDS `rpc_steers_` 队列上限 16 条（单条 32 KiB）；被抢占的在途流已产生的上游推理消耗仍由上游计费且不计入已提交步骤用量。
+  - 并发只读批处理单批上限 `kMaxParallelReadCalls = 8`，且只要存在任意 `pre_tool`/`post_tool` 钩子、插件覆盖、`verify_wave` 或非白名单 `auto` 调用即安全回退串行；`HttpClient` 池化复用单槽，极慢网络下提前结束 SSE 的 40ms 尾流排空超时会退回新建连接。
+- 验证路径：
+  - `tests/steering_and_feedback.py` 覆盖流中 `Enter` 抢占、`Tab` 队列分离、UDS `steer` RPC、工具期 UTF-8 退格与 `↷` 跳过展示。
+  - `harness_alignment` 回归套件覆盖分层 `instructions` 稳定性、`.kilncode/skills/*.md` 读写正反例、`edit_file` 诊断与 `clip_middle`、审核器 `workspace_root` 边界、Responses 线缆/SSE/`phase`/`incomplete`/跨轮未加密推理裁剪/Keep-Alive 复用、并发只读批处理与 TUI 渲染。
+  - `tests/contracts.py`、`verify-agent-notes.mjs`、`verify-md-links.mjs` 与 `verify-governance-tree.mjs` 持续门禁模块依赖图、单文件 1000 行上限与文档契约。

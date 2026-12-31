@@ -1,12 +1,54 @@
 #include "tui/screen.hpp"
 #include "tui/app_ui.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
 
 namespace kilncode {
 namespace {
+std::string latest_reasoning_headline(std::string_view summary) {
+    auto trim_sv = [](std::string_view s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+        return s;
+    };
+    auto clean_headline = [&](std::string_view s) -> std::string {
+        s = trim_sv(s);
+        while (!s.empty() && (s.front() == '#' || s.front() == '-' || s.front() == '*')) {
+            if (s.starts_with("**")) break;
+            s.remove_prefix(1);
+            s = trim_sv(s);
+        }
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (i + 1 < s.size() && ((s[i] == '*' && s[i + 1] == '*') ||
+                                     (s[i] == '_' && s[i + 1] == '_'))) {
+                ++i;
+                continue;
+            }
+            out += s[i];
+        }
+        return trim(one_line(out, 160));
+    };
+    summary = trim_sv(summary);
+    if (summary.empty()) return {};
+    size_t sec = summary.rfind("\n\n");
+    std::string_view tail = (sec == std::string_view::npos) ? summary : summary.substr(sec + 2);
+    size_t pos = 0;
+    while (pos < tail.size()) {
+        auto nl = tail.find('\n', pos);
+        auto seg = tail.substr(pos, nl == std::string_view::npos ? tail.size() - pos : nl - pos);
+        auto cleaned = clean_headline(seg);
+        if (!cleaned.empty()) return cleaned;
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return {};
+}
+
 bool unit_is_settled(const Json& row) {
     const auto& state = row.at("status");
     return state == "done" || state == "error" || state == "not_started" ||
@@ -150,12 +192,41 @@ std::string SessionScreen::pulse_line(int cols, const TelemetrySnapshot& snap, b
                 prefix + " " + label + " · " + line(tool_preview_, budget) + "… (" + metrics + ")";
             if (cells(with_preview) <= cols) return with_preview;
         }
+    } else if (action_.empty() && snap.active && snap.phase == StreamPhase::Thinking) {
+        std::string tok_tag = reasoning_tokens_ > 0
+                                  ? ("~" + format_tokens(reasoning_tokens_) + " tok")
+                                  : std::string{};
+        std::string headline = latest_reasoning_headline(reasoning_summary_);
+        if (!headline.empty() && cols >= 60) {
+            std::string suffix = tok_tag.empty() ? std::string{} : (" · " + tok_tag);
+            int budget = std::min(std::max(12, cols / 3),
+                                  cols - cells(full) - cells(suffix) - 3);
+            if (budget >= 8) {
+                std::string with_head = prefix + " " + label + " · " +
+                                        line(headline, budget) + suffix + "… (" + metrics + ")";
+                if (cells(with_head) <= cols) return with_head;
+            }
+            int head_budget = std::min(std::max(12, cols / 3), cols - cells(full) - 3);
+            if (head_budget >= 8) {
+                std::string with_head = prefix + " " + label + " · " +
+                                        line(headline, head_budget) + "… (" + metrics + ")";
+                if (cells(with_head) <= cols) return with_head;
+            }
+        }
+        if (!tok_tag.empty()) {
+            std::string with_tok =
+                prefix + " " + label + " · " + tok_tag + "… (" + metrics + ")";
+            if (cells(with_tok) <= cols) return with_tok;
+        }
     }
     if (cells(full) <= cols) return full;
 
     // Narrow fallback: prioritize label, elapsed/retry, cache, and token readout.
     std::string compact = format_elapsed(ms);
     if (snap.output_tokens > 0) compact += " · ↓" + format_tokens(snap.output_tokens);
+    else if (action_.empty() && snap.active && snap.phase == StreamPhase::Thinking &&
+             reasoning_tokens_ > 0)
+        compact += " · ~" + format_tokens(reasoning_tokens_) + " tok";
     if (snap.cache_pct >= 0) compact += " · 缓存 " + std::to_string(snap.cache_pct) + "%";
     else if (snap.context_pct >= 0) compact += " · 上下文 " + std::to_string(snap.context_pct) + "%";
     std::string mid = prefix + " " + label + "… (" + compact + ")";

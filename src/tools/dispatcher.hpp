@@ -1,14 +1,13 @@
 #pragma once
 #include "core/types.hpp"
 #include "harness/files.hpp"
+#include "tools/prompt_builder.hpp"
 
 namespace kilncode {
 class Log;
 class Registry;
 class Harness;
 class WaveScheduler;
-
-enum class WaveOutcome { Required, Failed, Incomplete, Verified, Succeeded };
 
 struct ToolHost {
     virtual ~ToolHost() = default;
@@ -31,12 +30,12 @@ class ToolDispatcher {
     Harness& files_;
     Registry& plugins_;
     WaveScheduler& scheduler_;
+    WorkspaceEnvSnapshot env_;
     uint64_t unit_mail_ = 0;
     Result invoke(const std::string& name, const Json& args);
 
   public:
-    ToolDispatcher(ToolHost& host, Harness& files, Registry& plugins, WaveScheduler& scheduler)
-        : host_(host), files_(files), plugins_(plugins), scheduler_(scheduler) {}
+    ToolDispatcher(ToolHost& host, Harness& files, Registry& plugins, WaveScheduler& scheduler);
     Json schemas() const;
     std::string instructions() const;
     std::string hooks(const std::string& point, Json data);

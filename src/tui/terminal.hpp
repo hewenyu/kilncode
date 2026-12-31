@@ -1,8 +1,9 @@
 #pragma once
 #include "core/common.hpp"
 #include "core/telemetry.hpp"
-#include <memory>
 #include <deque>
+#include <memory>
+#include <optional>
 
 namespace kilncode {
 struct MenuItem {
@@ -18,6 +19,7 @@ std::string read_field(const std::string& title, const std::function<void()>& ti
 
 enum class Input { Line, Mail, Exit, Pending, Background, QuitTask };
 enum class TaskAction { Background, Exit };
+enum class QueueKind { Steer, FollowUp };
 
 class Terminal {
     struct Draft {
@@ -29,9 +31,14 @@ class Terminal {
         size_t paste(size_t pos, const std::string& value);
         std::string expand(bool labels) const;
     };
+    struct QueuedItem {
+        Draft draft;
+        QueueKind kind = QueueKind::FollowUp;
+    };
     struct Frame;
     Input edit(Frame& frame, std::string& prompt, const std::function<bool()>& tick);
     bool details_key(const std::string& key, bool pasting);
+    void pump_tool_typeahead();
     bool details_paste_ = false, typeahead_paste_ = false;
     // A bracketed paste may span the final packet of a response.
     struct {
@@ -46,7 +53,7 @@ class Terminal {
     fs::path root_;
     std::function<std::vector<std::string>()> peers_;
     std::function<std::string()> route_;
-    std::deque<Draft> queued_;
+    std::deque<QueuedItem> queued_;
     std::string queue_route_;
     bool queue_paused_ = false;
     Draft displaced_;
@@ -71,6 +78,7 @@ class Terminal {
         void poll();
         void append(std::string_view text);
         void flush();
+        void retract();
         void finish();
     };
     explicit Terminal(std::string name);
@@ -80,8 +88,10 @@ class Terminal {
     }
     void set_route(std::function<std::string()> route) { route_ = std::move(route); }
     bool has_queued() const { return !queued_.empty(); }
+    bool has_pending_steer() const;
     void pause_queue() { queue_paused_ = has_queued(); }
-    bool take_queued(std::string& prompt);
+    std::optional<std::string> take_queued(bool steer_only = false, bool echo_prompt = true);
+    bool take_queued(std::string& prompt, bool steer_only = false, bool echo_prompt = true);
     bool drain_tool_typeahead();
     void set_status(std::function<std::string()> status) { status_ = std::move(status); }
     void set_onboarding(std::function<bool()> needs_key) { needs_key_ = std::move(needs_key); }

@@ -114,13 +114,15 @@ Version Harness::snapshot(const std::string& path, bool text_only) const {
     return v;
 }
 
-Result Harness::read(const Json& args) {
+Result Harness::read(const Json& args, ReadCommit* deferred_commit) {
     auto raw = args.at("path").get<std::string>();
     if (raw.find_first_of("\r\n") != raw.npos) throw Error("expected a relative file path");
-    auto rel_path = files_.checked(raw);
+    auto rel_path = files_.checked(raw, /*allow_skill_read=*/true);
     auto full = cfg_.paths.root / rel_path;
     struct stat st{};
     if (lstat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (is_workspace_skill_relpath(rel_path.generic_string()))
+            throw Error("expected a regular file");
         auto dir_fd = files_.open_dir(rel_path);
         int duped = fcntl(dir_fd.get(), F_DUPFD_CLOEXEC, 3);
         if (duped < 0) system_error("dup directory fd");
@@ -164,7 +166,12 @@ Result Harness::read(const Json& args) {
     if (path == ".") throw Error("expected a relative file path");
     auto v = snapshot(path, true);
     if (!v.present()) {
-        forget_seen(path);
+        if (deferred_commit) {
+            deferred_commit->path = path;
+            deferred_commit->version.reset();
+        } else {
+            forget_seen(path);
+        }
         throw Error("file not found: " + path);
     }
     auto text = Files::numbered(v.text, args);
@@ -175,7 +182,12 @@ Result Harness::read(const Json& args) {
         ctime_ns(after_st) != v.ctime || static_cast<uint64_t>(after_st.st_ino) != v.ino ||
         static_cast<uint64_t>(after_st.st_size) != v.size)
         throw Error("file changed while reading; retry read_file");
-    remember_seen(path, std::move(v));
+    if (deferred_commit) {
+        deferred_commit->path = path;
+        deferred_commit->version = std::move(v);
+    } else {
+        remember_seen(path, std::move(v));
+    }
     return {std::move(text), "ok", false, {{"read_file", true}}};
 }
 

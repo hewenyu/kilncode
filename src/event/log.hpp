@@ -6,7 +6,7 @@ namespace kilncode {
 using Emitter = std::function<void(const Json&)>;
 class Log {
     Settings& cfg_;
-    std::string corps_, actor_;
+    std::string corps_, actor_, session_id_;
     RoleKind role_ = RoleKind::Commander;
     Fd fd_;
     fs::path path_;

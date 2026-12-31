@@ -23,6 +23,8 @@ struct StreamProgress {
     std::string reason;
     std::string tool_target;
     std::string reasoning_summary;
+    std::int64_t reasoning_tokens = 0;
+    bool reasoning_summary_break = false;
 };
 
 struct StepTiming {

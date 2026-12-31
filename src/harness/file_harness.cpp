@@ -51,6 +51,32 @@ std::string patch(const std::string& name, const Version& a, const Version& b,
     add(b.text, '+');
     return out;
 }
+size_t count_lines(std::string_view s) {
+    if (s.empty()) return 0;
+    size_t n = static_cast<size_t>(std::count(s.begin(), s.end(), '\n'));
+    if (s.back() != '\n') ++n;
+    return n;
+}
+std::pair<size_t, size_t> diff_line_counts(const Version& a, const Version& b) {
+    if (!a.stored || !b.stored) return {0, 0};
+    const std::string_view before = a.present() ? std::string_view(a.text) : std::string_view{};
+    const std::string_view after = b.present() ? std::string_view(b.text) : std::string_view{};
+    size_t start = 0;
+    while (start < std::min(before.size(), after.size()) && before[start] == after[start])
+        ++start;
+    while (start > 0 && before[start - 1] != '\n')
+        --start;
+    size_t suffix = 0;
+    while (suffix < std::min(before.size(), after.size()) - start &&
+           before[before.size() - suffix - 1] == after[after.size() - suffix - 1])
+        ++suffix;
+    while (suffix && ((suffix < before.size() && before[before.size() - suffix - 1] != '\n') ||
+                      (suffix < after.size() && after[after.size() - suffix - 1] != '\n')))
+        --suffix;
+    const std::string_view removed(before.data() + start, before.size() - start - suffix);
+    const std::string_view added(after.data() + start, after.size() - start - suffix);
+    return {count_lines(added), count_lines(removed)};
+}
 std::pair<std::string, std::string> resolve_owner_session(const Paths& paths,
                                                           const std::string& owner) {
     const auto slash = owner.find('/');
@@ -273,6 +299,7 @@ void Harness::remember_seen(const std::string& path, Version v) {
         v.stored = false;
         std::string().swap(v.text);
     }
+    std::lock_guard<std::mutex> lock(seen_mu_);
     auto pos = seen_pos_.find(path);
     if (pos != seen_pos_.end()) {
         seen_order_.erase(pos->second);
@@ -306,6 +333,7 @@ void Harness::remember_seen(const std::string& path, Version v) {
 }
 
 void Harness::forget_seen(const std::string& path) {
+    std::lock_guard<std::mutex> lock(seen_mu_);
     auto pos = seen_pos_.find(path);
     if (pos != seen_pos_.end()) {
         seen_order_.erase(pos->second);
@@ -317,6 +345,14 @@ void Harness::forget_seen(const std::string& path) {
     }
 }
 
+void Harness::commit_read(ReadCommit commit) {
+    if (commit.path.empty()) return;
+    if (commit.version)
+        remember_seen(commit.path, std::move(*commit.version));
+    else
+        forget_seen(commit.path);
+}
+
 std::string Harness::checked(const std::string& path) const {
     auto rel = files_.checked(path).string();
     if (rel == "." || rel.find_first_of("\r\n") != rel.npos)
@@ -324,11 +360,11 @@ std::string Harness::checked(const std::string& path) const {
     return rel;
 }
 
-fs::path Harness::checked_read_target(const Json& raw) const {
+fs::path Harness::checked_read_target(const Json& raw, bool allow_skill_read) const {
     if (!raw.is_string()) throw Error("expected a relative file path");
     auto s = raw.get<std::string>();
     if (s.find_first_of("\r\n") != s.npos) throw Error("expected a relative file path");
-    return files_.checked(s);
+    return files_.checked(s, allow_skill_read);
 }
 
 std::string Harness::conflict(const std::string& path, const Version& a, const Version& b) const {
@@ -443,7 +479,11 @@ Result Harness::replace(const std::string& path, const Version& before, const Ve
     if (cleanup)
         return {"Created " + path + ", temporary link cleanup failed: " + cleanup.message(),
                 "error", true};
-    return {std::string(target.present() ? "Updated " : "Deleted ") + path, "ok", true};
+    std::string summary = std::string(target.present() ? "Updated " : "Deleted ") + path;
+    if (auto [added, removed] = diff_line_counts(before, target); added > 0 || removed > 0) {
+        summary += " (+" + std::to_string(added) + "/-" + std::to_string(removed) + " lines)";
+    }
+    return {std::move(summary), "ok", true};
 }
 
 Result Harness::edit(const Json& args) {
@@ -453,10 +493,14 @@ Result Harness::edit(const Json& args) {
     {
         auto guard = lock_file(cfg_.paths.run / "leases" / (sha256(path) + ".lock"), LOCK_EX, pump);
         auto before = snapshot(path, true);
-        auto it = seen_.find(path);
-        if (it != seen_.end() && !it->second.same(before))
-            throw Error(conflict(path, it->second, before));
-        if (before.present() && it == seen_.end())
+        std::optional<Version> seen_before;
+        {
+            std::lock_guard<std::mutex> lock(seen_mu_);
+            if (auto it = seen_.find(path); it != seen_.end()) seen_before = it->second;
+        }
+        if (seen_before && !seen_before->same(before))
+            throw Error(conflict(path, *seen_before, before));
+        if (before.present() && !seen_before)
             throw Error("read_file required before editing " + path);
         if (args.value("delete", false)) {
             if (!before.present()) throw Error("file not found: " + path);
@@ -482,19 +526,64 @@ Result Harness::edit(const Json& args) {
                 };
                 const bool is_crlf = before.text.find("\r\n") != before.text.npos;
                 size_t pos = old.npos;
+                std::string old_crlf;
+                size_t crlf_pos = old.npos;
                 if (is_crlf && old.find("\r\n") == old.npos && old.find('\n') != old.npos) {
-                    auto old_crlf = to_crlf(old);
-                    pos = before.text.find(old_crlf);
-                    if (pos != before.text.npos &&
-                        before.text.find(old_crlf, pos + 1) == before.text.npos) {
+                    old_crlf = to_crlf(old);
+                    crlf_pos = before.text.find(old_crlf);
+                    if (crlf_pos != before.text.npos &&
+                        before.text.find(old_crlf, crlf_pos + 1) == before.text.npos) {
                         old = std::move(old_crlf);
-                    } else {
-                        pos = old.npos;
+                        pos = crlf_pos;
                     }
                 }
-                if (pos == old.npos) pos = before.text.find(old);
-                if (pos == old.npos || before.text.find(old, pos + 1) != old.npos)
-                    throw Error("old_str must match exactly once");
+                if (pos == old.npos) {
+                    const size_t raw_pos = before.text.find(old);
+                    if (raw_pos != before.text.npos &&
+                        before.text.find(old, raw_pos + 1) == before.text.npos) {
+                        pos = raw_pos;
+                    } else {
+                        const std::string_view needle =
+                            raw_pos != before.text.npos
+                                ? std::string_view(old)
+                                : (crlf_pos != before.text.npos ? std::string_view(old_crlf)
+                                                                : std::string_view{});
+                        if (needle.empty()) {
+                            throw Error("old_str must match exactly once (found 0 matches in " +
+                                        path + "; re-read the file and provide exact text)");
+                        }
+                        constexpr size_t kMaxMatchLines = 6;
+                        std::vector<size_t> match_lines;
+                        match_lines.reserve(kMaxMatchLines);
+                        size_t count = 0;
+                        size_t line = 1;
+                        size_t scan = 0;
+                        size_t cur = raw_pos != before.text.npos ? raw_pos : crlf_pos;
+                        while (cur != before.text.npos) {
+                            ++count;
+                            if (match_lines.size() < kMaxMatchLines) {
+                                line += static_cast<size_t>(std::count(
+                                    before.text.begin() +
+                                        static_cast<std::string::difference_type>(scan),
+                                    before.text.begin() +
+                                        static_cast<std::string::difference_type>(cur),
+                                    '\n'));
+                                scan = cur;
+                                match_lines.push_back(line);
+                            }
+                            cur = before.text.find(needle, cur + 1);
+                        }
+                        std::string lines_str;
+                        for (size_t i = 0; i < match_lines.size(); ++i) {
+                            if (i > 0) lines_str += ", ";
+                            lines_str += std::to_string(match_lines[i]);
+                        }
+                        if (count > kMaxMatchLines) lines_str += ", ...";
+                        throw Error("old_str must match exactly once (found " +
+                                    std::to_string(count) + " matches in " + path + " at lines " +
+                                    lines_str + "; include more surrounding context)");
+                    }
+                }
                 if (is_crlf && text.find("\r\n") == text.npos && text.find('\n') != text.npos)
                     text = to_crlf(text);
                 text = std::string(before.text).replace(pos, old.size(), text);

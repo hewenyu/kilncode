@@ -31,6 +31,8 @@ void SessionScreen::begin_turn() {
     tool_preview_.clear();
     last_timing_.reset();
     reasoning_summary_.clear();
+    reasoning_tokens_ = 0;
+    pulse_dirty_ = false;
     read_count_ = detail_top_ = 0;
     dock_focus_ = -1;
 }
@@ -39,6 +41,8 @@ void SessionScreen::end_turn() {
     turn_start_ = {};
     action_.clear();
     tool_preview_.clear();
+    reasoning_tokens_ = 0;
+    pulse_dirty_ = false;
     dirty_ = true;
 }
 
@@ -55,13 +59,16 @@ std::string SessionScreen::phase() const {
 }
 
 void SessionScreen::record_thinking(int64_t ms) {
+    reasoning_tokens_ = 0;
     if (ms <= 0) return;
+    flush_partial_line();
     std::string dur = ms >= 1000 ? format_elapsed(ms) : "<1s";
     if (events_.size() == 64) events_.pop_front();
     events_.push_back("· 思考 " + dur);
     read_count_ = 0;
     std::cerr << "  · 思考 " << dur << " (ctrl+o 展开)\n";
     dirty_ = true;
+    pulse_dirty_ = true;
 }
 
 std::vector<std::string> SessionScreen::progress(const TerminalSize& size) const {
@@ -79,18 +86,35 @@ std::vector<std::string> SessionScreen::progress(const TerminalSize& size) const
 }
 
 void SessionScreen::start_tool(const std::string& name, const std::string& target) {
+    flush_partial_line();
+    reasoning_tokens_ = 0;
     action_ = one_line(name) + (target.empty() ? "" : "  " + one_line(target, 512));
     tool_preview_.clear();
     dirty_ = true;
+    pulse_dirty_ = true;
     if (name == "shell" || name == "edit_file" || name == "read_file") refresh(true);
 }
 
 void SessionScreen::finish_tool(const std::string& name, const std::string& target, const Json& result) {
+    flush_partial_line();
     const auto duration = result.at("duration_ms").get<int64_t>();
     const auto& status = result.at("status");
     const bool ok = status == "ok";
+    const bool skipped = status == "skipped_by_steering";
     const auto& body = result.at("content").get_ref<const std::string&>();
     auto info = one_line(name) + (target.empty() ? "" : "  " + one_line(target, 1024));
+    if (skipped) {
+        if (events_.size() == 64) events_.pop_front();
+        events_.push_back("↷ " + info + "  ·  已跳过（新引导）");
+        action_.clear();
+        tool_preview_.clear();
+        read_count_ = 0;
+        const int cols = TerminalSize{}.cols;
+        const std::string note = "  已跳过（新引导）";
+        std::cerr << "  ↷ " << line(info, std::max(18, cols - cells(note) - 4)) << note << "\n";
+        dirty_ = true;
+        return;
+    }
     auto timing = "  ·  " + std::to_string(duration) + " ms";
     auto outcome = ok ? "✓ " : status == "denied" ? "◇ 拒绝 " : "× ";
     std::string output;
@@ -221,6 +245,7 @@ std::vector<std::string> SessionScreen::detail_rows(int cols) const {
                     auto status = t.value("status", "");
                     auto label = status == "ok" ? "成功" : status == "running" ? "运行中" :
                                  status == "error" ? "失败" : status == "denied" ? "已拒绝" :
+                                 status == "skipped_by_steering" ? "已跳过" :
                                  status == "interrupted" ? "已中断" : status;
                     add("  ↳ " + t.value("name", "") + "  " + t.value("path", "") + "  ·  " +
                         label + (t.contains("duration_ms")

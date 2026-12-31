@@ -135,7 +135,7 @@ struct Terminal::Frame {
     tui_detail::RawInput raw;
     tui_detail::Panel panel;
     using Clock = std::chrono::steady_clock;
-    Clock::time_point started = Clock::now(), repaint{};
+    Clock::time_point started = Clock::now(), repaint{}, stream_repaint{}, pulse_repaint{};
     bool running = false, streaming = false;
     std::string partial, route, notice;
     tui_detail::Mentions mentions;
