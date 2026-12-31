@@ -307,13 +307,18 @@ class Console(CLI):
         meta.update(online=True, pid=os.getpid())
         meta_path.write_text(json.dumps(meta))
 
-        t0 = time.monotonic()
+        srv.settimeout(5.0)
         proc = subprocess.Popen(
             [BIN, "rpc", "hung", '{"op":"snapshot"}'],
             cwd=self.root, env=self.env, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        time.sleep(0.15)
+        self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait()))
+        conn, _ = srv.accept()
+        self.addCleanup(conn.close)
+        conn.settimeout(5.0)
+        self.assertTrue(conn.recv(4096), "rpc client should send request before blocking")
+        t0 = time.monotonic()
         proc.send_signal(signal.SIGINT)
         _, stderr = proc.communicate(timeout=4)
         elapsed = time.monotonic() - t0
