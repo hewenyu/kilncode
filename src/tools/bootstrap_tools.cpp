@@ -230,6 +230,10 @@ Json ToolDispatcher::schemas() const {
 }
 
 std::string ToolDispatcher::instructions() const {
+    return prompt_layers().flat();
+}
+
+PromptLayers ToolDispatcher::prompt_layers(WaveOutcome wave) const {
     auto env = env_;
     env.permission_mode = host_.settings().mode();
     std::vector<std::string> presets;
@@ -241,18 +245,19 @@ std::string ToolDispatcher::instructions() const {
             }
         }
     }
+    const WaveOutcome outcome = (wave == WaveOutcome::None) ? host_.outcome() : wave;
     PromptContext ctx{
         std::move(env),
         host_.unit(),
         host_.actor(),
         host_.options().id,
         host_.options().swarm,
-        host_.outcome(),
+        outcome,
         std::move(presets),
         plugins_.skills(),
         files_.instructions(),
     };
-    return build_instructions(ctx);
+    return build_prompt_layers(ctx);
 }
 
 std::string ToolDispatcher::hooks(const std::string& point, Json data) {

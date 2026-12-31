@@ -46,6 +46,81 @@ def outputs(body):
     return [i["output"] for i in body["input"] if i.get("type") == "function_call_output"]
 
 
+def resp_msg(role, text, **extra):
+    part = "output_text" if role == "assistant" else "input_text"
+    return {"type": "message", "role": role, "content": [{"type": part, "text": text}], **extra}
+
+
+def item_text(item):
+    content = item.get("content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and "text" in p)
+    return ""
+
+
+def wire_prefix_len(body):
+    items = body.get("input", [])
+    i = 0
+    if i < len(items) and items[i].get("role") == "developer" and str(items[i].get("id", "")).startswith("msg_"):
+        i += 1
+    if i < len(items) and items[i].get("role") == "developer":
+        i += 1
+    if i < len(items) and items[i].get("role") == "user" and item_text(items[i]).lstrip().startswith("<environment_context>"):
+        i += 1
+    return i
+
+
+def wire_conv(body):
+    return body["input"][wire_prefix_len(body):]
+
+
+def wire_dev_texts(body):
+    if "messages" in body:
+        sys_val = body.get("system", [])
+        if isinstance(sys_val, str):
+            return [sys_val]
+        return [b.get("text", "") for b in sys_val if isinstance(b, dict) and "text" in b]
+    return [item_text(i) for i in body.get("input", []) if i.get("role") == "developer"]
+
+
+def wire_system_text(body):
+    return "\n\n".join(wire_dev_texts(body))
+
+
+def wire_user_prompts(body):
+    if "messages" in body:
+        out = []
+        for msg in body["messages"]:
+            if msg.get("role") != "user":
+                continue
+            for part in msg.get("content", []):
+                if isinstance(part, dict) and part.get("type") == "text":
+                    text = part.get("text", "")
+                    if not text.lstrip().startswith("<environment_context>"):
+                        out.append(text)
+        return out
+    return [
+        item_text(item) for item in wire_conv(body)
+        if item.get("role") == "user" and not item_text(item).lstrip().startswith("<environment_context>")
+    ]
+
+
+def wire_all_texts(body):
+    if "messages" in body:
+        return wire_dev_texts(body) + [item_text(m) for m in body["messages"] if item_text(m)]
+    return [item_text(i) for i in body.get("input", []) if i.get("type") == "message" or "content" in i]
+
+
+def wire_find_message(body, role, substr):
+    items = body["messages"] if "messages" in body else body.get("input", [])
+    for item in items:
+        if item.get("role") == role and substr in item_text(item):
+            return item
+    return None
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass

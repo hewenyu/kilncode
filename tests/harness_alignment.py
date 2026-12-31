@@ -1,14 +1,19 @@
 """Permanent regression suite for Codex-grade harness alignment (Milestones 1-3)."""
 import contextlib
+import hashlib
 import http.server
 import json
 import os
+from pathlib import Path
 import subprocess
 import threading
 import time
 import unittest
 
-from support import CLI, Window, answer, call, profiles, stream
+from support import (
+    CLI, Window, answer, anthropic, call, item_text, profiles, resp_msg, stream,
+    wire_conv, wire_dev_texts, wire_find_message, wire_system_text, wire_user_prompts,
+)
 
 
 def openai_sse(text="", calls=(), extra_events=()):
@@ -57,24 +62,38 @@ class HarnessAlignment(CLI):
         res = self.cli("run", "--name", "empty_stable", "create and read")
         self.assertEqual(res.stdout, "empty-dir-ok\n")
         self.assertEqual(len(self.api.requests), 3)
-        inst0 = self.api.requests[0][2]["instructions"]
-        self.assertIn("<environment_context>", inst0)
-        self.assertIn("</environment_context>", inst0)
-        self.assertIn("<workspace_state>empty directory</workspace_state>", inst0)
-        self.assertIn("<shell>/bin/sh</shell>", inst0)
-        self.assertIn("<permission_mode>full</permission_mode>", inst0)
-        self.assertRegex(inst0, r"<current_date>\d{4}-\d{2}-\d{2}</current_date>")
-        self.assertNotIn("Installed presets:", inst0)
-        self.assertNotIn("# Project Conventions (AGENTS.md)", inst0)
+        req0 = self.api.requests[0][2]
+        self.assertNotIn("instructions", req0)
+        p0, p1, p2 = req0["input"][:3]
+        self.assertEqual((p0["type"], p0["role"]), ("message", "developer"))
+        base0 = item_text(p0)
+        self.assertEqual(p0["id"], "msg_" + hashlib.sha256(base0.encode("utf-8")).hexdigest()[:24])
+        self.assertEqual(p0["content"], [{"type": "input_text", "text": base0}])
+        self.assertEqual((p1["type"], p1["role"]), ("message", "developer"))
+        dev0 = item_text(p1)
+        self.assertIn("<permissions instructions>", dev0)
+        self.assertIn("permission_mode: full", dev0)
+        self.assertIn("# Role: Commander", dev0)
+        self.assertNotIn("Installed presets:", dev0)
+        self.assertEqual((p2["type"], p2["role"]), ("message", "user"))
+        ctx0 = item_text(p2)
+        self.assertIn("<environment_context>", ctx0)
+        self.assertIn("</environment_context>", ctx0)
+        self.assertIn("<workspace_state>empty directory</workspace_state>", ctx0)
+        self.assertIn("<shell>/bin/sh</shell>", ctx0)
+        self.assertIn("<permission_mode>full</permission_mode>", ctx0)
+        self.assertRegex(ctx0, r"<current_date>\d{4}-\d{2}-\d{2}</current_date>")
+        self.assertNotIn("# AGENTS.md instructions", ctx0)
         for idx in (1, 2):
-            self.assertEqual(self.api.requests[idx][2]["instructions"], inst0)
+            self.assertNotIn("instructions", self.api.requests[idx][2])
+            self.assertEqual(self.api.requests[idx][2]["input"][:3], req0["input"][:3])
         setup_events = [
             e for e in self.events("empty_stable")
             if e["type"] == "session_meta" and e["payload"].get("kind") == "setup"
         ]
         self.assertEqual(len(setup_events), 1)
 
-        # B. Populated git repo + AGENTS.md: branch detected, AGENTS.md placed LAST with precedence.
+        # B. Populated git repo + AGENTS.md: branch detected, AGENTS.md placed in user_context with precedence.
         git_root = self.base / "git_repo_case"
         git_root.mkdir()
         subprocess.run(
@@ -87,20 +106,19 @@ class HarnessAlignment(CLI):
         res2 = self.cli("run", "--name", "git_agents", "hello", cwd=git_root)
         self.assertEqual(res2.stdout, "你好！\n")
         req = self.api.requests[0][2]
-        inst = req["instructions"]
-        self.assertIn("<workspace_state>git repository (branch: feat-align)</workspace_state>", inst)
-        self.assertNotIn("Installed presets:", inst)
-        self.assertIn("# Project Conventions (AGENTS.md)", inst)
-        self.assertIn(
-            "Direct system and user instructions, plus conversational restraint above, "
-            "take precedence over AGENTS.md.",
-            inst,
-        )
-        self.assertIn("开始时阅读 docs/architecture.md", inst)
-        self.assertTrue(inst.rstrip().endswith("</INSTRUCTIONS>"), inst[-200:])
-        self.assertLess(inst.index("<environment_context>"), inst.index("# Role: Commander"))
-        self.assertLess(inst.index("# Role: Commander"), inst.index("# Project Conventions (AGENTS.md)"))
-        self.assertEqual(req["input"], [{"role": "user", "content": "hello"}])
+        self.assertNotIn("instructions", req)
+        self.assertEqual(req["input"][0], p0)  # Byte-identical immutable base_instructions across workspaces.
+        dev = item_text(req["input"][1])
+        self.assertIn("# Role: Commander", dev)
+        self.assertNotIn("Installed presets:", dev)
+        uctx = item_text(req["input"][2])
+        self.assertIn("<workspace_state>git repository (branch: feat-align)</workspace_state>", uctx)
+        self.assertIn("# AGENTS.md instructions for ", uctx)
+        self.assertIn("开始时阅读 docs/architecture.md", uctx)
+        self.assertTrue(uctx.rstrip().endswith("</INSTRUCTIONS>"), uctx[-200:])
+        self.assertLess(uctx.index("<environment_context>"), uctx.index("# AGENTS.md instructions"))
+        self.assertIn("take precedence over `AGENTS.md`", base0)
+        self.assertEqual(wire_conv(req), [resp_msg("user", "hello")])
 
     # 2. .kilncode/skills/*.md read-only access + negative controls
     def test_workspace_skill_readonly_access_and_negative_controls(self):
@@ -292,11 +310,16 @@ class HarnessAlignment(CLI):
         self.assertFalse(escape_marker.exists(), "denied parent-dir command must never execute")
         self.assertEqual(len(self.api.requests), 3)
         audit_req = self.api.requests[1][2]
-        self.assertIn("workspace_root", audit_req["instructions"])
-        self.assertIn("outside workspace_root", audit_req["instructions"])
+        self.assertNotIn("instructions", audit_req)
+        self.assertEqual(len(audit_req["input"]), 2)
+        self.assertEqual((audit_req["input"][0]["type"], audit_req["input"][0]["role"]), ("message", "developer"))
+        self.assertTrue(audit_req["input"][0]["id"].startswith("msg_"))
+        audit_sys = item_text(audit_req["input"][0])
+        self.assertIn("workspace_root", audit_sys)
+        self.assertIn("outside workspace_root", audit_sys)
         for forbidden in ("tools", "tool_choice", "parallel_tool_calls", "prompt_cache_key"):
             self.assertNotIn(forbidden, audit_req)
-        audit_payload = json.loads(audit_req["input"][0]["content"])
+        audit_payload = json.loads(wire_user_prompts(audit_req)[0])
         self.assertEqual(audit_payload["workspace_root"], str(self.root))
         self.assertEqual(audit_payload["tool_name"], "shell")
         tr = [e["payload"] for e in self.events("aud_conf") if e["type"] == "tool_result"]
@@ -449,13 +472,11 @@ class HarnessAlignment(CLI):
         self.assertEqual(self.cli("resume", "phased", "next").stdout, "turn2-replayed\n")
         turn2_req = self.api.requests[1][2]
         self.assertEqual(self.context("phased", 2), turn2_req)
-        self.assertEqual(turn2_req["input"], [
-            {"role": "user", "content": "check status"},
-            {"type": "message", "role": "assistant", "phase": "commentary",
-             "content": [{"type": "output_text", "text": commentary_text}]},
-            {"type": "message", "role": "assistant", "phase": "final_answer",
-             "content": [{"type": "output_text", "text": final_text}]},
-            {"role": "user", "content": "next"},
+        self.assertEqual(wire_conv(turn2_req), [
+            resp_msg("user", "check status"),
+            resp_msg("assistant", commentary_text, phase="commentary"),
+            resp_msg("assistant", final_text, phase="final_answer"),
+            resp_msg("user", "next"),
         ])
 
         # B. response.incomplete: max_output_tokens text salvage (positive) vs truncated function_call (negative).
@@ -588,7 +609,7 @@ class HarnessAlignment(CLI):
         self.assertNotIn("rs_null", step3_dump)
         self.assertNotIn("rs_empty", step3_dump)
         self.assertIn(enc_step1, step3_input)
-        self.assertIn({"role": "assistant", "content": "turn1-done"}, step3_input)
+        self.assertIn(resp_msg("assistant", "turn1-done"), step3_input)
 
         # Turn 2 Step 2 (active Turn 2 tool loop): Turn 2 raw rs_t2 kept, Turn 1 raw still dropped,
         # and Turn 1 encrypted rs_2 still preserved.
@@ -708,12 +729,23 @@ class HarnessAlignment(CLI):
         elapsed = time.monotonic() - t0
         buf += w.expect("stmode ›", timeout=3)
 
+        w.exit()
         self.assertLess(elapsed, 2.0, f"expected <2s preemption after Shift+Tab, took {elapsed:.2f}s")
         self.assertNotIn("队列已暂停", buf)
         self.assertIn("已注入补充指令", buf)
         self.assertEqual(len(sse_requests), 2)
+        for req in sse_requests:
+            self.assertNotIn("instructions", req)
+        self.assertEqual(sse_requests[1]["input"][:3], sse_requests[0]["input"][:3])
         self.assertIn("改成白底静态图", json.dumps(sse_requests[1], ensure_ascii=False))
-        self.assertIn("<permission_mode>auto</permission_mode>", sse_requests[1]["instructions"])
+        self.assertIn("permission_mode: auto", wire_dev_texts(sse_requests[1])[-1])
+        self.assertIsNotNone(wire_find_message(sse_requests[1], "user", "<permission_mode>auto</permission_mode>"))
+        st_events = self.events("stmode")
+        self.assertEqual(sum(e["type"] == "session_meta" and e["payload"].get("kind") == "setup" for e in st_events), 1)
+        st_deltas = [e["payload"] for e in st_events if e["type"] == "context_delta"]
+        self.assertEqual({d["role"] for d in st_deltas}, {"developer", "user"})
+        self.assertEqual(self.context("stmode", 1), sse_requests[0])
+        self.assertEqual(self.context("stmode", 2), sse_requests[1])
 
     # 7b. Tool-phase UTF-8 Backspace typeahead correction + neutral skipped tool glyph (no red ×)
     def test_tui_tool_phase_utf8_backspace_typeahead_and_neutral_skipped_icon(self):
@@ -798,6 +830,89 @@ class HarnessAlignment(CLI):
         self.assertNotIn("files.Planning", detail)
         self.assertNotIn("RAW_COT_HIDDEN_IN_DETAIL", detail)
         os.write(w.master, b"\x0f")
+
+    # 8. Codex P2-1 wire parity: /swarm immutable prefix + tail delta, Anthropic cache_control, normalize_history
+    def test_codex_swarm_delta_anthropic_cache_control_and_normalize_history(self):
+        # A. /swarm wave transition keeps input[0..2] byte-identical & appends developer context_delta.
+        self.sequence(
+            answer(call("spawn_unit", {"units": [{"name": "u1", "task": "check", "files": []}]}, "sp1")),
+            answer(text="unit-done"),
+            answer(text="swarm-delta-ok"),
+        )
+        res = self.cli("swarm", "--name", "sw_delta", "delegate work")
+        self.assertEqual(res.stdout, "swarm-delta-ok\n")
+        req1, req2 = self.api.requests[0][2], self.api.requests[2][2]
+        self.assertNotIn("instructions", req1)
+        self.assertNotIn("instructions", req2)
+        self.assertEqual(req2["input"][:3], req1["input"][:3])
+        sw_evs = self.events("sw_delta")
+        self.assertEqual(sum(e["type"] == "session_meta" and e["payload"].get("kind") == "setup" for e in sw_evs), 1)
+        sw_deltas = [e["payload"] for e in sw_evs if e["type"] == "context_delta"]
+        self.assertEqual(len(sw_deltas), 1)
+        self.assertEqual((sw_deltas[0]["role"], sw_deltas[0]["section"]), ("developer", "swarm"))
+        self.assertIn("has completed successfully", sw_deltas[0]["text"])
+        self.assertEqual(req2["input"][-1], resp_msg("developer", sw_deltas[0]["text"]))
+        fco_idx = next(i for i, item in enumerate(req2["input"]) if item.get("type") == "function_call_output")
+        self.assertLess(fco_idx, len(req2["input"]) - 1)
+        self.assertEqual(self.context("sw_delta", 1), req1)
+        self.assertEqual(self.context("sw_delta", 2), req2)
+
+        # B. Anthropic /v1/messages structured system array with cache_control + prepended user_context.
+        ant_root = self.base / "ant_cache_case"
+        ant_root.mkdir()
+        (ant_root / "AGENTS.md").write_text("Anthropic repo convention.\n", encoding="utf-8")
+        self.api.requests.clear()
+        self.sequence(anthropic(text="ant-ok"))
+        res_ant = self.cli("run", "--name", "ant_cache", "--commander", "budget", "ping ant", cwd=ant_root)
+        self.assertEqual(res_ant.stdout, "ant-ok\n")
+        path, _, ant_req = self.api.requests[0]
+        self.assertEqual(path, "/v1/messages")
+        self.assertNotIn("instructions", ant_req)
+        self.assertIsInstance(ant_req["system"], list)
+        self.assertEqual(len(ant_req["system"]), 2)
+        for blk in ant_req["system"]:
+            self.assertEqual(blk["type"], "text")
+            self.assertEqual(blk["cache_control"], {"type": "ephemeral"})
+        self.assertIn("<permissions instructions>", ant_req["system"][1]["text"])
+        self.assertIn("# Role: Commander", ant_req["system"][1]["text"])
+        first_msg = ant_req["messages"][0]
+        self.assertEqual(first_msg["role"], "user")
+        self.assertEqual(len(first_msg["content"]), 2)
+        self.assertIn("<environment_context>", first_msg["content"][0]["text"])
+        self.assertIn("Anthropic repo convention.", first_msg["content"][0]["text"])
+        self.assertEqual(first_msg["content"][1], {"type": "text", "text": "ping ant"})
+        self.assertEqual(json.loads(self.cli("context", "ant_cache", "--step", "1", cwd=ant_root).stdout), ant_req)
+
+        # C. normalize_history splices synthetic "aborted" output at index+1 and strips orphan outputs.
+        self.api.requests.clear()
+        self.sequence(answer(text="initial-ok"))
+        self.assertEqual(self.cli("run", "--name", "norm_hist", "start").stdout, "initial-ok\n")
+        log_path = next(self.home.rglob("norm_hist.jsonl"))
+        rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        model_req = next(r for r in rows if r["type"] == "model_request")
+        base_ev = {k: v for k, v in model_req.items() if k not in ("seq", "parent_seq", "type", "payload")}
+        seq = rows[-1]["seq"]
+        def add(ev_type, payload):
+            nonlocal seq
+            seq += 1
+            rows.append({**base_ev, "seq": seq, "parent_seq": seq - 1, "type": ev_type, "payload": payload})
+        add("assistant_output", {"text": "", "usage": {}, "final": False})
+        add("tool_call", {"call_id": "call_unpaired_a", "name": "read_file", "arguments": {"path": "a.txt"}})
+        add("tool_call", {"call_id": "call_unpaired_b", "name": "read_file", "arguments": {"path": "b.txt"}})
+        add("tool_result", {"call_id": "call_orphan_z", "name": "read_file", "status": "ok", "content": "stale orphan"})
+        add("user_input", {"turn_id": 2, "text": "after crash", "label": "after crash", "swarm": False})
+        add("model_request", model_req["payload"])
+        log_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+        ctx2 = self.context("norm_hist", 2)
+        conv = wire_conv(ctx2)
+        fc_b_idx = next(i for i, item in enumerate(conv) if item.get("call_id") == "call_unpaired_b")
+        self.assertEqual(conv[fc_b_idx + 1], {"type": "function_call_output", "call_id": "call_unpaired_a", "output": "error: aborted"})
+        self.assertEqual(conv[fc_b_idx + 2], {"type": "function_call_output", "call_id": "call_unpaired_b", "output": "error: aborted"})
+        self.assertEqual(conv[fc_b_idx + 3], resp_msg("user", "after crash"))
+        ctx2_dump = json.dumps(ctx2, ensure_ascii=False)
+        self.assertNotIn("call_orphan_z", ctx2_dump)
+        self.assertNotIn("stale orphan", ctx2_dump)
 
 
 if __name__ == "__main__":

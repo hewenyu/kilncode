@@ -114,6 +114,28 @@ std::string abstract(const Json& row) {
     if (type == "compaction") return "Prior: " + one_line(p.value("summary", ""), 2400);
     return {};
 }
+size_t estimate_setup_tokens(const Json& setup, const Json* world_override = nullptr) {
+    if (!setup.is_object() || setup.empty()) return 0;
+    size_t total = 16;
+    if (setup.contains("base_instructions") && setup.at("base_instructions").is_string()) {
+        total += estimate(setup.at("base_instructions").get_ref<const std::string&>());
+        std::string dev;
+        std::string usr;
+        if (world_override && world_override->is_object() && !world_override->empty()) {
+            dev = compose_developer_policy(*world_override);
+            usr = compose_user_context(*world_override);
+        } else {
+            dev = setup.value("developer_policy", std::string{});
+            usr = setup.value("user_context", std::string{});
+        }
+        if (!dev.empty()) total += estimate(dev) + 4;
+        if (!usr.empty()) total += estimate(usr) + 4;
+    } else if (setup.contains("instructions") && setup.at("instructions").is_string()) {
+        total += estimate(setup.at("instructions").get_ref<const std::string&>());
+    }
+    if (setup.contains("tools")) total += estimate(dump(setup.at("tools")));
+    return total;
+}
 } // namespace
 
 void Log::account(const Json& event) {
@@ -121,13 +143,25 @@ void Log::account(const Json& event) {
     const auto& payload = event.at("payload");
     if (type == "session_meta" && payload.value("kind", "") == "setup") {
         setup_ = payload;
-        const auto next = estimate(dump(payload));
+        setup_seq_ = event.at("seq").get<size_t>();
+        if (payload.contains("world_state") && payload.at("world_state").is_object())
+            world_state_ = payload.at("world_state");
+        const auto next = estimate_setup_tokens(setup_);
         if (reported_tokens_ && next > setup_tokens_) reported_tokens_ += next - setup_tokens_;
         setup_tokens_ = next;
         return;
     }
+    if (type == "model_request") {
+        window_has_request_ = true;
+        return;
+    }
     if (type == "compaction") {
         last_anchor_ = event.at("seq").get<size_t>() - 1;
+        window_has_request_ = false;
+        if (payload.contains("world_state") && payload.at("world_state").is_object()) {
+            world_state_ = payload.at("world_state");
+            setup_tokens_ = estimate_setup_tokens(setup_, &world_state_);
+        }
         // Account only for fields compile_request() actually replays to the model.
         size_t total = 0;
         const auto summary = payload.value("summary", std::string{});
@@ -145,6 +179,18 @@ void Log::account(const Json& event) {
         }
         estimated_tokens_ = total;
         reported_tokens_ = 0;
+        return;
+    }
+    if (type == "context_delta") {
+        if (payload.contains("sections") && payload.at("sections").is_object()) {
+            if (!world_state_.is_object()) world_state_ = Json::object();
+            for (const auto& [k, v] : payload.at("sections").items()) {
+                if (v.is_string()) world_state_[k] = v;
+            }
+        }
+        const auto cost = estimate(payload.value("text", std::string{})) + 4;
+        if (reported_tokens_) reported_tokens_ += cost;
+        estimated_tokens_ += cost;
         return;
     }
     if (type == "turn_error" && payload.value("input_rejected", false)) {
@@ -194,12 +240,18 @@ size_t Log::tokens() const {
 size_t Log::clear_context() {
     // A summary-free anchor shares compaction's durable replay and accounting
     // boundary. The setup and all historical request steps remain addressable.
-    append("compaction", {{"trigger", "clear"},
-                          {"through_seq", seq()},
-                          {"input_tokens", tokens()},
-                          {"summary", ""},
-                          {"active_task", ""},
-                          {"notes", pending_mail_}});
+    Json payload = {{"trigger", "clear"},
+                    {"through_seq", seq()},
+                    {"input_tokens", tokens()},
+                    {"summary", ""},
+                    {"active_task", ""},
+                    {"notes", pending_mail_}};
+    if (world_state_.is_object() && !world_state_.empty()) {
+        payload["world_state"] = world_state_;
+        payload["developer_policy"] = compose_developer_policy(world_state_);
+        payload["user_context"] = compose_user_context(world_state_);
+    }
+    append("compaction", std::move(payload));
     return pending_mail_.size();
 }
 
@@ -217,7 +269,10 @@ bool Log::compact(bool manual, bool preparing_request) {
     };
     std::string task;
     std::vector<PendingNote> collected;
-    size_t setup = setup_tokens_ + 16;
+    const size_t next_setup = (world_state_.is_object() && !world_state_.empty())
+                                  ? estimate_setup_tokens(setup_, &world_state_)
+                                  : setup_tokens_;
+    size_t setup = next_setup + 16;
     size_t goal_index = events_.size();
     bool unsent = true, saw_final = false, rejected = false;
     for (size_t i = events_.size(); i-- > 0;) {
@@ -365,14 +420,20 @@ bool Log::compact(bool manual, bool preparing_request) {
     std::string summary;
     for (auto it = facts.rbegin(); it != facts.rend(); ++it)
         summary += "\n" + *it;
-    append("compaction", {{"summary", trim(summary)},
-                          {"active_task", task},
-                          {"goal_completed", goal_completed},
-                          {"notes", notes},
-                          {"from_seq", first},
-                          {"through_seq", seq()},
-                          {"input_tokens", consumed},
-                          {"trigger", manual ? "manual" : "threshold"}});
+    Json payload = {{"summary", trim(summary)},
+                    {"active_task", task},
+                    {"goal_completed", goal_completed},
+                    {"notes", notes},
+                    {"from_seq", first},
+                    {"through_seq", seq()},
+                    {"input_tokens", consumed},
+                    {"trigger", manual ? "manual" : "threshold"}};
+    if (world_state_.is_object() && !world_state_.empty()) {
+        payload["world_state"] = world_state_;
+        payload["developer_policy"] = compose_developer_policy(world_state_);
+        payload["user_context"] = compose_user_context(world_state_);
+    }
+    append("compaction", std::move(payload));
     return true;
 }
 

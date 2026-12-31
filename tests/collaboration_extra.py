@@ -7,7 +7,7 @@ import socket
 import threading
 import time
 
-from support import KEY, answer, call, outputs, profiles
+from support import KEY, answer, call, outputs, profiles, wire_user_prompts
 
 
 class CollaborationExtra:
@@ -15,7 +15,7 @@ class CollaborationExtra:
         done_edit = threading.Event()
 
         def respond(body):
-            who = body["input"][0]["content"]
+            who = wire_user_prompts(body)[0]
             out = outputs(body)
             if not out:
                 if who == "sh_actor":
@@ -176,7 +176,7 @@ class CollaborationExtra:
 
         def respond(body):
             if body["model"] == "auditor":
-                audit_requests.append(json.loads(body["input"][0]["content"]))
+                audit_requests.append(json.loads(wire_user_prompts(body)[0]))
                 return answer(text='{"decision":"reject","reason":"needs review"}')
             out = outputs(body)
             if not out:

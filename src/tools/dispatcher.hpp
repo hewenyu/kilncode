@@ -38,6 +38,7 @@ class ToolDispatcher {
     ToolDispatcher(ToolHost& host, Harness& files, Registry& plugins, WaveScheduler& scheduler);
     Json schemas() const;
     std::string instructions() const;
+    PromptLayers prompt_layers(WaveOutcome wave = WaveOutcome::None) const;
     std::string hooks(const std::string& point, Json data);
     Result dispatch(const Json& call, const Json& table, std::vector<std::string> spawn_ids = {});
     static void validate(const Json& schema, const Json& data, const std::string& at = "arguments",

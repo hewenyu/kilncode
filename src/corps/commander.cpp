@@ -244,7 +244,7 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
         if (!note.empty()) log_->append("context_note", {{"source", "pre_turn"}, {"text", note}});
         // Every call in this response must match the definitions sent in this step.
         const auto schemas = tools_.schemas();
-        log_->setup(tools_.instructions(), schemas);
+        log_->setup_layered(tools_.prompt_layers(outcome_).to_json(), schemas);
         {
             struct CompactGuard {
                 LiveTelemetry& t;

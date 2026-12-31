@@ -4,7 +4,7 @@ import threading
 import unittest
 
 import overview
-from support import CLI, answer, call, profiles
+from support import CLI, answer, call, profiles, wire_conv, wire_user_prompts
 
 
 class OverviewWaves(CLI):
@@ -44,10 +44,10 @@ class OverviewWaves(CLI):
 
         def respond(body):
             if body["model"] == "two":
-                if len(body["input"]) == 1:
+                if len(wire_conv(body)) == 1:
                     return answer(call("spawn_unit", {"units": units}))
                 return answer(text="all done")
-            event = slow if "waiting" in body["input"][0]["content"] else rest
+            event = slow if "waiting" in wire_user_prompts(body)[0] else rest
             event.wait(30)
             return answer(text="done")
 

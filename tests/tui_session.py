@@ -5,7 +5,7 @@ import termios
 import threading
 import unittest
 
-from support import CLI, KEY, Window, answer, call, completed
+from support import CLI, KEY, Window, answer, call, completed, resp_msg, wire_conv
 
 
 class TuiSession(CLI):
@@ -52,15 +52,15 @@ class TuiSession(CLI):
         w.send("请检查日志")
         w.expect("试用成功")
         w.expect("authretry ›")
-        expected = [{"role": "user", "content": "请检查日志"}]
-        self.assertEqual(self.api.requests[1][2]["input"], expected)
-        self.assertEqual(self.context("authretry", 1)["input"], expected)
-        self.assertEqual(self.context("authretry", 2)["input"], expected)
+        expected = [resp_msg("user", "请检查日志")]
+        self.assertEqual(wire_conv(self.api.requests[1][2]), expected)
+        self.assertEqual(wire_conv(self.context("authretry", 1)), expected)
+        self.assertEqual(wire_conv(self.context("authretry", 2)), expected)
         self.assertIn("/provider", hint)
         self.assertEqual(self.api.requests[1][1]["Authorization"], "Bearer mock-replacement")
         w.send("请检查日志")
         w.expect("第二次指令已处理")
-        self.assertEqual(self.api.requests[2][2]["input"].count(expected[0]), 2)
+        self.assertEqual(wire_conv(self.api.requests[2][2]).count(expected[0]), 2)
 
     def test_repeated_rejections_do_not_inflate_context_or_discard_completed_work(self):
         w = self.window("rejects")
@@ -78,8 +78,8 @@ class TuiSession(CLI):
         w.expect("rejects ›")
         w.send("报告结果")
         w.expect("继续成功")
-        payload = self.api.requests[-1][2]["input"]
-        self.assertEqual(payload[0], {"role": "user", "content": "执行命令"})
+        payload = wire_conv(self.api.requests[-1][2])
+        self.assertEqual(payload[0], resp_msg("user", "执行命令"))
         self.assertTrue(any(i.get("type") == "function_call_output" for i in payload))
 
     def test_auth_rejection_is_excluded_after_compaction_and_resume(self):

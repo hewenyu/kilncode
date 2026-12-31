@@ -8,7 +8,7 @@ import threading
 import unittest
 
 import extensions
-from support import BIN, CLI, answer, call, profiles
+from support import BIN, CLI, answer, call, profiles, resp_msg, wire_conv, wire_user_prompts
 
 
 class SessionRoutes(CLI):
@@ -169,13 +169,13 @@ class Sessions(CLI):
         w.send("second task")
         w.expect("second reply")
         w.expect("fresh ›")
-        self.assertEqual(self.api.requests[2][2]["input"], [{"role": "user", "content": "second task"}])
+        self.assertEqual(wire_conv(self.api.requests[2][2]), [resp_msg("user", "second task")])
         self.assertEqual(self.api.requests[2][2]["reasoning"]["effort"], "xhigh")
         w.send("/compact")
         w.expect("已追加压缩")
         w.exit()
         self.cli("resume", "fresh", "last task")
-        sent = json.dumps(self.api.requests[-1][2]["input"])
+        sent = json.dumps(wire_conv(self.api.requests[-1][2]))
         self.assertIn("second reply", sent)
         self.assertNotIn("Prior:", sent)
         self.assertNotIn("first", sent)
@@ -218,7 +218,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
         w.expect("已开始新对话")
         w.send("accepted")
         w.expect("fresh turn")
-        old, new = [str(body["input"]) for _, _, body in self.api.requests]
+        old, new = [str(wire_conv(body)) for _, _, body in self.api.requests]
         self.assertIn("hook-rejected", old)
         self.assertIn("hook-accepted", new)
         self.assertNotIn("rejected", new)
@@ -246,8 +246,9 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
         resumed.send("/context")
         self.assertNotIn("previous conversation", resumed.expect("本次对话尚未发送请求"))
         resumed.send("/context 1")
-        resumed.expect("previous conversation")
+        resumed.expect('"input"')
         resumed.expect("PgDn")
+        self.assertEqual(wire_user_prompts(self.context("mail", 1)), ["previous conversation"])
         resumed.send("next")
         resumed.expect("成功")
         self.assertEqual(len(self.api.requests), 2)
@@ -260,8 +261,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
         self.assertNotIn("待发送", resumed.expect("/show 可查看历史"))
         resumed.send("after delivery")
         resumed.expect("成功")
-        self.assertEqual(self.api.requests[-1][2]["input"],
-                         [{"role": "user", "content": "after delivery"}])
+        self.assertEqual(wire_conv(self.api.requests[-1][2]), [resp_msg("user", "after delivery")])
 
     def test_clear_is_local_and_exact_even_before_setup(self):
         self.config({})
@@ -277,7 +277,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
         other = self.window("plain")
         other.send("clear the warnings")
         other.expect("成功")
-        self.assertEqual(self.api.requests[0][2]["input"][0]["content"], "clear the warnings")
+        self.assertEqual(wire_user_prompts(self.api.requests[0][2])[0], "clear the warnings")
 
     def test_clear_does_not_discard_paused_queue(self):
         w = self.window("queue")
@@ -313,7 +313,7 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
                 w.send("/show")
                 w.expect("session_meta", timeout=2)
                 w.send("/context")
-                w.expect('"instructions"')
+                w.expect('"input"')
                 w.send("/stats")
                 w.expect('"profiles"')
                 self.assertEqual(self.rpc(name)["corps_id"], name)
@@ -351,13 +351,14 @@ print(json.dumps({"action":"inject", "message":"hook-" + task}))
 
     def test_no_room_for_tool_summary_rejects_oversized_request(self):
         self.config({"profiles": {"pair": {"context_limit": 8192}}}, local=True)
+        (self.root / "large").write_text("a" * 16000)
         self.cli("run", "--name", "size", "probe")
         setup = next(e["payload"] for e in self.events("size")
                      if e["type"] == "session_meta" and e["payload"]["kind"] == "setup")
-        text = json.dumps(setup, ensure_ascii=False, separators=(",", ":"))
-        ascii_chars = sum(c.isascii() for c in text)
-        setup_tokens = (ascii_chars + 3) // 4 + len(text) - ascii_chars
-        (self.root / "large").write_text("a" * 16000)
+        est = lambda s: (sum(c.isascii() for c in s) + 3) // 4 + sum(not c.isascii() for c in s)
+        tools_text = json.dumps(setup["tools"], ensure_ascii=False, separators=(",", ":"))
+        setup_tokens = (16 + est(setup["base_instructions"]) + est(setup["developer_policy"]) + 4
+                        + est(setup["user_context"]) + 4 + est(tools_text))
         for left in (1, 32, 48, 49):
             with self.subTest(left=left):
                 # Include the two 16-token margins and the empty notes array.
@@ -803,7 +804,7 @@ print(json.dumps({"action":"block" if row["content"] == "blocked" else "continue
         self.api.respond = lambda _: answer(text="fresh ok")
         w.send("brand new task")
         w.expect("fresh ok")
-        user_msgs = [m["content"] for m in self.api.requests[-1][2]["input"] if m.get("role") == "user"]
+        user_msgs = wire_user_prompts(self.api.requests[-1][2])
         self.assertEqual(user_msgs[-1], "brand new task")
         self.assertNotIn("aborted goal text", user_msgs)
         w.exit()
