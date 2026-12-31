@@ -103,12 +103,14 @@ bool is_dangerous_rg_opt(std::string_view tok, const Harness& files) {
     }
     return false;
 }
-bool has_dangerous_arg(std::string_view cmd_bin, std::string_view rest, const Harness& files) {
+bool has_dangerous_arg(std::string_view cmd_bin, const std::vector<std::string>& words,
+                       size_t start_idx, const Harness& files) {
     const bool is_git = (cmd_bin == "git");
     const bool is_rg = (cmd_bin == "rg");
     const bool is_sort = (cmd_bin == "sort");
     bool after_double_dash = false;
-    for (auto tok : split_ascii_words(rest)) {
+    for (size_t idx = start_idx; idx < words.size(); ++idx) {
+        const std::string_view tok = words[idx];
         if (after_double_dash) {
             if (!validate_shell_path_arg(tok, files)) return true;
             continue;
@@ -144,22 +146,43 @@ bool has_dangerous_arg(std::string_view cmd_bin, std::string_view rest, const Ha
     }
     return false;
 }
-bool safe_prefix(const std::string& command, const std::string& prefix, const Harness& files) {
-    if (prefix.empty() || command.size() > 16384 || !command.starts_with(prefix)) return false;
-    if (command.size() > prefix.size() && prefix.back() != ' ' && command[prefix.size()] != ' ')
-        return false;
-    if (command.find_first_of(";&|$<>\x60\n\r\v\f\\()\t~*?[]'\"{},") != command.npos) return false;
-    if (std::any_of(command.begin(), command.end(),
-                    [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
-        return false;
-    auto sp = command.find(' ');
-    std::string_view cmd_bin = sp == command.npos ? std::string_view(command)
-                                                  : std::string_view(command).substr(0, sp);
+bool safe_segment_matches_prefix(const ShellSegment& seg, const std::string& prefix,
+                                 const Harness& files) {
+    if (prefix.empty() || seg.words.empty()) return false;
+    auto prefix_words = split_ascii_words(prefix);
+    if (prefix_words.empty() || seg.words.size() < prefix_words.size()) return false;
+    if (prefix.back() == ' ' && seg.words.size() == prefix_words.size()) return false;
+    for (size_t i = 0; i < prefix_words.size(); ++i) {
+        if (seg.words[i] != prefix_words[i]) return false;
+    }
+    std::string_view cmd_bin = seg.words[0];
     if (auto slash = cmd_bin.rfind('/'); slash != cmd_bin.npos)
         cmd_bin = cmd_bin.substr(slash + 1);
-    if (command.size() > prefix.size() &&
-        has_dangerous_arg(cmd_bin, std::string_view(command).substr(prefix.size()), files))
+    if (seg.words.size() > prefix_words.size() &&
+        has_dangerous_arg(cmd_bin, seg.words, prefix_words.size(), files))
         return false;
+    return true;
+}
+bool safe_shell_command(const std::string& command, const Json& prefixes, const Harness& files,
+                        std::string_view workspace_root, bool& can_direct_exec) {
+    can_direct_exec = false;
+    if (command.empty() || command.size() > 16384 || !prefixes.is_array() || prefixes.empty())
+        return false;
+    if (classify_shell_danger(command, workspace_root).dangerous) return false;
+    auto segments = parse_safe_word_segments(command, /*allow_single_unquoted_hash=*/true);
+    if (!segments || segments->empty()) return false;
+    for (const auto& seg : *segments) {
+        bool matched = false;
+        for (const auto& prefix : prefixes) {
+            if (prefix.is_string() &&
+                safe_segment_matches_prefix(seg, prefix.get<std::string>(), files)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    can_direct_exec = (segments->size() == 1 && !segments->front().has_quotes);
     return true;
 }
 Json clip_json_value(const Json& value, size_t max_str, size_t& budget, bool& truncated) {
@@ -273,41 +296,67 @@ bool PermissionGate::whitelisted(const std::string& name, const Json& args,
     if (via_shell_prefix) *via_shell_prefix = false;
     if (checked_fingerprint) checked_fingerprint->clear();
     const auto& rules = cfg_.data.at("corps_defaults").at("whitelist");
+    const bool is_shell = (name == "shell");
+    const bool is_apply_patch = (name == "apply_patch");
+    const bool is_search_files = (name == "search_files");
+    const std::string root_str = cfg_.paths.root.string();
+
+    // Never allow forced-approval dangerous shell commands or file-deleting apply_patch from any whitelist.
+    bool shell_banned_wl = false;
+    if (is_shell && args.is_object() && args.contains("command") && args.at("command").is_string()) {
+        const auto& raw_cmd = args.at("command").get_ref<const std::string&>();
+        if (classify_shell_danger(raw_cmd, root_str).force_human_approval) return false;
+        shell_banned_wl = is_banned_shell_whitelist_command(raw_cmd);
+    }
+    if (is_apply_patch) {
+        if (!args.is_object() || !args.contains("patch") || !args.at("patch").is_string())
+            return false;
+        const auto ps = summarize_apply_patch(args.at("patch").get_ref<const std::string&>());
+        if (ps.has_delete || ps.malformed) return false;
+    }
+
     const bool is_plugin = plugins_.find_any(name) != nullptr;
     std::string plugin_fp;
     auto ensure_fp = [&]() -> const std::string& {
         if (is_plugin && plugin_fp.empty()) plugin_fp = plugins_.fingerprint(name);
         return plugin_fp;
     };
-    auto permanent = load_json(policy_dir_ / (corps_id_ + ".whitelist.json"));
-    if (!permanent.empty()) {
-        bool has_tool = false;
-        for (const auto& [k, v] : permanent.items()) {
-            (void)k;
-            if (v.is_object() && v.value("name", std::string{}) == name) {
-                has_tool = true;
-                break;
+    if (!shell_banned_wl) {
+        auto permanent = load_json(policy_dir_ / (corps_id_ + ".whitelist.json"));
+        if (!permanent.empty()) {
+            bool has_tool = false;
+            for (const auto& [k, v] : permanent.items()) {
+                (void)k;
+                if (v.is_object() && v.value("name", std::string{}) == name) {
+                    has_tool = true;
+                    break;
+                }
+            }
+            if (has_tool &&
+                permanent.contains(approvals_.whitelist_hash(name, args, ensure_fp()))) {
+                if (checked_fingerprint && !plugin_fp.empty()) *checked_fingerprint = plugin_fp;
+                return true;
             }
         }
-        if (has_tool &&
-            permanent.contains(approvals_.whitelist_hash(name, args, ensure_fp()))) {
-            if (checked_fingerprint && !plugin_fp.empty()) *checked_fingerprint = plugin_fp;
-            return true;
-        }
     }
-    if (name == "shell") {
+    if (is_shell) {
         if (!args.is_object() || !args.contains("command") || !args.at("command").is_string())
             return false;
         auto command = trim(args.at("command").get<std::string>());
-        for (const auto& prefix : rules.at("shell_prefixes"))
-            if (safe_prefix(command, prefix.get<std::string>(), files_)) {
-                if (via_shell_prefix) *via_shell_prefix = true;
-                return true;
-            }
+        bool can_direct_exec = false;
+        if (safe_shell_command(command, rules.at("shell_prefixes"), files_, root_str,
+                               can_direct_exec)) {
+            if (via_shell_prefix) *via_shell_prefix = can_direct_exec;
+            return true;
+        }
         return false;
     }
+    if (is_apply_patch) return false; // Mutating tool: never auto-whitelist via config tool list.
     if (is_plugin && !plugins_.global(name)) return false;
-    if (!contains(rules.at("allowed_tools"), name)) {
+    const bool allowed_by_tools =
+        contains(rules.at("allowed_tools"), name) ||
+        (is_search_files && contains(rules.at("allowed_tools"), "read_file"));
+    if (!allowed_by_tools) {
         auto* plugin = plugins_.find(name);
         if (!plugin ||
             !plugin->value("harness", Json::object()).value("default_whitelisted", false))
@@ -317,6 +366,27 @@ bool PermissionGate::whitelisted(const std::string& name, const Json& args,
         if (checked_fingerprint && is_plugin) *checked_fingerprint = ensure_fp();
         return true;
     };
+    if (is_search_files) {
+        if (!args.is_object()) return false;
+        std::string raw_path = ".";
+        if (args.contains("path")) {
+            if (!args.at("path").is_string()) return false;
+            auto given = args.at("path").get<std::string>();
+            if (!given.empty()) raw_path = std::move(given);
+        }
+        std::string path;
+        try {
+            path = files_.checked_read_target(Json(raw_path), /*allow_skill_read=*/false)
+                       .generic_string();
+        } catch (const std::exception&) {
+            return false;
+        }
+        for (const auto& item : rules.at("allowed_paths")) {
+            auto glob = normalize_glob(item.get<std::string>());
+            if (match_path_glob(glob, path)) return allow_with_fp();
+        }
+        return false;
+    }
     if (!args.is_object() || !args.contains("path")) return allow_with_fp();
     if (!args.at("path").is_string()) return false;
     std::string path;
@@ -351,6 +421,7 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
         return out;
     }
     const bool is_shell = (name == "shell");
+    const bool is_apply_patch = (name == "apply_patch");
     const auto* plugin = plugins_.find_any(name);
     const bool executable = is_shell || (plugin != nullptr);
     constexpr size_t kShellMaxCommandBytes = 16384;
@@ -372,10 +443,28 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
                                       {"source", "policy"}});
         return {{"allowed", false}, {"reason", reason}};
     }
-    const std::string target_path =
-        args.is_object() && args.contains("path") && args.at("path").is_string()
-            ? clip(args.at("path").get<std::string>(), 1024)
-            : std::string{};
+    DangerVerdict shell_danger;
+    bool shell_banned_wl = false;
+    if (is_shell && args.is_object() && args.contains("command") && args.at("command").is_string()) {
+        const auto& raw_cmd = args.at("command").get_ref<const std::string&>();
+        shell_danger = classify_shell_danger(raw_cmd, cfg_.paths.root.string());
+        shell_banned_wl = is_banned_shell_whitelist_command(raw_cmd);
+    }
+    PatchSummary patch_summary;
+    if (is_apply_patch) {
+        if (args.is_object() && args.contains("patch") && args.at("patch").is_string())
+            patch_summary = summarize_apply_patch(args.at("patch").get_ref<const std::string&>());
+        else
+            patch_summary.malformed = true;
+    }
+    std::string target_path;
+    if (is_apply_patch) {
+        target_path = clip(patch_summary.target_summary, 1024);
+    } else if (args.is_object() && args.contains("path") && args.at("path").is_string()) {
+        target_path = clip(args.at("path").get<std::string>(), 1024);
+    } else if (name == "search_files") {
+        target_path = ".";
+    }
     std::string fingerprint;
     Json request = {{"actor", actor_},
                     {"corps_id", corps_id_},
@@ -385,6 +474,13 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
                     {"target_path", target_path},
                     {"task", clip(task, 4096)}};
     if (clipped.truncated) request["arguments_truncated"] = true;
+    if (is_apply_patch) {
+        if (!patch_summary.targets.empty()) request["patch_targets"] = patch_summary.targets;
+        if (patch_summary.has_delete) request["patch_has_delete"] = true;
+    }
+    if (is_shell && shell_danger.dangerous) {
+        request["danger_warning"] = {{"code", shell_danger.code}, {"reason", shell_danger.reason}};
+    }
     if (plugin) {
         const bool is_local = !plugins_.global(name);
         fingerprint = plugins_.fingerprint(name);
@@ -400,13 +496,25 @@ Json PermissionGate::authorize(const std::string& name, const Json& args, const 
     cfg_.scrub(request);
     const bool args_redacted = (request.at("arguments") != before_scrub);
     if (args_redacted) request["arguments_redacted"] = true;
-    const bool can_whitelist = (!executable || (!clipped.truncated && !args_redacted));
+    const bool can_whitelist =
+        (!executable || (!clipped.truncated && !args_redacted)) &&
+        !(is_shell && (shell_danger.force_human_approval || shell_banned_wl)) &&
+        !(is_apply_patch && (patch_summary.has_delete || patch_summary.malformed));
     request["allow_whitelist"] = can_whitelist;
     try {
         std::string reason;
         bool permitted = false;
         Json usage = Json::object();
-        if (executable && clipped.truncated) {
+        if (is_shell && shell_danger.force_human_approval) {
+            // Deterministic danger gate BEFORE LLM Auditor: never allow model to auto-approve
+            // ForcedRm, DestructiveGit, DestructiveSystem, or excessive wrapper nesting.
+            reason = "[" + shell_danger.code + "] " + shell_danger.reason;
+            log.append("audit_decision", {{"tool_name", name},
+                                          {"decision", "reject"},
+                                          {"reason", reason},
+                                          {"danger_code", shell_danger.code},
+                                          {"source", "policy"}});
+        } else if (executable && clipped.truncated) {
             reason = "arguments truncated; independent review cannot auto-allow executable tool";
             log.append("audit_decision", {{"tool_name", name},
                                           {"decision", "reject"},

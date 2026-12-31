@@ -1,5 +1,7 @@
 #pragma once
 #include "core/types.hpp"
+#include "harness/apply_patch.hpp"
+#include "harness/file_search.hpp"
 #include "harness/files.hpp"
 #include <list>
 #include <memory>
@@ -96,6 +98,10 @@ class Harness {
     Result read(const Json& args, ReadCommit* deferred_commit = nullptr);
     void commit_read(ReadCommit commit);
     Result edit(const Json& args);
+    PatchPreview preview_patch(std::string_view patch_text) const;
+    PatchOutcome apply_patch(std::string_view patch_text,
+                             const std::function<bool(std::string_view)>& path_allowed = {});
+    std::string search_files(const SearchRequest& req) const;
     Result track(const std::string& name, const std::function<Result()>& invoke);
     Result rollback(const std::string& owner, uint64_t turn = 0);
     std::string territory(const std::string& path) const;

@@ -4,6 +4,7 @@
 #include "tui/delivery.hpp"
 #include "tui/screen.hpp"
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <poll.h>
 
@@ -23,6 +24,168 @@ Json member_state(const Json& row, const std::string& status) {
                        "route_source", "profile", "provider", "model", "reasoning_level"})
         state[field] = row.at(field);
     return state;
+}
+
+struct ParsedShell {
+    std::vector<std::vector<std::string>> segments;
+    bool has_pipe = false;
+};
+
+ParsedShell parse_shell_segments(std::string_view cmd) {
+    ParsedShell out;
+    std::vector<std::string> seg;
+    std::string tok;
+    bool in_s = false, in_d = false, esc = false;
+    auto push_tok = [&] {
+        if (!tok.empty()) {
+            seg.push_back(std::move(tok));
+            tok.clear();
+        }
+    };
+    auto push_seg = [&] {
+        push_tok();
+        size_t s = 0;
+        while (s < seg.size()) {
+            auto eq = seg[s].find('=');
+            if (eq == std::string::npos || eq == 0 ||
+                !(std::isalpha(static_cast<unsigned char>(seg[s][0])) || seg[s][0] == '_'))
+                break;
+            bool ok = true;
+            for (size_t k = 0; k < eq; ++k)
+                if (!(std::isalnum(static_cast<unsigned char>(seg[s][k])) || seg[s][k] == '_'))
+                    ok = false;
+            if (!ok) break;
+            ++s;
+        }
+        if (s < seg.size()) {
+            if (s) seg.erase(seg.begin(), seg.begin() + static_cast<std::ptrdiff_t>(s));
+            out.segments.push_back(std::move(seg));
+        }
+        seg.clear();
+    };
+    for (size_t i = 0; i < cmd.size(); ++i) {
+        char c = cmd[i];
+        if (esc) { tok.push_back(c); esc = false; continue; }
+        if (in_s) { if (c == '\'') in_s = false; else tok.push_back(c); continue; }
+        if (in_d) {
+            if (c == '\\') esc = true;
+            else if (c == '"') in_d = false;
+            else tok.push_back(c);
+            continue;
+        }
+        if (c == '\\') { esc = true; continue; }
+        if (c == '\'') { in_s = true; continue; }
+        if (c == '"') { in_d = true; continue; }
+        if (c == ';' || c == '\n') { push_seg(); continue; }
+        if (c == '&' && i + 1 < cmd.size() && cmd[i + 1] == '&') { push_seg(); ++i; continue; }
+        if (c == '|') {
+            if (i + 1 < cmd.size() && cmd[i + 1] == '|') ++i;
+            else out.has_pipe = true;
+            push_seg();
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(c))) { push_tok(); continue; }
+        tok.push_back(c);
+    }
+    push_seg();
+    return out;
+}
+
+std::string_view basename_of(std::string_view tok) {
+    auto slash = tok.rfind('/');
+    return slash == std::string_view::npos ? tok : tok.substr(slash + 1);
+}
+
+bool tokens_match_test_runner(const std::vector<std::string>& toks, size_t off = 0) {
+    if (off >= toks.size()) return false;
+    for (size_t i = off + 1; i < toks.size(); ++i)
+        if (toks[i] == "--help" || toks[i] == "--version" || toks[i] == "--dry-run" ||
+            toks[i] == "--collect-only")
+            return false;
+    const auto bin = basename_of(toks[off]);
+    for (std::string_view direct :
+         {"pytest", "py.test", "ctest", "vitest", "jest", "mocha", "phpunit", "rspec",
+          "nosetests", "tox", "nox", "mypy", "flake8", "eslint", "tsc"})
+        if (bin == direct) return true;
+    if (off + 1 >= toks.size()) return false;
+    const auto& a1 = toks[off + 1];
+    if (bin == "ruff") return a1 == "check";
+    if (bin == "python" || bin == "python3" || bin == "pypy3") {
+        if (a1 == "-m" && off + 2 < toks.size())
+            return toks[off + 2] == "unittest" || toks[off + 2] == "pytest" ||
+                   toks[off + 2] == "py_compile";
+        return a1.starts_with("tests/") && a1.ends_with(".py");
+    }
+    if (bin == "uv" && a1 == "run") return tokens_match_test_runner(toks, off + 2);
+    if (bin == "npx") return tokens_match_test_runner(toks, off + 1);
+    if (bin == "cargo") return a1 == "test" || a1 == "check" || a1 == "clippy";
+    if (bin == "go") return a1 == "test" || a1 == "vet";
+    if (bin == "npm" || bin == "pnpm" || bin == "yarn" || bin == "bun") {
+        if (a1 == "test" || a1 == "check" || a1 == "lint" || a1 == "typecheck") return true;
+        return a1 == "run" && off + 2 < toks.size() &&
+               (toks[off + 2] == "test" || toks[off + 2] == "check" ||
+                toks[off + 2] == "lint" || toks[off + 2] == "typecheck");
+    }
+    if (bin == "make") return a1 == "test" || a1 == "check";
+    if (bin == "node")
+        return a1 == "--test" || a1 == "tools/verify-v1.mjs" || a1 == "npm/test-launcher.mjs";
+    if (bin == "sh" || bin == "bash") return a1 == "tools/ctest.sh";
+    return false;
+}
+
+bool is_test_runner_command(std::string_view cmd, bool* out_piped = nullptr) {
+    auto parsed = parse_shell_segments(cmd);
+    if (out_piped) *out_piped = parsed.has_pipe;
+    return std::any_of(parsed.segments.begin(), parsed.segments.end(),
+                       [](const auto& seg) { return tokens_match_test_runner(seg); });
+}
+
+bool output_shows_test_failure(std::string_view content) {
+    return content.find("FAILED (") != std::string_view::npos ||
+           content.find("FAILURES!") != std::string_view::npos ||
+           content.find("=== FAILURES ===") != std::string_view::npos ||
+           content.find("AssertionError:") != std::string_view::npos ||
+           content.find("\nFAIL\t") != std::string_view::npos;
+}
+
+bool is_readonly_search_diff_command(std::string_view cmd) {
+    auto parsed = parse_shell_segments(cmd);
+    if (parsed.segments.empty()) return false;
+    bool has_search = false;
+    for (const auto& toks : parsed.segments) {
+        if (toks.empty()) return false;
+        for (const auto& t : toks)
+            if (t != "2>&1" && t != "1>&2" && t != "2>/dev/null" &&
+                t.find('>') != std::string::npos)
+                return false;
+        const auto bin = basename_of(toks[0]);
+        if (bin == "rg" || bin == "grep" || bin == "egrep" || bin == "fgrep" || bin == "diff") {
+            has_search = true;
+            continue;
+        }
+        if (bin == "git" && toks.size() >= 2 &&
+            (toks[1] == "grep" ||
+             (toks[1] == "diff" &&
+              std::any_of(toks.begin() + 2, toks.end(), [](const std::string& f) {
+                  return f == "--check" || f == "--quiet" || f == "--exit-code";
+              })))) {
+            has_search = true;
+            continue;
+        }
+        if (parsed.has_pipe && (bin == "head" || bin == "tail" || bin == "wc" || bin == "sort" ||
+                                bin == "uniq" || bin == "cat"))
+            continue;
+        return false;
+    }
+    return has_search;
+}
+
+bool is_exit_code_1(std::string_view content) {
+    return content == "exit 1" || content.starts_with("exit 1\n");
+}
+
+bool is_process_exit_error(std::string_view content) {
+    return content.starts_with("exit ");
 }
 } // namespace
 
@@ -95,7 +258,16 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
     telemetry_.turn_started = Clock::now();
     outcome_ = WaveOutcome::Required;
     opt_.swarm = swarm;
-    std::map<std::string, std::string> blocked;
+    struct BlockedEntry {
+        std::string risk;
+        std::string tool;
+        std::string status;
+        std::set<std::string> paths;
+        bool is_test_runner = false;
+        bool process_exit = false;
+        uint64_t step_response = 0;
+    };
+    std::map<std::string, BlockedEntry> blocked;
     struct PendingWave {
         uint64_t response = 0;
         bool partial = false;
@@ -107,31 +279,109 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
                      const std::string& id, const Json& details) {
         if (!unit_.active()) delivery_.record(name, args, status, details);
         auto path = args.is_object() && args.contains("path") ? dump(args.at("path")) : "";
+        auto raw_path = args.is_object() && args.contains("path") && args.at("path").is_string()
+                            ? args.at("path").get<std::string>()
+                            : std::string{};
+        auto content = details.value("content", std::string{});
         // Only a retry of the same plugin action or shell command resolves its failure.
         // Don't expose arbitrary arguments in the report; point to the failing call in the log.
         bool plugin = plugins_.find(name) != nullptr;
+        std::string cmd;
         std::string key;
         if (name == "shell") {
-            auto cmd = args.is_object() && args.contains("command") && args.at("command").is_string()
-                           ? trim(args.at("command").get<std::string>())
-                           : dump(args);
+            cmd = args.is_object() && args.contains("command") && args.at("command").is_string()
+                      ? trim(args.at("command").get<std::string>())
+                      : dump(args);
             key = "shell " + one_line(cmd, 80) + " [" + sha256(cmd).substr(0, 12) + "]";
+        } else if (name == "apply_patch") {
+            key = "apply_patch " + id;
         } else {
             key = name + " " + (plugin ? dump(args) : path);
         }
-        if (status == "ok")
+        std::set<std::string> patch_paths;
+        if (name == "apply_patch" && details.contains("paths") && details.at("paths").is_array()) {
+            for (const auto& item : details.at("paths"))
+                if (item.is_string()) patch_paths.insert(item.get<std::string>());
+        }
+        if (status == "ok") {
             blocked.erase(key);
-        else if (status != "skipped_by_steering" &&
-                 (plugin || status == "denied" || name == "edit_file" || name == "shell"))
-            blocked[key] = plugin ? name + " (" + id + "): " + status
-                           : name == "shell" ? "shell (" + id + "): " + status + " [" +
-                                                   sha256(args.is_object() && args.contains("command") &&
-                                                                  args.at("command").is_string()
-                                                              ? trim(args.at("command").get<std::string>())
-                                                              : dump(args))
-                                                       .substr(0, 12) +
-                                                   "]"
-                                             : key;
+            if (!unit_.active()) {
+                if (name == "shell") {
+                    bool piped = false;
+                    if (is_test_runner_command(cmd, &piped) &&
+                        (!piped || !output_shows_test_failure(content))) {
+                        for (auto it = blocked.begin(); it != blocked.end();) {
+                            if (it->second.tool == "shell" && it->second.is_test_runner &&
+                                it->second.status == "error")
+                                it = blocked.erase(it);
+                            else
+                                ++it;
+                        }
+                    }
+                } else if (name == "apply_patch") {
+                    for (auto it = blocked.begin(); it != blocked.end();) {
+                        if (it->second.tool == "apply_patch" && it->second.status == "error") {
+                            for (const auto& p : patch_paths) it->second.paths.erase(p);
+                            if (it->second.paths.empty()) {
+                                it = blocked.erase(it);
+                                continue;
+                            }
+                        } else if (it->second.tool == "edit_file" && it->second.status == "error") {
+                            bool matched = false;
+                            for (const auto& p : patch_paths) {
+                                if (it->first == "edit_file " + dump(Json(p))) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            if (matched) {
+                                it = blocked.erase(it);
+                                continue;
+                            }
+                        }
+                        ++it;
+                    }
+                } else if (name == "edit_file" && !raw_path.empty()) {
+                    for (auto it = blocked.begin(); it != blocked.end();) {
+                        if (it->second.tool == "apply_patch" && it->second.status == "error" &&
+                            !it->second.paths.empty()) {
+                            it->second.paths.erase(raw_path);
+                            if (it->second.paths.empty()) {
+                                it = blocked.erase(it);
+                                continue;
+                            }
+                        }
+                        ++it;
+                    }
+                }
+            }
+        } else if (status != "skipped_by_steering" &&
+                   (plugin || status == "denied" || name == "edit_file" ||
+                    name == "apply_patch" || name == "shell")) {
+            const bool readonly_search_exit1 =
+                !unit_.active() && name == "shell" && status == "error" &&
+                is_exit_code_1(content) && is_readonly_search_diff_command(cmd);
+            if (!readonly_search_exit1) {
+                std::string risk =
+                    plugin ? name + " (" + id + "): " + status
+                    : name == "shell"
+                        ? "shell (" + id + "): " + status + " [" + sha256(cmd).substr(0, 12) + "]"
+                    : name == "apply_patch" ? "apply_patch (" + id + "): " + status
+                                            : key;
+                BlockedEntry entry;
+                entry.risk = std::move(risk);
+                entry.tool = name;
+                entry.status = status;
+                entry.paths = std::move(patch_paths);
+                entry.is_test_runner =
+                    !unit_.active() && name == "shell" && is_test_runner_command(cmd);
+                entry.process_exit =
+                    !unit_.active() && name == "shell" && status == "error" &&
+                    is_process_exit_error(content);
+                entry.step_response = response;
+                blocked[key] = std::move(entry);
+            }
+        }
         if (!opt_.swarm || outcome_ == WaveOutcome::Succeeded) return;
         if (name == "spawn_unit") {
             auto report = Json::parse(details.value("content", ""), nullptr, false);
@@ -457,8 +707,17 @@ Json Corps::turn(std::string user, bool swarm, bool continuing, const Json* inbo
             meta_["unfinished"] = false;
             transition(CorpsState::Idle);
             if (interactive_) std::cerr << delivery_.render(cfg_, changes_, cache_rate_);
+            if (!unit_.active() && changes_.empty() && !blocked.empty()) {
+                const bool diagnostic_only =
+                    std::all_of(blocked.begin(), blocked.end(), [&](const auto& kv) {
+                        const auto& b = kv.second;
+                        return b.tool == "shell" && b.status == "error" && b.is_test_runner &&
+                               b.process_exit && b.step_response < response;
+                    });
+                if (diagnostic_only) blocked.clear();
+            }
             Json risks = Json::array();
-            for (auto& [key, risk] : blocked) risks.push_back(risk);
+            for (auto& [key, entry] : blocked) risks.push_back(entry.risk);
             Json turn_result = {{"actor", actor_},     {"ok", blocked.empty()},
                                 {"summary", clip(msg, 4000)}, {"changes", changes_},
                                 {"risks", risks},      {"turn_id", turn_id_},

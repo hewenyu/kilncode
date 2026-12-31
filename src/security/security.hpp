@@ -2,6 +2,7 @@
 #include "core/types.hpp"
 #include "harness/harness.hpp"
 #include "plugin/registry.hpp"
+#include "security/exec_policy.hpp"
 
 namespace kilncode {
 class Log;

@@ -163,15 +163,17 @@ bool ApprovalBroker::decide(const std::string& id, const std::string& decision,
                    request.at("allow_whitelist").get<bool>())
                 : !request.value("arguments_truncated", false);
         if (!allowed_to_whitelist) {
-            const bool truncated = request.contains("arguments_truncated") &&
-                                   request.at("arguments_truncated").is_boolean() &&
-                                   request.at("arguments_truncated").get<bool>();
+            const bool truncated = (request.contains("arguments_truncated") &&
+                                    request.at("arguments_truncated").is_boolean() &&
+                                    request.at("arguments_truncated").get<bool>()) ||
+                                   (request.contains("arguments") &&
+                                    has_truncation_marker(request.at("arguments")));
             const bool redacted = request.contains("arguments_redacted") &&
                                   request.at("arguments_redacted").is_boolean() &&
                                   request.at("arguments_redacted").get<bool>();
-            throw Error(redacted && !truncated
-                            ? "cannot whitelist request with redacted arguments"
-                            : "cannot whitelist request with truncated arguments");
+            if (truncated) throw Error("cannot whitelist request with truncated arguments");
+            if (redacted) throw Error("cannot whitelist request with redacted arguments");
+            throw Error("cannot whitelist policy-restricted request");
         }
         auto file = policy_dir_ / (corps_id_ + ".whitelist.json");
         auto guard = lock_file(policy_dir_ / (corps_id_ + ".policy.lock"), LOCK_EX);

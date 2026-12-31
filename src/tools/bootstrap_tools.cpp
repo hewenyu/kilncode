@@ -8,6 +8,7 @@
 #include "swarm/wave_scheduler.hpp"
 #include <algorithm>
 #include <iostream>
+#include <set>
 
 namespace kilncode {
 namespace {
@@ -124,30 +125,38 @@ Json ToolDispatcher::schemas() const {
         defs.push_back(
             {{"name", name}, {"description", description}, {"parameters", std::move(params)}});
     };
-    auto path = str("Relative path in this workspace");
+    auto path = str("Relative workspace path");
     add("read_file",
-        "List a workspace directory (path=\".\") or read numbered lines of a workspace file "
-        "(including .kilncode/skills/*.md). Defaults to offset=1, limit=200. Required before "
-        "editing an existing file; prefer over shell for directory listings.",
+        "List directory (path=\".\") or read numbered lines (including .kilncode/skills/*.md). "
+        "Default offset=1, limit=200. Read existing files before editing.",
         object({{"path", path}, {"offset", integer(1048576)}, {"limit", integer(2000)}}, {"path"}));
     add("edit_file",
-        "Edit or create a workspace file. Provide old_str for exact single-match replacement with "
-        "new_str; omit old_str to create a new file; set replace_all=true (with empty/omitted "
-        "old_str) to replace an entire previously read file; set delete=true to remove a "
-        "previously read file.",
+        "Edit, create, or delete a file. Set old_str for unique match replacement; omit old_str "
+        "to create; replace_all=true replaces entire read file; delete=true removes read file.",
         object({{"path", path},
-                {"old_str", str("Exact unique text to replace (omit for new file or replace_all)")},
+                {"old_str", str("Exact unique text to replace")},
                 {"new_str", str("Replacement or full file contents")},
                 {"replace_all",
-                 {{"type", "boolean"},
-                  {"description", "Replace entire previously read file (with empty/omitted old_str)"}}},
-                {"delete", {{"type", "boolean"}, {"description", "Delete previously read file"}}}},
+                 {{"type", "boolean"}, {"description", "Replace entire read file"}}},
+                {"delete", {{"type", "boolean"}, {"description", "Delete read file"}}}},
                {"path"}));
+    if (!unit.active() || !unit.restricted) {
+        add("search_files",
+            "Read-only workspace search by regex/text pattern and/or path glob. Omit pattern to "
+            "list matching files.",
+            object({{"pattern", str("Regex or text content pattern")},
+                    {"glob", str("Path glob filter (e.g. *.py, src/**/*.cpp)")},
+                    {"path", str("Relative subdir (default \".\")")},
+                    {"case_insensitive", {{"type", "boolean"}}},
+                    {"max_results", integer(500)}}));
+        add("apply_patch",
+            "Apply an atomic multi-hunk/multi-file Codex patch (*** Begin Patch ... *** End Patch). "
+            "Read existing files before updating/deleting.",
+            object({{"patch", str("Codex patch block")}}, {"patch"}));
+    }
     add("shell",
-        "Run a non-interactive /bin/sh command in the workspace root (cwd). Use for searching "
-        "(rg/grep), builds, tests, git, and commands read_file/edit_file cannot do -- not simple "
-        "directory listings, and do not access parent (..) or outside-workspace paths unless "
-        "explicitly requested.",
+        "Run non-interactive /bin/sh command in workspace cwd for builds, tests, and git. Prefer "
+        "read_file/search_files for listings and search; stay inside cwd.",
         object({{"command", str("Command")},
                 {"timeout_sec", integer(3600)},
                 {"lease",
@@ -165,14 +174,12 @@ Json ToolDispatcher::schemas() const {
             object({{"wait_seconds", integer(30)}}));
     } else {
         add("corps_list",
-            "List local commanders. Set all=true to include other projects. Use next_offset on the "
-            "last entry for the next page.",
+            "List local commanders (all=true across projects; offset=next_offset for next page).",
             object({{"all", {{"type", "boolean"}}}, {"offset", integer(1000000)}}));
         add("corps_inspect", "Read a commander's status, units and recent turns without waking it.",
             object({{"corps_id", str("Commander ID")}, {"limit", integer(20)}}, {"corps_id"}));
         add("corps_send",
-            "Send a collaboration instruction or a note to a commander. Instruction results arrive "
-            "as replies. Wait only if requested.",
+            "Send a note or instruction to a commander (instruction results arrive as replies).",
             object({{"to", str("Target commander ID")},
                     {"content", str("Message")},
                     {"priority", {{"type", "string"}, {"enum", {"normal", "urgent"}}}},
@@ -183,27 +190,24 @@ Json ToolDispatcher::schemas() const {
             "Post a concise team-wide decision, blocker, bug, or territory update.",
             object({{"content", str("Update")}, {"kind", str("Category")}}, {"content"}));
         add("board_read",
-            "Read public redacted swarm boards without waking a commander. Pass target for one "
-            "board. Otherwise list active boards first, newest updates first, across all projects "
-            "if all=true. Pass next_offset as offset for the next page (1-based). Use limit to "
-            "set the maximum recent reports per board (default 10).",
+            "Read redacted swarm boards without waking a commander. Pass target for one board, or "
+            "list boards (all=true across projects, 1-based offset/next_offset, limit default 10).",
             object({{"all", {{"type", "boolean"}}},
-                    {"target", str("Optional board session_id or unique name")},
+                    {"target", str("Board session_id or unique name")},
                     {"limit", integer(20)},
                     {"offset", integer(1000000)}}));
-        auto task = object({{"name", str("Unique unit name")},
-                            {"task", str("Self-contained assignment and expected report")},
-                            {"context", str("Local context only")},
+        auto task = object({{"name", str("Unit name")},
+                            {"task", str("Assignment and expected report")},
+                            {"context", str("Local context")},
                             {"files",
                              {{"type", "array"},
                               {"items", path},
-                              {"description", "Exclusive write paths ([] = read-only; disables "
-                                              "shell; omit for unrestricted)"}}},
+                              {"description", "Exclusive write paths ([] = read-only; no shell)"}}},
                             {"required_tools",
                              {{"type", "array"},
                               {"items", {{"type", "string"}, {"enum", {"read_file", "edit_file", "shell"}}}},
-                              {"description", "Required core tools (declare shell for commands/tests)"}}},
-                            {"preset", str("Installed preset")},
+                              {"description", "Required core tools"}}},
+                            {"preset", str("Preset")},
                             {"max_turns", integer(cfg.unit_turns)},
                             {"timeout_sec", integer(cfg.timeout)}},
                            {"task"});
@@ -212,8 +216,8 @@ Json ToolDispatcher::schemas() const {
         params["properties"]["units"] = {
             {"type", "array"}, {"items", task}, {"maxItems", cfg.slots}, {"minItems", 1}};
         add("spawn_unit",
-            "Spawn a parallel worker wave in this workspace and wait for results. Prefer a units "
-            "array with disjoint files; a single task is also accepted. Uses the selected executor model.",
+            "Spawn a parallel worker wave and wait for results. Prefer units array with disjoint "
+            "files; single task accepted.",
             params);
     }
     for (auto& spec : plugins.schemas()) {
@@ -308,6 +312,16 @@ Result ToolDispatcher::invoke(const std::string& name, const Json& a) {
     auto& files = files_;
     auto& plugins = plugins_;
     if (name == "read_file") return files.read(a);
+    if (name == "search_files") {
+        SearchRequest req;
+        req.pattern = a.value("pattern", std::string{});
+        req.glob = a.value("glob", std::string{});
+        req.path = a.value("path", std::string("."));
+        if (req.path.empty()) req.path = ".";
+        req.case_insensitive = a.value("case_insensitive", false);
+        req.max_results = a.value("max_results", 100);
+        return {files.search_files(req)};
+    }
     if (name == "edit_file") {
         auto path = files.checked(a.at("path"));
         if (unit.active() && unit.restricted &&
@@ -484,6 +498,7 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
         }
         return changed;
     };
+    std::optional<PatchPreview> patch_preview;
     try {
         auto entry = std::find_if(table.begin(), table.end(),
                                   [&](const auto& spec) { return spec.at("name") == name; });
@@ -504,6 +519,24 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
         }
         validate(entry->at("parameters"), args, "arguments", name != "spawn_unit");
         auto note = hooks("pre_tool", data);
+        if (name == "apply_patch") {
+            // Parse and validate target paths before authorization or any file lease.
+            patch_preview = files_.preview_patch(args.at("patch").get<std::string>());
+            const auto& unit = host_.unit();
+            if (unit.active() && unit.restricted) {
+                for (const auto& p : patch_preview->target_paths) {
+                    if (std::find(unit.files.begin(), unit.files.end(), p) == unit.files.end()) {
+                        Result denied{"outside the executor's assigned files: " + p, "denied"};
+                        auto changed = collect_changed();
+                        if (!changed.empty()) {
+                            denied.changed = true;
+                            denied.details["changes"] = std::move(changed);
+                        }
+                        return denied;
+                    }
+                }
+            }
+        }
         Json auth_args = args;
         std::map<std::string, std::string> preset_fingerprints;
         if (name == "spawn_unit") {
@@ -562,10 +595,52 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
         if (gate.contains("fingerprint") && gate.at("fingerprint").is_string())
             expected_fp = gate.at("fingerprint").get<std::string>();
         const bool direct_exec = gate.value("direct_exec", false);
-        auto result = name == "spawn_unit"  ? scheduler_.spawn(args, spawn_ids)
-                      : name == "shell"     ? run_shell(host_, files_, args, direct_exec)
-                      : plugins_.find(name) ? run_plugin(host_, files_, plugins_, name, args, expected_fp)
-                                            : invoke(name, args);
+        auto run_apply_patch = [&]() -> Result {
+            const auto& unit = host_.unit();
+            std::string warnings;
+            if (patch_preview) {
+                for (const auto& p : patch_preview->target_paths) {
+                    auto warning = files_.territory(p);
+                    if (!warning.empty()) {
+                        if (!unit.active()) std::cerr << "  " << printable(warning);
+                        warnings += warning;
+                    }
+                }
+            }
+            std::function<bool(std::string_view)> path_allowed;
+            if (unit.active() && unit.restricted) {
+                path_allowed = [&unit](std::string_view p) {
+                    return std::find(unit.files.begin(), unit.files.end(), p) != unit.files.end();
+                };
+            }
+            // Harness::apply_patch acquires sorted unique file leases + journal.lock
+            // internally and invokes mutation(row) for every committed journal record.
+            auto outcome = files_.apply_patch(args.at("patch").get<std::string>(), path_allowed);
+            Result res{warnings + outcome.summary, "ok", !outcome.changes.empty()};
+            Json files_json = Json::array();
+            Json paths_json = Json::array();
+            std::set<std::string> seen_paths;
+            for (const auto& f : outcome.files) {
+                Json item = {{"op", std::string(1, f.op)},
+                             {"path", f.path},
+                             {"added", f.added},
+                             {"removed", f.removed}};
+                if (!f.moved_from.empty()) item["moved_from"] = f.moved_from;
+                files_json.push_back(std::move(item));
+                if (seen_paths.insert(f.path).second) paths_json.push_back(f.path);
+                if (!f.moved_from.empty() && seen_paths.insert(f.moved_from).second)
+                    paths_json.push_back(f.moved_from);
+            }
+            res.details["files"] = std::move(files_json);
+            res.details["paths"] = std::move(paths_json);
+            return res;
+        };
+        auto result = name == "spawn_unit"    ? scheduler_.spawn(args, spawn_ids)
+                      : name == "shell"       ? run_shell(host_, files_, args, direct_exec)
+                      : name == "apply_patch" ? run_apply_patch()
+                      : name == "search_files" ? invoke(name, args)
+                      : plugins_.find(name)   ? run_plugin(host_, files_, plugins_, name, args, expected_fp)
+                                              : invoke(name, args);
         auto changed = collect_changed();
         if (!changed.empty()) {
             data["changes"] = changed;
@@ -612,6 +687,8 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
         throw;
     } catch (const std::exception& e) {
         Result err{clip(host_.settings().clean(e.what())), "error"};
+        if (patch_preview && !patch_preview->target_paths.empty())
+            err.details["paths"] = patch_preview->target_paths;
         auto changed = collect_changed();
         if (!changed.empty()) {
             err.changed = true;

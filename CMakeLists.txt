@@ -119,10 +119,11 @@ add_executable(kilncode
     src/protocol/auth.cpp src/protocol/adapters.cpp src/protocol/responses_decoder.cpp src/protocol/adapters_request.cpp
     src/protocol/discovery.cpp src/protocol/http_sse_client.cpp src/protocol/retry_policy.cpp
     src/harness/files.cpp src/harness/file_harness.cpp src/harness/file_scanner.cpp src/harness/shell_runner.cpp
+    src/harness/apply_patch.cpp src/harness/file_search.cpp
     src/ops/history.cpp src/ops/forge.cpp
     src/corps/commander.cpp src/corps/tool_batch.cpp src/corps/turn_steering.cpp src/corps/session_lifecycle.cpp src/corps/control.cpp src/corps/setup_wizard.cpp src/corps/setup_helpers.cpp
     src/corps/worker_entry.cpp src/corps/blackboard.cpp
-    src/security/approval_broker.cpp src/security/permission_gate.cpp
+    src/security/approval_broker.cpp src/security/permission_gate.cpp src/security/exec_policy.cpp
     src/swarm/wave_scheduler.cpp src/swarm/wave_process.cpp
     src/swarm/swarm_board.cpp src/swarm/swarm_board_store.cpp src/swarm/swarm_board_cli.cpp
     src/plugin/registry.cpp src/tools/bootstrap_tools.cpp src/tools/prompt_builder.cpp
