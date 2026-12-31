@@ -162,7 +162,7 @@ void merge_config(Json& data, const Json& layer, bool untrusted_local,
 } // namespace
 
 Settings::Settings(Paths p, std::string cli_permission, bool global_only)
-    : paths(std::move(p)), data(Json::parse(assets::defaults)) {
+    : paths(std::move(p)), data(Json::parse(assets::defaults())) {
     const fs::path global_cfg_path = paths.home / "config.yaml";
     const fs::path local_cfg_path = paths.root / ".kilncode/config.yaml";
     auto layer = load_yaml(global_cfg_path, !global_only);

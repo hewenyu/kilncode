@@ -26,8 +26,11 @@ void reply(httplib::Response& res, Json data, int status) {
 bool constant_time_eq(std::string_view a, std::string_view b) {
     if (a.size() != b.size() || a.empty()) return false;
     volatile unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i)
-        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char acc = diff;
+        diff = static_cast<unsigned char>(
+            acc | (static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i])));
+    }
     return diff == 0;
 }
 
@@ -339,13 +342,13 @@ int web(Settings cfg, Options options, const fs::path& program) {
         return httplib::Server::HandlerResponse::Unhandled;
     });
     server.Get("/", [](const Req&, Res& res) {
-        res.set_content(assets::html, "text/html; charset=utf-8");
+        res.set_content(assets::html(), "text/html; charset=utf-8");
     });
     server.Get("/app.js", [](const Req&, Res& res) {
-        res.set_content(assets::js, "text/javascript; charset=utf-8");
+        res.set_content(assets::js(), "text/javascript; charset=utf-8");
     });
     server.Get("/style.css", [](const Req&, Res& res) {
-        res.set_content(assets::css, "text/css; charset=utf-8");
+        res.set_content(assets::css(), "text/css; charset=utf-8");
     });
     auto scrubbed_reply = [&](Res& res, Json data, int status = 200) {
         cfg.scrub(data);
