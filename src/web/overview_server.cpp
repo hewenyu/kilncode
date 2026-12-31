@@ -504,13 +504,13 @@ int web_overview(Settings cfg, Options options) {
     });
 
     server.Get("/", [](const Req&, Res& res) {
-        res.set_content(assets::overview_html, "text/html; charset=utf-8");
+        res.set_content(assets::overview_html(), "text/html; charset=utf-8");
     });
     server.Get("/overview.css", [](const Req&, Res& res) {
-        res.set_content(assets::overview_css, "text/css; charset=utf-8");
+        res.set_content(assets::overview_css(), "text/css; charset=utf-8");
     });
     server.Get("/overview.js", [](const Req&, Res& res) {
-        res.set_content(assets::overview_js, "text/javascript; charset=utf-8");
+        res.set_content(assets::overview_js(), "text/javascript; charset=utf-8");
     });
     server.Get("/api/overview", [&](const Req&, Res& res) {
         try {

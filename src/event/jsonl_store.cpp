@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <limits>
 #include <sys/file.h>
 #include <sys/stat.h>
 
@@ -718,7 +719,8 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
     std::set<std::string> assigned;
     // Keep the original request replayable. A later rejection only affects
     // projections after the corresponding turn_error.
-    std::optional<size_t> goal;
+    constexpr size_t kNoGoal = std::numeric_limits<size_t>::max();
+    size_t goal = kNoGoal;
     size_t last_user_input_idx = start;
     size_t prev_user_input_idx = start;
     bool active_user_input = false;
@@ -760,14 +762,14 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
             for (const auto& note : p.value("notes", Json::array()))
                 req.items.push_back({{"type", "user"}, {"text", note}});
         } else if (type == "turn_error" && p.value("input_rejected", false)) {
-            if (goal && *goal < req.items.size())
-                req.items.erase(req.items.begin() + static_cast<std::ptrdiff_t>(*goal));
-            goal.reset();
+            if (goal != kNoGoal && goal < req.items.size())
+                req.items.erase(req.items.begin() + static_cast<std::ptrdiff_t>(goal));
+            goal = kNoGoal;
         } else if (type == "user_input" || type == "context_note") {
             static constexpr std::string_view kUserSteeringPrefix =
                 "[用户中途纠偏指令 — 最高优先级，立即据此调整方案，勿视为被动数据]\n";
             if (type == "user_input")
-                goal = ids.empty() ? std::optional<size_t>(req.items.size()) : std::nullopt;
+                goal = ids.empty() ? req.items.size() : kNoGoal;
             Json note_text = p.at("text");
             if (type == "context_note" && p.value("source", "") == "user_steering") {
                 note_text = std::string(kUserSteeringPrefix) + p.at("text").get<std::string>();
@@ -790,7 +792,7 @@ static Json project_request(const Json& events, size_t index, size_t start, cons
                     deferred_notes.push_back(std::move(delta));
             }
         } else if (type == "assistant_output") {
-            goal.reset();
+            goal = kNoGoal;
             if (!deferred_notes.empty()) {
                 for (auto& note : deferred_notes)
                     req.items.push_back(std::move(note));

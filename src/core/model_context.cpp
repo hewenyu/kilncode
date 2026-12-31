@@ -32,7 +32,7 @@ std::string encode_snapshot_key(std::string_view model) {
             out += "\\\\";
             break;
         case ')':
-            // Matches CMakeLists.txt raw-string escaping of config/model-context.json.
+            // Matches cmake/generate_assets.cmake raw-string escaping of config/model-context.json.
             out += "\\u0029";
             break;
         case '\b':
@@ -155,7 +155,7 @@ bool parse_pair(std::string_view body, size_t pos, ContextHint& out) {
 }
 
 ContextHint fallback_lookup(const std::string& model) {
-    static const auto snapshot = Json::parse(assets::model_context);
+    static const auto snapshot = Json::parse(assets::model_context());
     const auto& models = snapshot.at("models");
     auto it = models.find(model);
     if (it == models.end()) return {};
@@ -165,7 +165,7 @@ ContextHint fallback_lookup(const std::string& model) {
 } // namespace
 
 ContextHint public_context(const std::string& model) {
-    static const auto rows = model_index(canonical_models_slice(assets::model_context));
+    static const auto rows = model_index(canonical_models_slice(assets::model_context()));
     if (rows.empty()) return fallback_lookup(model);
 
     const auto needle = encode_snapshot_key(model);

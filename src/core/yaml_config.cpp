@@ -65,7 +65,9 @@ void emit(std::string& text, const Json& data, const std::string& indent) {
             text += "\n";
             emit(text, value, indent + "  ");
         } else {
-            text += " " + dump(value) + "\n";
+            text.push_back(' ');
+            text += dump(value);
+            text.push_back('\n');
         }
         if (text.size() > json_file_limit) throw Error("configuration size limit exceeded");
     }

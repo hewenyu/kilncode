@@ -42,9 +42,16 @@ void Corps::sync_board() {
     std::string digest;
     for (auto i = rows.rbegin(); i != rows.rend() && digest.size() < 7600; ++i) {
         if (i->value("actor", "") == opt_.id) continue;
-        digest = "@" + cfg_.clean(i->value("actor", "")) + " [" +
-                 cfg_.clean(i->value("kind", "")) + "] " +
-                 one_line(cfg_.clean(i->value("content", "")), 500) + "\n" + digest;
+        std::string line;
+        line.push_back('@');
+        line += cfg_.clean(i->value("actor", ""));
+        line += " [";
+        line += cfg_.clean(i->value("kind", ""));
+        line += "] ";
+        line += one_line(cfg_.clean(i->value("content", "")), 500);
+        line.push_back('\n');
+        line += digest;
+        digest = std::move(line);
     }
     if (!digest.empty())
         log_->append("context_note",

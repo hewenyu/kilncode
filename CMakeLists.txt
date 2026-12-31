@@ -129,25 +129,13 @@ add_executable(kilncode
     src/plugin/registry.cpp src/tools/bootstrap_tools.cpp src/tools/prompt_builder.cpp
     src/tui/terminal.cpp src/tui/terminal_input.cpp src/tui/terminal_frame.cpp
     src/tui/screen.cpp src/tui/markdown.cpp src/tui/activity.cpp src/tui/dock.cpp src/tui/app_ui.cpp
-    src/web/server.cpp src/web/overview_server.cpp)
+    src/web/server.cpp src/web/overview_server.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/assets.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    cmake/generate_assets.cmake
     config/defaults.json config/model-context.json ui/index.html ui/style.css ui/app.js
     ui/overview.html ui/overview.css ui/overview_cards.css ui/overview_render.js ui/overview.js)
-file(READ config/defaults.json KILN_DEFAULTS)
-file(READ config/model-context.json KILN_MODEL_CONTEXT)
-# Keep arbitrary public IDs from terminating the C++ raw string.
-string(REPLACE ")" "\\u0029" KILN_MODEL_CONTEXT "${KILN_MODEL_CONTEXT}")
-file(READ ui/index.html KILN_HTML)
-file(READ ui/style.css KILN_CSS)
-file(READ ui/app.js KILN_JS)
-file(READ ui/overview.html KILN_OVERVIEW_HTML)
-file(READ ui/overview.css KILN_OVERVIEW_CSS_BASE)
-file(READ ui/overview_cards.css KILN_OVERVIEW_CSS_CARDS)
-set(KILN_OVERVIEW_CSS "${KILN_OVERVIEW_CSS_BASE}\n${KILN_OVERVIEW_CSS_CARDS}")
-file(READ ui/overview_render.js KILN_OVERVIEW_JS_RENDER)
-file(READ ui/overview.js KILN_OVERVIEW_JS_MAIN)
-set(KILN_OVERVIEW_JS "${KILN_OVERVIEW_JS_RENDER}\n${KILN_OVERVIEW_JS_MAIN}")
-configure_file(src/core/assets.hpp.in generated/assets.hpp @ONLY)
+include(cmake/generate_assets.cmake)
 target_compile_features(kilncode PRIVATE cxx_std_20)
 target_compile_definitions(kilncode PRIVATE KILNCODE_VERSION="${KILNCODE_VERSION}")
 target_include_directories(kilncode PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
