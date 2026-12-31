@@ -71,8 +71,10 @@ class Corps : public WaveHost, public ToolHost {
     bool is_parallel_read_only_call(const Json& call, const Json& schemas) const;
     Result invoke_parallel_read_only(const std::string& name, const Json& args,
                                      Harness::ReadCommit& read_commit);
+    ParallelToolExecResult run_parallel_read_only(const std::string& name, const Json& args);
     void execute_tool_calls(const Json& calls, const Json& schemas, const ModelProfile& used,
-                            bool batch, const ToolTrackFn& track);
+                            bool batch, const ToolTrackFn& track,
+                            ReadPrefetchMap* prefetch = nullptr);
     void record_step_metrics(Json& out_payload, int64_t attempt_wall_start_ms);
     void render_interrupted_delivery(const std::string& status_label) const;
 

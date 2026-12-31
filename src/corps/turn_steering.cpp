@@ -54,11 +54,16 @@ void Corps::skip_remaining_calls_for_steering(
         const auto& args = item.at("arguments");
         std::string target;
         if (!unit_.active()) {
-            for (auto field : {"path", "command", "to", "corps_id"}) {
-                if (args.contains(field) && args.at(field).is_string()) {
+            for (auto field : {"pattern", "glob", "path", "command", "cmd", "to", "corps_id"}) {
+                if (args.contains(field) && args.at(field).is_string() &&
+                    !args.at(field).get_ref<const std::string&>().empty()) {
                     target = cfg_.clean(args.at(field).get<std::string>());
                     break;
                 }
+            }
+            if (target.empty() && args.contains("session_id") &&
+                args.at("session_id").is_number_integer()) {
+                target = "#" + std::to_string(args.at("session_id").get<int64_t>());
             }
         }
         Json details = {
@@ -106,6 +111,7 @@ void Corps::render_interrupted_delivery(const std::string& status_label) const {
 }
 
 void Corps::halt(const std::string& reason) {
+    tools_.terminate_pty_sessions(/*graceful=*/true);
     close_pending(actor_);
     approvals_.clear_console();
     meta_["last_error"] = reason;

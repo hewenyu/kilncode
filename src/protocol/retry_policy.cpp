@@ -60,7 +60,8 @@ Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json
                     const Pump& pump, const TextSink& delta,
                     const std::function<void(const Json&)>& on_retry,
                     const ProgressSink& progress,
-                    const std::function<bool()>& should_preempt) {
+                    const std::function<bool()>& should_preempt,
+                    const ToolCallDoneSink& on_tool_call_done) {
     std::optional<TransportOptions> io;
     int delay = std::min(cfg.base_delay, cfg.max_delay);
     for (int attempt = 1;; ++attempt) {
@@ -94,7 +95,7 @@ Json exchange_model(const Settings& cfg, const ModelProfile& profile, const Json
         try {
             // Discovery uses the same retry budget. Reuse a resolved endpoint for later POSTs.
             if (!io) io = wire_transport(cfg, profile, pump);
-            auto reply = complete(*io, body, stream, progress, should_preempt);
+            auto reply = complete(*io, body, stream, progress, should_preempt, on_tool_call_done);
             cfg.scrub(reply);
             if (!pending.empty()) delta(pending);
             return reply;

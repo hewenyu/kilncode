@@ -2,6 +2,7 @@
 
 #include "core/common.hpp"
 #include "core/telemetry.hpp"
+#include "tui/markdown.hpp"
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -17,10 +18,30 @@ struct TerminalSize {
     TerminalSize();
 };
 
+struct PendingPreviewItem {
+    std::string text;
+    bool steer = false;
+    bool operator==(const PendingPreviewItem&) const = default;
+};
+
+struct ToolComposerState {
+    std::string draft;
+    bool has_draft = false;
+    bool queue_paused = false;
+    std::vector<PendingPreviewItem> pending;
+    bool operator==(const ToolComposerState&) const = default;
+};
+
 int cells(std::string_view s);
 size_t fit(std::string_view s, int columns);
 std::string line(std::string_view s, int columns);
 bool light_background();
+
+// Codex-style PendingInputPreview: separates immediate Steer (Enter) vs queued FollowUp (Tab)
+// with up to 3 wrapped lines per item ("  ↳ " prefix, "    …" overflow).
+void append_pending_preview_rows(std::vector<std::string>& rows,
+                                 const std::vector<PendingPreviewItem>& items, bool queue_paused,
+                                 int cols, int max_rows);
 
 // Only one foreground commander owns the TTY. Ordinary command output goes
 // into a bounded, reflowable transcript. Control sequences use display().
@@ -31,12 +52,17 @@ class SessionScreen final : private std::streambuf {
         int_type overflow(int_type ch) override;
         std::streamsize xsputn(const char* data, std::streamsize count) override;
     };
+    struct ProgressPanel {
+        std::vector<std::string> rows;
+        int row = 0, col = 0, band = 0, offset = 0;
+    };
     const Json& meta_;
     std::ostream tty_;
     std::streambuf *out_ = nullptr, *err_ = nullptr;
     ErrBuf err_buf_{this};
-    std::deque<std::string> history_;
-    std::vector<std::string> wrapped_, painted_;
+    std::deque<MarkdownLine> history_;
+    std::vector<MarkdownLine> wrapped_;
+    std::vector<std::string> painted_;
     size_t bytes_ = 0, pending_ = 0, report_ = std::string::npos;
     int first_row_ = 0;
     std::string partial_, notice_, approval_line_;
@@ -44,6 +70,7 @@ class SessionScreen final : private std::streambuf {
     int columns_ = 0, height_ = 0, offset_ = 0, page_ = 0;
     bool color_, light_, overlay_ = false, dirty_ = false, editing_ = false;
     bool pulse_dirty_ = false, partial_from_err_ = false;
+    MarkdownRenderer md_;
     using Clock = std::chrono::steady_clock;
     Clock::time_point next_{};
     int phase_ = 0;
@@ -53,20 +80,23 @@ class SessionScreen final : private std::streambuf {
     std::string reasoning_summary_;
     std::int64_t reasoning_tokens_ = 0;
     std::deque<std::string> saved_typeahead_;
-    int read_count_ = 0;
+    int read_count_ = 0, search_count_ = 0;
     int64_t read_ms_ = 0;
+    std::vector<std::string> explore_seen_;
+    ToolComposerState tool_composer_;
     std::deque<std::string> events_;
     bool details_ = false, approval_paste_ = false;
     int detail_top_ = 0, detail_max_ = 0;
     int dock_focus_ = -1;
     std::function<TelemetrySnapshot()> telemetry_;
     std::vector<std::string> detail_rows(int cols) const;
-    std::vector<std::string> progress(const TerminalSize& size) const;
+    ProgressPanel progress(const TerminalSize& size) const;
     struct sigaction tstp_{}, cont_{};
 
     int_type overflow(int_type ch) override;
     std::streamsize xsputn(const char* data, std::streamsize count) override;
     std::streamsize write_stream(const char* data, std::streamsize count, bool is_err);
+    void push_history(MarkdownLine entry);
     void flush_partial_line();
     void refresh_impl(bool force, bool mark_editing_pulse);
     void wrap(int cols);
@@ -99,6 +129,10 @@ class SessionScreen final : private std::streambuf {
     void mark_pulse_dirty() { pulse_dirty_ = true; }
     bool pulse_dirty() const { return pulse_dirty_; }
     void clear_pulse_dirty() { pulse_dirty_ = false; }
+    void append_assistant(std::string_view text);
+    void finish_assistant();
+    void retract_assistant();
+    void set_tool_composer(ToolComposerState state);
     void discard_partial();
     void overlay(bool active);
     void open_approval_pane(const std::vector<std::string>& card_rows);

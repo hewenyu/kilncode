@@ -2,12 +2,15 @@
 #include "core/types.hpp"
 #include "harness/files.hpp"
 #include "tools/prompt_builder.hpp"
+#include <map>
+#include <memory>
 
 namespace kilncode {
 class Log;
 class Registry;
 class Harness;
 class WaveScheduler;
+class PtyExecManager;
 
 struct ToolHost {
     virtual ~ToolHost() = default;
@@ -30,12 +33,18 @@ class ToolDispatcher {
     Harness& files_;
     Registry& plugins_;
     WaveScheduler& scheduler_;
+    std::unique_ptr<PtyExecManager> pty_;
+    std::map<int, std::string> authorized_pty_sessions_;
     WorkspaceEnvSnapshot env_;
     uint64_t unit_mail_ = 0;
     Result invoke(const std::string& name, const Json& args);
 
   public:
     ToolDispatcher(ToolHost& host, Harness& files, Registry& plugins, WaveScheduler& scheduler);
+    ~ToolDispatcher();
+    ToolDispatcher(const ToolDispatcher&) = delete;
+    ToolDispatcher& operator=(const ToolDispatcher&) = delete;
+    void terminate_pty_sessions(bool graceful = true);
     Json schemas() const;
     std::string instructions() const;
     PromptLayers prompt_layers(WaveOutcome wave = WaveOutcome::None) const;

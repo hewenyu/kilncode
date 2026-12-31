@@ -116,7 +116,8 @@ bool light_background() {
 }
 
 SessionScreen::SessionScreen(const Json& meta, bool interactive)
-    : meta_(meta), tty_(std::cerr.rdbuf()), color_(!std::getenv("NO_COLOR")), light_(light_background()) {
+    : meta_(meta), tty_(std::cerr.rdbuf()), color_(!std::getenv("NO_COLOR")),
+      light_(light_background()), md_(color_, light_) {
     const auto term = std::getenv("TERM");
     if (!interactive || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) || !isatty(STDERR_FILENO) ||
         (term && std::string_view(term) == "dumb")) return;
@@ -302,17 +303,39 @@ void SessionScreen::open_approval_pane(const std::vector<std::string>& card_rows
     const TerminalSize size;
     const int w = size.width, h = size.height, cols = size.cols;
     wrap(cols);
+    std::vector<std::string> live;
+    for (const auto& ml : md_.preview_lines(cols)) {
+        auto clean_ml = ml.styled ? strip_ansi(ml.text) : ml.text;
+        for (std::string_view rest(clean_ml); !rest.empty();) {
+            auto n = fit(rest, cols);
+            if (!n) break;
+            live.emplace_back(rest.substr(0, n));
+            rest.remove_prefix(n);
+        }
+    }
     auto tail = plain(partial_);
-    std::vector<std::string_view> live;
     for (std::string_view rest(tail); !rest.empty();) {
         auto n = fit(rest, cols);
         if (!n) break;
-        live.push_back(rest.substr(0, n));
+        live.emplace_back(rest.substr(0, n));
         rest.remove_prefix(n);
     }
     const int total = int(wrapped_.size() + live.size());
     const auto edge = style(66, 66), accent = style(215, 166, true), muted = style(247, 240);
     const std::string reset = color_ ? "\033[0m" : "";
+    auto card_style = [&](std::string_view r, bool last) -> std::string {
+        if (!color_) return {};
+        if (last) return accent;
+        if (r.starts_with("  + ")) return light_ ? "\033[38;5;22;48;5;194m" : "\033[38;5;157;48;5;22m";
+        if (r.starts_with("  - ")) return light_ ? "\033[38;5;124;48;5;224m" : "\033[38;5;217;48;5;52m";
+        if (r.starts_with("  [删除文件]") || r.starts_with("  [包含删除文件]"))
+            return style(210, 124, true);
+        if (r.starts_with("  [新增文件]") || r.starts_with("  [修改文件]") ||
+            r.starts_with("  [移动至]") || r.starts_with("  [整文件替换]"))
+            return style(80, 30, true);
+        if (r.starts_with("  ⋮ ") || r.starts_with("  … ")) return muted;
+        return {};
+    };
 
     // If the approval card itself exceeds viewport height (e.g. a multi-KB shell command),
     // stream every card line sequentially so no executable argument is ever hidden.
@@ -323,7 +346,7 @@ void SessionScreen::open_approval_pane(const std::vector<std::string>& card_rows
         out += edge + "── " + accent + title + reset + edge + " " + rule(gap) + reset + "\n";
         for (size_t i = 0; i < card_rows.size(); ++i) {
             bool last = (i + 1 == card_rows.size());
-            out += (last ? accent : "") + card_rows[i] + reset + (last ? "" : "\n");
+            out += card_style(card_rows[i], last) + card_rows[i] + reset + (last ? "" : "\n");
         }
         out += "\033[?25h";
         tty_ << out << std::flush;
@@ -339,8 +362,13 @@ void SessionScreen::open_approval_pane(const std::vector<std::string>& card_rows
     const int start = std::max(0, total - context_h);
     for (int i = 0; i < context_h && y < h - 1; ++i, ++y) {
         const int idx = start + i;
-        std::string text = idx < int(wrapped_.size()) ? wrapped_[size_t(idx)]
-                                                      : std::string(live[size_t(idx - int(wrapped_.size()))]);
+        std::string text;
+        if (idx < int(wrapped_.size())) {
+            const auto& entry = wrapped_[size_t(idx)];
+            text = entry.styled ? strip_ansi(entry.text) : entry.text;
+        } else {
+            text = live[size_t(idx - int(wrapped_.size()))];
+        }
         out += "\033[" + std::to_string(y + 1) + ";1H" + muted + line(text, w - 1) + reset + "\033[K";
     }
     if (y < h - 1) {
@@ -353,7 +381,8 @@ void SessionScreen::open_approval_pane(const std::vector<std::string>& card_rows
     for (size_t i = 0; i < card_rows.size() && y < h; ++i, ++y) {
         bool last = (i + 1 == card_rows.size());
         auto rendered = line(card_rows[i], w - 1);
-        out += "\033[" + std::to_string(y + 1) + ";1H" + (last ? accent : "") + rendered + reset + "\033[K";
+        out += "\033[" + std::to_string(y + 1) + ";1H" + card_style(card_rows[i], last) +
+               rendered + reset + "\033[K";
         if (last) {
             out += "\033[" + std::to_string(y + 1) + ";" +
                    std::to_string(std::clamp(cells(rendered) + 1, 1, w)) + "H";
@@ -372,6 +401,10 @@ void SessionScreen::clear(const std::string& notice) {
     reasoning_tokens_ = 0;
     pulse_dirty_ = false;
     partial_from_err_ = false;
+    md_.reset();
+    tool_composer_ = {};
+    read_count_ = search_count_ = 0;
+    explore_seen_.clear();
     detail_top_ = 0;
     dock_focus_ = -1;
     report_ = std::string::npos;
@@ -455,21 +488,51 @@ std::streamsize SessionScreen::ErrBuf::xsputn(const char* data, std::streamsize 
     return owner->write_stream(data, count, true);
 }
 
-void SessionScreen::flush_partial_line() {
-    if (partial_.empty()) return;
+void SessionScreen::push_history(MarkdownLine entry) {
     constexpr size_t limit = 512 * 1024;
-    auto content = plain(partial_);
-    partial_.clear();
-    if (!content.empty() || (!history_.empty() && !history_.back().empty())) {
-        bytes_ += content.size();
-        history_.push_back(std::move(content));
+    if (!entry.text.empty() || (!history_.empty() && !history_.back().text.empty())) {
+        bytes_ += entry.text.size();
+        history_.push_back(std::move(entry));
     }
-    while (history_.size() > 2048 || bytes_ > limit) {
-        bytes_ -= history_.front().size();
+    while (history_.size() > 1 && (history_.size() > 2048 || bytes_ > limit)) {
+        bytes_ -= history_.front().text.size();
         history_.pop_front();
         if (report_ && report_ != std::string::npos) --report_;
         pending_ = 0;
     }
+    dirty_ = true;
+}
+
+void SessionScreen::flush_partial_line() {
+    if (partial_.empty()) return;
+    auto content = plain(partial_);
+    partial_.clear();
+    push_history({std::move(content), false});
+}
+
+void SessionScreen::append_assistant(std::string_view text) {
+    if (text.empty()) return;
+    flush_partial_line();
+    read_count_ = search_count_ = 0;
+    explore_seen_.clear();
+    for (auto& ml : md_.feed(text)) push_history(std::move(ml));
+    dirty_ = true;
+}
+
+void SessionScreen::finish_assistant() {
+    for (auto& ml : md_.flush()) push_history(std::move(ml));
+    dirty_ = true;
+}
+
+void SessionScreen::retract_assistant() {
+    md_.reset();
+    discard_partial();
+    dirty_ = true;
+}
+
+void SessionScreen::set_tool_composer(ToolComposerState state) {
+    if (state == tool_composer_) return;
+    tool_composer_ = std::move(state);
     dirty_ = true;
 }
 
@@ -519,16 +582,7 @@ std::streamsize SessionScreen::write_stream(const char* data, std::streamsize co
         } else {
             auto content = plain(partial_);
             partial_.clear();
-            if (!content.empty() || (!history_.empty() && !history_.back().empty())) {
-                bytes_ += content.size();
-                history_.push_back(std::move(content));
-            }
-            while (history_.size() > 2048 || bytes_ > limit) {
-                bytes_ -= history_.front().size();
-                history_.pop_front();
-                if (report_ && report_ != std::string::npos) --report_;
-                pending_ = 0;
-            }
+            push_history({std::move(content), false});
         }
         text.remove_prefix(n + 1);
     }
@@ -544,11 +598,17 @@ void SessionScreen::wrap(int cols) {
     }
     while (pending_ < history_.size()) {
         if (pending_ == report_) first_row_ = int(wrapped_.size());
-        std::string_view rest(history_[pending_++]);
+        const auto& entry = history_[pending_++];
+        if (entry.styled) {
+            for (auto& row : ansi_wrap(entry.text, cols))
+                wrapped_.push_back({std::move(row), true});
+            continue;
+        }
+        std::string_view rest(entry.text);
         do {
             auto n = fit(rest, cols);
             if (!n && !rest.empty()) break;
-            wrapped_.emplace_back(rest.substr(0, n));
+            wrapped_.push_back({std::string(rest.substr(0, n)), false});
             rest.remove_prefix(n);
         } while (!rest.empty());
     }
@@ -643,12 +703,24 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
     }
     wrap(cols);
     if (!details_) page_ = space;
+    std::vector<MarkdownLine> live;
+    for (const auto& ml : md_.preview_lines(cols)) {
+        if (ml.styled) {
+            for (auto& r : ansi_wrap(ml.text, cols)) live.push_back({std::move(r), true});
+        } else {
+            for (std::string_view rest(ml.text); !rest.empty();) {
+                auto n = fit(rest, cols);
+                if (!n) break;
+                live.push_back({std::string(rest.substr(0, n)), false});
+                rest.remove_prefix(n);
+            }
+        }
+    }
     auto tail = plain(partial_);
-    std::vector<std::string_view> live;
     for (std::string_view rest(tail); !rest.empty();) {
         auto n = fit(rest, cols);
         if (!n) break;
-        live.push_back(rest.substr(0, n));
+        live.push_back({std::string(rest.substr(0, n)), false});
         rest.remove_prefix(n);
     }
     const int total = int(wrapped_.size() + live.size());
@@ -746,18 +818,24 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
         if (empty) {
             if (i >= first && i - first < int(welcome.size())) content = welcome[i - first];
         } else if (begin + i < int(wrapped_.size())) {
-            const auto& text = wrapped_[begin + i];
-            if (text.starts_with(meta_.value("corps_id", "") + " › ")) content = accent + text + reset;
+            const auto& entry = wrapped_[begin + i];
+            const auto& text = entry.text;
+            if (entry.styled) content = text + reset;
+            else if (text.starts_with(meta_.value("corps_id", "") + " › ")) content = accent + text + reset;
             else if (text.starts_with("  本轮交付") || text.starts_with("蜂群 ·") ||
                      text.starts_with("  ↳ 已注入")) content = accent + text + reset;
-            else if (text.starts_with("  ✓")) content = style(108, 28) + text + reset;
+            else if (text.starts_with("  ✓") || text.starts_with("  • 已探索"))
+                content = style(108, 28) + text + reset;
             else if (text.starts_with("  ×") || text.starts_with("kilncode:"))
                 content = style(210, 124) + text + reset;
             else if (text.starts_with("  · 思考") || text.starts_with("  ↷") ||
                      text.starts_with("    └ ") || text.starts_with("      "))
                 content = muted + text + reset;
             else content = text;
-        } else if (begin + i < total) content = live[begin + i - int(wrapped_.size())];
+        } else if (begin + i < total) {
+            const auto& entry = live[begin + i - int(wrapped_.size())];
+            content = entry.styled ? (entry.text + reset) : entry.text;
+        }
         if (stage && !offset_ && space - total >= 5 && cols >= 42) {
             const int middle = (space + total) / 2;
             if (i == middle - 1) {
@@ -785,22 +863,32 @@ void SessionScreen::draw(const TerminalSize& size, const std::vector<std::string
             rail(1 + space, heading, hint);
         }
         const int base = space + (size.framed ? 2 : 0);
+        const auto steer_sgr = style(215, 166, true);
+        const auto italic_muted = color_ ? (muted + "\033[3m") : "";
         for (int i = 0; i < count; ++i) {
             std::string s;
             if (color_) {
                 const auto& item = panel[i];
                 if (title == "蜂群" || title == "执行") {
-                    s = item.starts_with("✓") || item.starts_with("  ✓") ? style(108, 28) :
-                        item.starts_with("×") || item.starts_with("  ×") ? style(210, 124) :
-                        item.starts_with("● ") || item.starts_with("⠋") || item.starts_with("⠙") ||
-                        item.starts_with("⠹") || item.starts_with("⠸") || item.starts_with("⠼") ||
-                        item.starts_with("⠴") || item.starts_with("⠦") || item.starts_with("⠧") ||
-                        item.starts_with("⠇") || item.starts_with("⠏") || item.starts_with("+ ") ? accent :
-                        i == count - 1 ? muted : "";
+                    if (band > 0 && i >= offset && i < band + offset)
+                        s = light_ ? "\033[48;5;255;38;5;234m" : "\033[48;5;236;38;5;255m";
+                    else if (item.starts_with("⚡ ")) s = steer_sgr;
+                    else if (item.starts_with("⏳ ") || item.starts_with("队列已暂停")) s = muted;
+                    else if (item.starts_with("  ↳ ") || item.starts_with("    ")) s = italic_muted;
+                    else s = item.starts_with("✓") || item.starts_with("  ✓") ? style(108, 28) :
+                             item.starts_with("×") || item.starts_with("  ×") ? style(210, 124) :
+                             item.starts_with("● ") || item.starts_with("⠋") || item.starts_with("⠙") ||
+                             item.starts_with("⠹") || item.starts_with("⠸") || item.starts_with("⠼") ||
+                             item.starts_with("⠴") || item.starts_with("⠦") || item.starts_with("⠧") ||
+                             item.starts_with("⠇") || item.starts_with("⠏") || item.starts_with("+ ") ? accent :
+                             i == count - 1 ? muted : "";
                 } else if (i == active_row) s = light_ ? "\033[48;5;152;38;5;23m" : "\033[48;5;23;38;5;159m";
                 else if (i >= offset && i < band + offset)
                     s = light_ ? (placeholder ? "\033[48;5;255;38;5;240m" : "\033[48;5;255;38;5;234m")
                                : (placeholder ? "\033[48;5;236;38;5;250m" : "\033[48;5;236;38;5;255m");
+                else if (item.starts_with("⚡ ")) s = steer_sgr;
+                else if (item.starts_with("⏳ ") || item.starts_with("队列已暂停")) s = muted;
+                else if (i < offset && (item.starts_with("  ↳ ") || item.starts_with("    "))) s = italic_muted;
                 else if (item.starts_with("● ")) s = accent;
                 else if (item.starts_with("  ✓")) s = style(108, 28);
                 else if (item.starts_with("  ×")) s = style(210, 124);
@@ -832,7 +920,7 @@ void SessionScreen::refresh_impl(bool force, bool mark_editing_pulse) {
     if (phase_ < 6 && now >= next_) {
         ++phase_;
         next_ = now + std::chrono::milliseconds(55);
-        if (page_ && history_.empty() && partial_.empty())
+        if (page_ && history_.empty() && partial_.empty() && !md_.has_pending())
             draw(TerminalSize{}, {}, 0, 0, -1, 0, false, 0, {}, true);
     }
     if (turn_start_ != Clock::time_point{} && !editing_ && (force || now >= next_beat_ || invalidated)) {
@@ -847,8 +935,8 @@ void SessionScreen::refresh_impl(bool force, bool mark_editing_pulse) {
         draw(TerminalSize{}, {}, 0, 0, -1, 0, false, 0, {}, true);
     } else if (dirty_ && !editing_) {
         const TerminalSize size;
-        auto rows = progress(size);
-        draw(size, rows, int(rows.size()) - 1, 0, -1, 0, false, 0,
+        auto prog = progress(size);
+        draw(size, prog.rows, prog.row, prog.col, -1, prog.band, false, prog.offset,
              meta_.at("active_units").empty() ? "执行" : "蜂群");
     }
 }

@@ -267,6 +267,8 @@ std::string redact_error_text(std::string text, const TransportOptions& config) 
 std::string_view tool_target_key(std::string_view name) {
     if (name == "read_file" || name == "edit_file") return "path";
     if (name == "shell") return "command";
+    if (name == "exec_command") return "cmd";
+    if (name == "search_files") return "pattern";
     return {};
 }
 
@@ -303,8 +305,9 @@ std::string peek_json_string_field(std::string_view partial_json, std::string_vi
 }
 
 Decoder::Decoder(TextSink output, std::function<std::string(std::string)> scrub,
-                 ProgressSink progress)
-    : output_(std::move(output)), scrub_(std::move(scrub)), progress_(std::move(progress)) {}
+                 ProgressSink progress, ToolCallDoneSink on_tool_call_done)
+    : output_(std::move(output)), scrub_(std::move(scrub)), progress_(std::move(progress)),
+      on_tool_call_done_(std::move(on_tool_call_done)) {}
 
 std::string Decoder::clean_error(std::string raw) const {
     if (scrub_) raw = scrub_(std::move(raw));
@@ -559,6 +562,8 @@ void Decoder::anthropic_event(const std::string& type, const Json& e) {
                                    ? block.at("input")
                                    : Json::object());
             call(block, args);
+            if (on_tool_call_done_ && !calls_.empty() && calls_.back().at("arguments").is_object())
+                on_tool_call_done_(calls_.back());
         }
         if (bt == "thinking" || bt == "redacted_thinking") opaque_.push_back(block);
         target_emitted_blocks_.erase(index);
@@ -628,11 +633,12 @@ Json Decoder::finish() {
 } // namespace protocol_detail
 
 Json complete(const TransportOptions& config, const Json& body, const TextSink& output,
-              const ProgressSink& progress, const std::function<bool()>& should_preempt) {
+              const ProgressSink& progress, const std::function<bool()>& should_preempt,
+              const ToolCallDoneSink& on_tool_call_done) {
     protocol_detail::Decoder decoder(
         output,
         [&](std::string text) { return protocol_detail::redact_error_text(std::move(text), config); },
-        progress);
+        progress, on_tool_call_done);
     post(
         config, body,
         [&](const Json& e, const std::string& sse_event) {

@@ -3,6 +3,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
 #include <optional>
 #include <poll.h>
@@ -10,6 +11,9 @@
 #include <sys/file.h>
 #include <sys/wait.h>
 #include <system_error>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 extern char** environ;
 namespace kilncode {
@@ -76,65 +80,197 @@ std::vector<std::string> split_shell_argv(std::string_view command) {
     }
     return argv;
 }
+
+#ifdef __linux__
+std::string resolve_executable_path(const std::string& prog) {
+    if (prog.find('/') != std::string::npos) return prog;
+    const char* raw_path = std::getenv("PATH");
+    std::string_view path_env =
+        (raw_path && *raw_path) ? std::string_view(raw_path)
+                                : std::string_view("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    size_t pos = 0;
+    while (pos <= path_env.size()) {
+        auto colon = path_env.find(':', pos);
+        auto dir = colon == path_env.npos ? path_env.substr(pos) : path_env.substr(pos, colon - pos);
+        std::string cand = dir.empty() ? prog : (std::string(dir) + "/" + prog);
+        struct stat st{};
+        if (::stat(cand.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && ::access(cand.c_str(), X_OK) == 0)
+            return cand;
+        if (colon == path_env.npos) break;
+        pos = colon + 1;
+    }
+    return prog;
+}
+#endif
 } // namespace
 
 Child::Child(const std::vector<std::string>& args, bool shell, int unit_channel,
-             const std::vector<std::string>& extra_env)
+             const std::vector<std::string>& extra_env, const std::optional<SandboxSpec>& sandbox)
     : unit_channel_(unit_channel) {
     if (args.empty() || args[0].empty()) throw Error("empty program name");
+    SandboxPlan plan;
+    if (sandbox.has_value()) plan = prepare_sandbox_plan(*sandbox);
+    const std::vector<std::string> effective_args =
+        plan.enabled ? wrap_sandbox_argv(plan, args) : args;
+
     Pipe in, out;
     std::optional<Pipe> err;
     if (!shell) err.emplace();
-    Spawn spawn;
-    for (auto pair : {std::pair{in.r.get(), 0}, std::pair{out.w.get(), 1},
-                      std::pair{shell ? out.w.get() : err->w.get(), 2}})
-        Spawn::check(posix_spawn_file_actions_adddup2(&spawn.actions, pair.first, pair.second));
-    sigset_t signals;
-    sigemptyset(&signals);
-    sigaddset(&signals, SIGPIPE);
-    sigaddset(&signals, SIGINT);
-    Spawn::check(posix_spawnattr_setsigdefault(&spawn.attrs, &signals));
-    Spawn::check(
-        posix_spawnattr_setflags(&spawn.attrs, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF));
-    Spawn::check(posix_spawnattr_setpgroup(&spawn.attrs, 0));
+
     std::vector<char*> argv;
-    for (auto& arg : args) {
+    argv.reserve(effective_args.size() + 1);
+    for (const auto& arg : effective_args) {
         if (arg.find('\0') != arg.npos) throw Error("NUL byte in process argument");
         argv.push_back(const_cast<char*>(arg.c_str()));
     }
     argv.push_back(nullptr);
+
     std::vector<std::string> env_storage;
     std::vector<char*> envp;
     char** spawn_env = environ;
-    if (!extra_env.empty()) {
-        std::set<std::string> override_keys;
-        for (const auto& entry : extra_env) {
+    const bool has_env_overrides = !extra_env.empty() || !plan.env_overrides.empty();
+    if (has_env_overrides) {
+        std::map<std::string, std::string> override_map;
+        auto add_override = [&](const std::string& entry) {
             if (entry.find('\0') != entry.npos) throw Error("NUL byte in environment");
             auto eq = entry.find('=');
-            if (eq != entry.npos) override_keys.insert(entry.substr(0, eq));
-            env_storage.push_back(entry);
-        }
+            if (eq != entry.npos)
+                override_map[entry.substr(0, eq)] = entry;
+            else
+                env_storage.push_back(entry);
+        };
+        for (const auto& entry : plan.env_overrides)
+            add_override(entry);
+        for (const auto& entry : extra_env)
+            add_override(entry);
         for (char** entry = environ; entry && *entry; ++entry) {
             std::string_view sv(*entry);
             auto eq = sv.find('=');
-            if (eq != sv.npos && override_keys.contains(std::string(sv.substr(0, eq)))) continue;
+            if (eq != sv.npos && override_map.contains(std::string(sv.substr(0, eq)))) continue;
             envp.push_back(*entry);
         }
+        for (auto& [k, v] : override_map)
+            env_storage.push_back(std::move(v));
         for (auto& s : env_storage)
             envp.push_back(s.data());
         envp.push_back(nullptr);
         spawn_env = envp.data();
     }
-    writer_ = std::move(in.w);
-    reader_ = std::move(out.r);
-    nonblock(writer_.get());
-    nonblock(reader_.get());
-    if (err) {
-        errors_ = std::move(err->r);
-        nonblock(errors_.get());
+
+#ifdef __linux__
+    if (plan.enabled) {
+        sandbox_hold_ = plan.hold;
+        Pipe err_pipe;
+        const std::string exec_path = resolve_executable_path(effective_args[0]);
+        const pid_t parent_pid = ::getpid();
+        const int in_r = in.r.get();
+        const int in_w = in.w.get();
+        const int out_r = out.r.get();
+        const int out_w = out.w.get();
+        const int err_r = err ? err->r.get() : -1;
+        const int err_w = err ? err->w.get() : -1;
+        const int pipe_err_r = err_pipe.r.get();
+        const int pipe_err_w = err_pipe.w.get();
+
+        pid_ = ::fork();
+        if (pid_ < 0) {
+            sandbox_hold_.reset();
+            system_error("fork sandboxed child");
+        }
+        if (pid_ == 0) {
+            // Child: async-signal-safe syscalls ONLY!
+            (void)::setpgid(0, 0);
+            (void)::signal(SIGPIPE, SIG_DFL);
+            (void)::signal(SIGINT, SIG_DFL);
+            if (::dup2(in_r, 0) < 0 || ::dup2(out_w, 1) < 0 ||
+                ::dup2(shell ? out_w : err_w, 2) < 0) {
+                int e = errno;
+                if (::write(pipe_err_w, &e, sizeof(e)) < 0) {
+                }
+                ::_exit(126);
+            }
+            (void)::prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (::getppid() != parent_pid) ::_exit(127);
+
+            if (in_r >= 3) ::close(in_r);
+            if (in_w >= 3) ::close(in_w);
+            if (out_r >= 3) ::close(out_r);
+            if (out_w >= 3) ::close(out_w);
+            if (err_r >= 3) ::close(err_r);
+            if (err_w >= 3) ::close(err_w);
+            if (pipe_err_r >= 3) ::close(pipe_err_r);
+
+            int sb_rc = apply_sandbox_in_child(plan);
+            if (sb_rc != 0 && !(sb_rc == -2 && !plan.strict)) {
+                int e = errno ? errno : EPERM;
+                if (::write(pipe_err_w, &e, sizeof(e)) < 0) {
+                }
+                ::_exit(126);
+            }
+            ::execve(exec_path.c_str(), argv.data(), spawn_env);
+            int e = errno;
+            if (::write(pipe_err_w, &e, sizeof(e)) < 0) {
+            }
+            ::_exit(127);
+        }
+
+        // Parent: close child-side pipe ends and wait for execve CLOEXEC EOF or errno.
+        err_pipe.w = Fd();
+        in.r = Fd();
+        out.w = Fd();
+        if (err) err->w = Fd();
+
+        int child_errno = 0;
+        ssize_t en = 0;
+        do {
+            en = ::read(err_pipe.r.get(), &child_errno, sizeof(child_errno));
+        } while (en < 0 && errno == EINTR);
+        err_pipe.r = Fd();
+
+        if (en == static_cast<ssize_t>(sizeof(child_errno))) {
+            while (::waitpid(pid_, &status_, 0) < 0 && errno == EINTR) {
+            }
+            pid_ = -1;
+            sandbox_hold_.reset();
+            throw std::system_error(child_errno, std::generic_category(), "sandboxed exec");
+        }
+
+        writer_ = std::move(in.w);
+        reader_ = std::move(out.r);
+        nonblock(writer_.get());
+        nonblock(reader_.get());
+        if (err) {
+            errors_ = std::move(err->r);
+            nonblock(errors_.get());
+        }
+    } else
+#endif
+    {
+        Spawn spawn;
+        for (auto pair : {std::pair{in.r.get(), 0}, std::pair{out.w.get(), 1},
+                          std::pair{shell ? out.w.get() : err->w.get(), 2}})
+            Spawn::check(posix_spawn_file_actions_adddup2(&spawn.actions, pair.first, pair.second));
+        sigset_t signals;
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGPIPE);
+        sigaddset(&signals, SIGINT);
+        Spawn::check(posix_spawnattr_setsigdefault(&spawn.attrs, &signals));
+        Spawn::check(
+            posix_spawnattr_setflags(&spawn.attrs, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF));
+        Spawn::check(posix_spawnattr_setpgroup(&spawn.attrs, 0));
+
+        writer_ = std::move(in.w);
+        reader_ = std::move(out.r);
+        nonblock(writer_.get());
+        nonblock(reader_.get());
+        if (err) {
+            errors_ = std::move(err->r);
+            nonblock(errors_.get());
+        }
+        Spawn::check(
+            posix_spawnp(&pid_, argv[0], &spawn.actions, &spawn.attrs, argv.data(), spawn_env));
     }
-    Spawn::check(
-        posix_spawnp(&pid_, argv[0], &spawn.actions, &spawn.attrs, argv.data(), spawn_env));
+
     if (unit_channel_ >= 0) {
         try {
             write_all_bounded(unit_channel_, dump({{"type", "group_open"}, {"pid", pid_}}) + "\n",
@@ -159,7 +295,10 @@ bool Child::alive() {
     return pid_ > 0 && !reap();
 }
 void Child::stop() {
-    if (pid_ <= 0) return;
+    if (pid_ <= 0) {
+        sandbox_hold_.reset();
+        return;
+    }
     writer_ = Fd();
     auto discard = [](Fd& fd) {
         std::array<char, 4096> buf;
@@ -203,6 +342,7 @@ void Child::stop() {
     }
     pid_ = -1;
     finished_ = true;
+    sandbox_hold_.reset();
 }
 Child::~Child() {
     stop();
@@ -405,7 +545,8 @@ Result Child::communicate(const std::string& input, bool daemon, int timeout, co
 Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
                      const std::function<std::string(std::string)>& clean,
                      size_t redact_margin, bool direct_exec,
-                     const std::function<void(std::string_view)>& on_output) {
+                     const std::function<void(std::string_view)>& on_output,
+                     const std::optional<SandboxSpec>& sandbox) {
     auto command = args.at("command").get<std::string>();
     auto trimmed = trim(command);
     if (trimmed.empty()) throw Error("empty shell command");
@@ -416,7 +557,16 @@ Result execute_shell(const Json& args, const Pump& pump, int unit_channel,
     } else {
         argv = {"/bin/sh", "-c", command};
     }
-    Child proc(argv, true, unit_channel);
+    SandboxSpec effective_sandbox;
+    if (sandbox.has_value()) {
+        effective_sandbox = *sandbox;
+    } else {
+        effective_sandbox.mode = SandboxMode::WorkspaceWrite;
+        std::error_code ec;
+        effective_sandbox.workspace_root = fs::current_path(ec);
+        effective_sandbox.allow_git_write = (lease_for(command) == "git-write");
+    }
+    Child proc(argv, true, unit_channel, {}, effective_sandbox);
     auto result = proc.communicate("", false, args.value("timeout_sec", 90), pump, clean,
                                    redact_margin, on_output);
     if (result.status == "ok") {

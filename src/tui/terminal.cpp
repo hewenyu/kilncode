@@ -62,6 +62,7 @@ void Terminal::pump_tool_typeahead() {
             queued.back().size() < 128 && paste_text(queued.back()))
             queued.back() += key;
         else queued.push_back(std::move(key));
+        ++typeahead_gen_;
     }
 }
 
@@ -69,6 +70,7 @@ void Terminal::refresh_screen() {
     auto* screen = SessionScreen::current();
     if (!screen) return;
     pump_tool_typeahead();
+    sync_tool_composer();
     screen->tick();
 }
 
@@ -129,56 +131,7 @@ bool Terminal::drain_tool_typeahead() {
                 kind = tok == "\r" ? QueueKind::Steer : QueueKind::FollowUp;
                 break;
             }
-            if (tok == "\177" || tok == "\b") {
-                size_t p = previous(cand.text, cursor);
-                cand.erase(p, cursor - p);
-                cursor = p;
-            } else if (tok == "\027" || tok == "\033\177" || tok == "\033\b") {
-                size_t p = word_prev(cand.text, cursor);
-                cand.erase(p, cursor - p);
-                cursor = p;
-            } else if (tok == "\025") {
-                size_t p = line_start(cand.text, cursor);
-                cand.erase(p, cursor - p);
-                cursor = p;
-            } else if (tok == "\013") {
-                auto end = line_end(cand.text, cursor);
-                size_t stop = (end == cursor && end < cand.text.size()) ? end + 1 : end;
-                cand.erase(cursor, stop - cursor);
-            } else if (tok == "\033d" || tok == "\033D") {
-                cand.erase(cursor, word_next(cand.text, cursor) - cursor);
-            } else if (tok == "\033[3~") {
-                cand.erase(cursor, following(cand.text, cursor) - cursor);
-            } else if (tok == "\n" || tok == "\033\r" || tok == "\033\n" ||
-                       tok == "\033[13;2u" || tok == "\033[27;2;13~" || tok == "\033[13;3u") {
-                if (cand.bytes() >= input_limit) return extracted;
-                cand.text.insert(cursor++, 1, '\n');
-            } else if (tok == "\033[D") {
-                cursor = previous(cand.text, cursor);
-            } else if (tok == "\033[C") {
-                cursor = following(cand.text, cursor);
-            } else if (tok == "\033b" || tok == "\033B" || tok == "\033[1;3D" ||
-                       tok == "\033[1;5D") {
-                cursor = word_prev(cand.text, cursor);
-            } else if (tok == "\033f" || tok == "\033F" || tok == "\033[1;3C" ||
-                       tok == "\033[1;5C") {
-                cursor = word_next(cand.text, cursor);
-            } else if (tok == "\001" || tok == "\033[H" || tok == "\033OH" ||
-                       tok == "\033[1~" || tok == "\033[7~") {
-                cursor = line_start(cand.text, cursor);
-            } else if (tok == "\005" || tok == "\033[F" || tok == "\033OF" ||
-                       tok == "\033[4~" || tok == "\033[8~") {
-                cursor = line_end(cand.text, cursor);
-            } else if (tok == "\033[A" || tok == "\033[B" || tok == "\033[I" ||
-                       tok == "\033[O") {
-                // Ignore harmless vertical arrow / focus sequences so they never strand a
-                // completed steering line; unsubmitted drafts stay intact in typeahead.
-                continue;
-            } else if (text_key(tok)) {
-                if (cand.bytes() + tok.size() > input_limit) return extracted;
-                cand.text.insert(cursor, tok);
-                cursor += tok.size();
-            } else {
+            if (!apply_typeahead_edit(cand, cursor, tok)) {
                 // Preserve complex control sequences for edit().
                 return extracted;
             }
@@ -188,6 +141,7 @@ bool Terminal::drain_tool_typeahead() {
         queue_route_ = current_route;
         queued_.push_back({std::move(cand), kind});
         for (size_t j = 0; j < consumed; ++j) screen->typeahead.pop_front();
+        composer_sig_.valid = false;
         if (has_existing) {
             input_ = {};
             draft_ = {};
@@ -216,6 +170,7 @@ Input Terminal::next(std::string& prompt, const std::function<bool()>& tick) {
 }
 
 Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool()>& tick) {
+    composer_sig_.valid = false;
     auto& raw = frame.raw;
     auto& panel = frame.panel;
     const bool running = frame.running;
@@ -333,19 +288,31 @@ Input Terminal::edit(Frame& frame, std::string& prompt, const std::function<bool
                                   : fallback_pulse(size.cols, snap, panel.color, frame.streaming, ms));
         }
         if (cleared && !size.framed && size.rows > 2) rows.emplace_back("^C  已清空草稿");
-        if (!frame.notice.empty() && int(rows.size()) + 2 < size.rows)
+        const bool show_steer_preview =
+            has_queued() && !queue_paused_ &&
+            std::any_of(queued_.begin(), queued_.end(),
+                        [](const QueuedItem& it) { return it.kind == QueueKind::Steer; });
+        const bool redundant_steer_notice =
+            show_steer_preview && frame.notice.starts_with("已加入中途引导") &&
+            int(rows.size()) + 3 < size.rows;
+        if (!frame.notice.empty() && !redundant_steer_notice && int(rows.size()) + 2 < size.rows)
             rows.push_back(frame.notice);
         if ((!displaced_.text.empty() || (text.empty() && browsing_draft())) &&
             int(rows.size()) + 2 < size.rows)
             rows.emplace_back(text.empty() ? "原草稿已保留 · Ctrl+D 恢复"
                                            : "原草稿已保留 · 重新排队或发送后恢复");
         if (has_queued() && int(rows.size()) + 2 < size.rows) {
-            auto count = std::to_string(queued_.size()) + " 条";
-            rows.push_back((queue_paused_ ? "队列已暂停 " : "已排队 ") + count +
-                           (queue_paused_ ? " · 退出会丢弃" : " · 当前步骤后注入") +
-                           " · Shift+← 或 Alt+↑ 取回编辑");
-            if (int(rows.size()) + 4 < size.rows)
-                rows.push_back("  ↳ " + queued_.back().draft.expand(true));
+            std::vector<PendingPreviewItem> pending_items;
+            pending_items.reserve(queued_.size());
+            for (const auto& item : queued_) {
+                auto expanded = item.draft.expand(true);
+                if (login_argument(expanded)) expanded = "/login ***";
+                pending_items.push_back({std::move(expanded), item.kind == QueueKind::Steer});
+            }
+            const int preview_budget =
+                std::min(8, std::max(1, size.rows - int(rows.size()) - 4));
+            append_pending_preview_rows(rows, pending_items, queue_paused_, size.cols,
+                                        preview_budget);
         }
         const int offset = int(rows.size());
         int padding = size.rows - offset >= 4 && (!(slash() || onboarding || help) || size.rows >= 6) ? 1 : 0;

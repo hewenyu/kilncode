@@ -12,7 +12,8 @@
 
 namespace kilncode {
 namespace {
-Json str(std::string desc) {
+Json str(std::string desc = {}) {
+    if (desc.empty()) return {{"type", "string"}};
     return {{"type", "string"}, {"description", std::move(desc)}};
 }
 Json integer(int max) {
@@ -24,6 +25,15 @@ Json object(Json properties, std::vector<std::string> required = {}) {
             {"required", required},
             {"additionalProperties", false}};
 }
+SandboxMode resolve_sandbox_mode(const Settings& cfg) {
+    const auto override = env("KILNCODE_SANDBOX");
+    if (override == "workspace" || override == "on" || override == "1" || override == "strict")
+        return SandboxMode::WorkspaceWrite;
+    if (override == "off" || override == "0" || override == "full")
+        return SandboxMode::DangerFullAccess;
+    return cfg.permission == PermissionMode::Full ? SandboxMode::DangerFullAccess
+                                                  : SandboxMode::WorkspaceWrite;
+}
 Result run_shell(ToolHost& host, Harness& files, const Json& a, bool direct_exec) {
     const auto& cfg = host.settings();
     const auto inferred = lease_for(a.at("command").get<std::string>());
@@ -34,11 +44,15 @@ Result run_shell(ToolHost& host, Harness& files, const Json& a, bool direct_exec
     std::function<void(std::string_view)> on_output;
     if (!host.unit().active())
         on_output = [&host](std::string_view chunk) { host.shell_output(chunk); };
+    SandboxSpec sandbox;
+    sandbox.mode = resolve_sandbox_mode(cfg);
+    sandbox.workspace_root = cfg.paths.root;
+    sandbox.allow_git_write = (inferred == "git-write");
     return files.track("shell", [&] {
         return execute_shell(
             a, [&] { host.check(); }, host.unit().channel,
             [&](std::string s) { return host.settings().clean(std::move(s)); }, max_secret,
-            direct_exec, on_output);
+            direct_exec, on_output, sandbox);
     });
 }
 Result run_plugin(ToolHost& host, Harness& files, Registry& plugins, const std::string& name,
@@ -105,7 +119,17 @@ Json board_for_tool(const Json& raw, const Settings& cfg, size_t limit, size_t b
 ToolDispatcher::ToolDispatcher(ToolHost& host, Harness& files, Registry& plugins,
                                WaveScheduler& scheduler)
     : host_(host), files_(files), plugins_(plugins), scheduler_(scheduler),
+      pty_(std::make_unique<PtyExecManager>(host_.settings().paths)),
       env_(capture_workspace_env(host_.settings().paths.root, host_.settings().mode())) {}
+
+ToolDispatcher::~ToolDispatcher() {
+    terminate_pty_sessions(/*graceful=*/false);
+}
+
+void ToolDispatcher::terminate_pty_sessions(bool graceful) {
+    if (pty_) pty_->terminate_all(graceful);
+    authorized_pty_sessions_.clear();
+}
 
 void ToolDispatcher::validate(const Json& schema, const Json& data, const std::string& at,
                               bool enforce_max_items) {
@@ -125,39 +149,53 @@ Json ToolDispatcher::schemas() const {
         defs.push_back(
             {{"name", name}, {"description", description}, {"parameters", std::move(params)}});
     };
-    auto path = str("Relative workspace path");
+    auto path = str("Relative path");
     add("read_file",
-        "List directory (path=\".\") or read numbered lines (including .kilncode/skills/*.md). "
-        "Default offset=1, limit=200. Read existing files before editing.",
+        "List dir (path=\".\") or read numbered lines (default offset=1, limit=200; supports "
+        ".kilncode/skills/*.md). Read before editing.",
         object({{"path", path}, {"offset", integer(1048576)}, {"limit", integer(2000)}}, {"path"}));
     add("edit_file",
-        "Edit, create, or delete a file. Set old_str for unique match replacement; omit old_str "
-        "to create; replace_all=true replaces entire read file; delete=true removes read file.",
+        "Edit/create/delete a file: unique old_str replaces, omit old_str to create, replace_all "
+        "replaces read file, delete removes read file.",
         object({{"path", path},
-                {"old_str", str("Exact unique text to replace")},
-                {"new_str", str("Replacement or full file contents")},
-                {"replace_all",
-                 {{"type", "boolean"}, {"description", "Replace entire read file"}}},
-                {"delete", {{"type", "boolean"}, {"description", "Delete read file"}}}},
+                {"old_str", str()},
+                {"new_str", str()},
+                {"replace_all", {{"type", "boolean"}}},
+                {"delete", {{"type", "boolean"}}}},
                {"path"}));
     if (!unit.active() || !unit.restricted) {
         add("search_files",
-            "Read-only workspace search by regex/text pattern and/or path glob. Omit pattern to "
-            "list matching files.",
-            object({{"pattern", str("Regex or text content pattern")},
-                    {"glob", str("Path glob filter (e.g. *.py, src/**/*.cpp)")},
-                    {"path", str("Relative subdir (default \".\")")},
+            "Read-only search by regex/text pattern and/or path glob (omit pattern to list files).",
+            object({{"pattern", str()},
+                    {"glob", str()},
+                    {"path", str()},
                     {"case_insensitive", {{"type", "boolean"}}},
                     {"max_results", integer(500)}}));
         add("apply_patch",
-            "Apply an atomic multi-hunk/multi-file Codex patch (*** Begin Patch ... *** End Patch). "
-            "Read existing files before updating/deleting.",
-            object({{"patch", str("Codex patch block")}}, {"patch"}));
+            "Atomic multi-hunk/multi-file Codex patch (*** Begin Patch ... *** End Patch). Read "
+            "existing files first.",
+            object({{"patch", str()}}, {"patch"}));
+        add("exec_command",
+            "Run command in a persistent PTY/pipe session; returns output or session_id for "
+            "write_stdin.",
+            object({{"cmd", str()},
+                    {"workdir", str()},
+                    {"tty", {{"type", "boolean"}}},
+                    {"yield_time_ms", {{"type", "integer"}, {"minimum", 0}, {"maximum", 300000}}},
+                    {"max_output_tokens", integer(100000)}},
+                   {"cmd"}));
+        add("write_stdin",
+            "Write chars to a running exec_command session or poll output (empty polls; \\u0003=Ctrl-C).",
+            object({{"session_id", integer(1000000)},
+                    {"chars", str()},
+                    {"yield_time_ms", {{"type", "integer"}, {"minimum", 0}, {"maximum", 300000}}},
+                    {"max_output_tokens", integer(100000)}},
+                   {"session_id"}));
     }
     add("shell",
-        "Run non-interactive /bin/sh command in workspace cwd for builds, tests, and git. Prefer "
-        "read_file/search_files for listings and search; stay inside cwd.",
-        object({{"command", str("Command")},
+        "Run one-shot /bin/sh command in cwd for builds, tests, git. Prefer read_file/search_files "
+        "for search.",
+        object({{"command", str()},
                 {"timeout_sec", integer(3600)},
                 {"lease",
                  {{"type", "string"}, {"enum", {"git-write", "pkg-install", "build-test"}}}}},
@@ -174,40 +212,39 @@ Json ToolDispatcher::schemas() const {
             object({{"wait_seconds", integer(30)}}));
     } else {
         add("corps_list",
-            "List local commanders (all=true across projects; offset=next_offset for next page).",
+            "List local commanders (all=true across projects; offset=next_offset).",
             object({{"all", {{"type", "boolean"}}}, {"offset", integer(1000000)}}));
-        add("corps_inspect", "Read a commander's status, units and recent turns without waking it.",
-            object({{"corps_id", str("Commander ID")}, {"limit", integer(20)}}, {"corps_id"}));
+        add("corps_inspect", "Read commander status, units and recent turns without waking it.",
+            object({{"corps_id", str()}, {"limit", integer(20)}}, {"corps_id"}));
         add("corps_send",
-            "Send a note or instruction to a commander (instruction results arrive as replies).",
-            object({{"to", str("Target commander ID")},
-                    {"content", str("Message")},
+            "Send a note or instruction to a commander (instructions return replies).",
+            object({{"to", str()},
+                    {"content", str()},
                     {"priority", {{"type", "string"}, {"enum", {"normal", "urgent"}}}},
                     {"kind", {{"type", "string"}, {"enum", {"note", "instruction"}}}},
                     {"wait_seconds", integer(60)}},
                    {"to", "content"}));
         add("blackboard_post",
-            "Post a concise team-wide decision, blocker, bug, or territory update.",
-            object({{"content", str("Update")}, {"kind", str("Category")}}, {"content"}));
+            "Post a team-wide decision, blocker, bug, or territory update.",
+            object({{"content", str()}, {"kind", str()}}, {"content"}));
         add("board_read",
-            "Read redacted swarm boards without waking a commander. Pass target for one board, or "
-            "list boards (all=true across projects, 1-based offset/next_offset, limit default 10).",
+            "Read redacted swarm boards without waking a commander (target for one, or "
+            "all/offset/limit).",
             object({{"all", {{"type", "boolean"}}},
-                    {"target", str("Board session_id or unique name")},
+                    {"target", str()},
                     {"limit", integer(20)},
                     {"offset", integer(1000000)}}));
-        auto task = object({{"name", str("Unit name")},
-                            {"task", str("Assignment and expected report")},
-                            {"context", str("Local context")},
+        auto task = object({{"name", str()},
+                            {"task", str("Assignment")},
+                            {"context", str()},
                             {"files",
                              {{"type", "array"},
                               {"items", path},
-                              {"description", "Exclusive write paths ([] = read-only; no shell)"}}},
+                              {"description", "Write paths ([]=RO)"}}},
                             {"required_tools",
                              {{"type", "array"},
-                              {"items", {{"type", "string"}, {"enum", {"read_file", "edit_file", "shell"}}}},
-                              {"description", "Required core tools"}}},
-                            {"preset", str("Preset")},
+                              {"items", {{"type", "string"}, {"enum", {"read_file", "edit_file", "shell"}}}}}},
+                            {"preset", str()},
                             {"max_turns", integer(cfg.unit_turns)},
                             {"timeout_sec", integer(cfg.timeout)}},
                            {"task"});
@@ -216,8 +253,8 @@ Json ToolDispatcher::schemas() const {
         params["properties"]["units"] = {
             {"type", "array"}, {"items", task}, {"maxItems", cfg.slots}, {"minItems", 1}};
         add("spawn_unit",
-            "Spawn a parallel worker wave and wait for results. Prefer units array with disjoint "
-            "files; single task accepted.",
+            "Spawn a parallel worker wave and wait for results (prefer units array with disjoint "
+            "files).",
             params);
     }
     for (auto& spec : plugins.schemas()) {
@@ -563,6 +600,13 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
                 collect_preset(args);
             }
             if (!resolved.empty()) auth_args["resolved_presets"] = std::move(resolved);
+        } else if (name == "write_stdin") {
+            const int sid = args.at("session_id").get<int>();
+            if (auto it = authorized_pty_sessions_.find(sid);
+                it != authorized_pty_sessions_.end()) {
+                auth_args["_session_authorized"] = true;
+                auth_args["_session_cmd"] = it->second;
+            }
         }
         auto gate = host_.authorize(name, auth_args);
         if (!gate.at("allowed").get<bool>()) {
@@ -595,6 +639,57 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
         if (gate.contains("fingerprint") && gate.at("fingerprint").is_string())
             expected_fp = gate.at("fingerprint").get<std::string>();
         const bool direct_exec = gate.value("direct_exec", false);
+        auto run_exec_command = [&]() -> Result {
+            const auto& cfg = host_.settings();
+            const auto cmd = args.at("cmd").get<std::string>();
+            const auto inferred = lease_for(cmd);
+            auto lease = acquire_lease(cfg.paths, inferred, [this] { host_.check(); });
+            ExecCommandRequest req;
+            req.cmd = cmd;
+            req.workdir = args.value("workdir", std::string{});
+            req.tty = args.value("tty", true);
+            req.yield_time_ms = args.value("yield_time_ms", 10000);
+            req.max_output_tokens = args.value("max_output_tokens", 10000);
+            req.allow_git_write = (inferred == "git-write");
+            req.sandbox_mode = resolve_sandbox_mode(cfg);
+            req.unit_channel = host_.unit().channel;
+            req.clean = [this](std::string s) { return host_.settings().clean(std::move(s)); };
+            std::function<void(std::string_view)> on_output;
+            if (!host_.unit().active())
+                on_output = [this](std::string_view chunk) { host_.shell_output(chunk); };
+            return files_.track("exec_command", [&]() -> Result {
+                if (pty_->active_sessions() == 0) authorized_pty_sessions_.clear();
+                auto exec_res = pty_->exec_command(req, [this] { host_.check(); }, on_output);
+                if (exec_res.running && exec_res.session_id > 0)
+                    authorized_pty_sessions_[exec_res.session_id] = cmd;
+                Result out{std::move(exec_res.output), exec_res.ok ? "ok" : "error"};
+                out.details["exit_code"] = exec_res.exit_code;
+                out.details["running"] = exec_res.running;
+                if (exec_res.session_id > 0) out.details["session_id"] = exec_res.session_id;
+                return out;
+            });
+        };
+        auto run_write_stdin = [&]() -> Result {
+            WriteStdinRequest req;
+            req.session_id = args.at("session_id").get<int>();
+            req.chars = args.value("chars", std::string{});
+            req.yield_time_ms = args.value("yield_time_ms", 250);
+            req.max_output_tokens = args.value("max_output_tokens", 10000);
+            req.clean = [this](std::string s) { return host_.settings().clean(std::move(s)); };
+            std::function<void(std::string_view)> on_output;
+            if (!host_.unit().active())
+                on_output = [this](std::string_view chunk) { host_.shell_output(chunk); };
+            auto run_once = [&]() -> Result {
+                auto exec_res = pty_->write_stdin(req, [this] { host_.check(); }, on_output);
+                if (!exec_res.running) authorized_pty_sessions_.erase(req.session_id);
+                Result out{std::move(exec_res.output), exec_res.ok ? "ok" : "error"};
+                out.details["exit_code"] = exec_res.exit_code;
+                out.details["running"] = exec_res.running;
+                if (exec_res.session_id > 0) out.details["session_id"] = exec_res.session_id;
+                return out;
+            };
+            return req.chars.empty() ? run_once() : files_.track("write_stdin", run_once);
+        };
         auto run_apply_patch = [&]() -> Result {
             const auto& unit = host_.unit();
             std::string warnings;
@@ -620,12 +715,21 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
             Json files_json = Json::array();
             Json paths_json = Json::array();
             std::set<std::string> seen_paths;
+            std::string combined_diff;
             for (const auto& f : outcome.files) {
                 Json item = {{"op", std::string(1, f.op)},
                              {"path", f.path},
                              {"added", f.added},
                              {"removed", f.removed}};
                 if (!f.moved_from.empty()) item["moved_from"] = f.moved_from;
+                if (!f.diff_preview.empty()) {
+                    item["diff_preview"] = f.diff_preview;
+                    if (combined_diff.size() < 4096) {
+                        if (!combined_diff.empty() && combined_diff.back() != '\n')
+                            combined_diff.push_back('\n');
+                        combined_diff += f.diff_preview;
+                    }
+                }
                 files_json.push_back(std::move(item));
                 if (seen_paths.insert(f.path).second) paths_json.push_back(f.path);
                 if (!f.moved_from.empty() && seen_paths.insert(f.moved_from).second)
@@ -633,14 +737,40 @@ Result ToolDispatcher::dispatch(const Json& call, const Json& table,
             }
             res.details["files"] = std::move(files_json);
             res.details["paths"] = std::move(paths_json);
+            if (!combined_diff.empty())
+                res.details["diff_preview"] =
+                    clip(host_.settings().clean(std::move(combined_diff)), 4096);
             return res;
         };
-        auto result = name == "spawn_unit"    ? scheduler_.spawn(args, spawn_ids)
-                      : name == "shell"       ? run_shell(host_, files_, args, direct_exec)
-                      : name == "apply_patch" ? run_apply_patch()
+        auto result = name == "spawn_unit"     ? scheduler_.spawn(args, spawn_ids)
+                      : name == "shell"        ? run_shell(host_, files_, args, direct_exec)
+                      : name == "exec_command" ? run_exec_command()
+                      : name == "write_stdin"  ? run_write_stdin()
+                      : name == "apply_patch"  ? run_apply_patch()
                       : name == "search_files" ? invoke(name, args)
-                      : plugins_.find(name)   ? run_plugin(host_, files_, plugins_, name, args, expected_fp)
-                                              : invoke(name, args);
+                      : plugins_.find(name)
+                          ? run_plugin(host_, files_, plugins_, name, args, expected_fp)
+                          : invoke(name, args);
+        if (name == "edit_file" && result.status == "ok" &&
+            !result.details.contains("diff_preview")) {
+            std::string diff_preview;
+            for (auto i = before; i < host_.log().seq(); ++i) {
+                const auto& event = host_.log().event(i);
+                if (event.at("type") != "file_mutation") continue;
+                const auto& p = event.at("payload");
+                if (p.contains("patch") && p.at("patch").is_string()) {
+                    auto piece = p.at("patch").get<std::string>();
+                    if (!piece.empty()) {
+                        if (!diff_preview.empty() && diff_preview.back() != '\n')
+                            diff_preview.push_back('\n');
+                        diff_preview += piece;
+                    }
+                }
+            }
+            if (!diff_preview.empty())
+                result.details["diff_preview"] =
+                    clip(host_.settings().clean(std::move(diff_preview)), 4096);
+        }
         auto changed = collect_changed();
         if (!changed.empty()) {
             data["changes"] = changed;

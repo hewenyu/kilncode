@@ -471,8 +471,7 @@ void Terminal::Request::append(std::string_view text) {
     if (!frame_ || text.empty()) return;
     if (auto* screen = SessionScreen::current()) {
         const bool first_chunk = !frame_->streaming;
-        if (first_chunk) std::cout << "  • ";
-        std::cout << printable(text);
+        screen->append_assistant(text);
         frame_->streaming = true;
         const auto now = Frame::Clock::now();
         const auto interval = std::chrono::milliseconds(frame_->panel.color ? 33 : 250);
@@ -505,7 +504,9 @@ void Terminal::Request::append(std::string_view text) {
 void Terminal::Request::flush() {
     if (!frame_) return;
     frame_->panel.clear();
-    if (frame_->streaming && SessionScreen::current()) std::cout << "\n";
+    if (frame_->streaming) {
+        if (auto* screen = SessionScreen::current()) screen->finish_assistant();
+    }
     if (!frame_->partial.empty()) std::cout << frame_->partial << "\n" << std::flush;
     frame_->partial.clear();
     frame_->streaming = false;
@@ -518,7 +519,7 @@ void Terminal::Request::retract() {
     if (!frame_) return;
     frame_->panel.clear();
     if (frame_->streaming) {
-        if (auto* screen = SessionScreen::current()) screen->discard_partial();
+        if (auto* screen = SessionScreen::current()) screen->retract_assistant();
     }
     frame_->partial.clear();
     frame_->streaming = false;
